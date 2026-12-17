@@ -87,6 +87,13 @@ class NativeEventMethods:
                 ).fetchone()
                 if existing is None or tuple(existing) != (category, ordinal, *values):
                     raise RuntimeError("Native event fingerprint collision")
+                # Retention counts from the last poll that listed the row; otherwise
+                # cleanup deletes a row the modem still reports and it returns as new.
+                conn.execute(
+                    """UPDATE modem_native_events SET ingested_at_utc=?
+                    WHERE device_scope=? AND fingerprint_version=? AND fingerprint=?""",
+                    (now, scope, FINGERPRINT_VERSION, fingerprint),
+                )
         return inserted
 
     def get_native_events(

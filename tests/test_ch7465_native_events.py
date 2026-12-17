@@ -267,6 +267,19 @@ def test_history_retention_uses_ingestion_time_and_allows_reimport(tmp_path):
     assert storage.save_native_events("http://router.local", row) == 1
 
 
+def test_history_retention_keeps_rows_the_modem_still_lists(tmp_path):
+    storage = SnapshotStorage(str(tmp_path / "still-listed.db"), max_days=2)
+    listed = {"category": "eventlog", "prior": "notice", "text": "still listed", "time": "a", "t": "a"}
+    gone = {"category": "eventlog", "prior": "notice", "text": "no longer listed", "time": "b", "t": "b"}
+    assert storage.save_native_events("http://router.local", [listed, gone]) == 2
+    with sqlite3.connect(storage.db_path) as conn:
+        conn.execute("UPDATE modem_native_events SET ingested_at_utc='2000-01-01T00:00:00Z'")
+    assert storage.save_native_events("http://router.local", [listed]) == 0
+    assert storage.delete_old_native_events(2) == 1
+    assert [r["text"] for r in storage.get_native_events("http://router.local")] == ["still listed"]
+    assert storage.save_native_events("http://router.local", [listed]) == 0
+
+
 def test_migration_adds_native_tables_and_preserves_generic_event_acknowledgments(tmp_path):
     def named_index_definitions(conn):
         definitions = {}
