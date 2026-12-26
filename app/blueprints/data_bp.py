@@ -1,17 +1,23 @@
 """Data retrieval routes: trends, export, snapshots."""
-from app.runtime import current_runtime
-from app.tz import localize_timestamps, get_tz_name, local_to_utc
+from app.runtime import core_derived_storage, current_runtime
+from app.tz import UTC_FMT, epoch_to_utc, localize_timestamps, get_tz_name, local_date_to_utc_range, local_to_utc, local_today, valid_date
 import logging
 import os
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, request, jsonify
 
-from app.time_ranges import parse_time_range_hours, parse_window_end
-from app.web_auth import require_auth
+from app.docsis_utils import OFDMA_MIN_PLAUSIBLE_POWER_DBMV
+from app.error_counters import uncorrectable_channels
+from app.modules.journal.storage import JournalStorage
+from app.modules.speedtest.storage import SpeedtestStorage
+from app.time_ranges import parse_local_time, parse_time_range_hours, parse_window_end
+from app.web_auth import _get_client_ip, require_auth
 
 log = logging.getLogger("docsis.web")
+audit_log = logging.getLogger("docsis.audit")
 
 _ISSUE_LABELS = {
     "ds_power_critical": "Downstream power out of spec",
@@ -28,6 +34,10 @@ _ISSUE_LABELS = {
     "snr_tolerated": "Signal-to-noise ratio slightly below ideal",
     "us_modulation_critical": "Upstream modulation critically degraded",
     "us_modulation_marginal": "Upstream modulation degraded",
+    "us_modulation_tolerated": "Upstream modulation slightly reduced",
+    "ds_modulation_critical": "Downstream modulation critically degraded",
+    "ds_modulation_marginal": "Downstream modulation degraded",
+    "ds_modulation_tolerated": "Downstream modulation slightly reduced",
     "uncorr_errors_high": "High uncorrectable errors",
     "uncorr_errors_critical": "Uncorrectable error rate critical",
 }
@@ -44,9 +54,9 @@ def _summary_error_count(summary, key):
     return summary.get(key)
 
 
-def _format_error_count(value) -> str:
-    """Format DOCSIS error counters while preserving unsupported/null as N/A."""
-    return f"{value:,}" if value is not None else "N/A"
+def _format_optional(value, spec="") -> str:
+    """Format a measurement or counter while preserving unsupported/null as N/A."""
+    return format(value, spec) if value is not None else "N/A"
 
 
 data_bp = Blueprint("data_bp", __name__)
@@ -61,19 +71,16 @@ def _append_connection_monitor_trends(data: list[dict], hours: int, end: datetim
     a lightweight latency series here without coupling the card to a second
     request path.
     """
-    cfg = current_runtime().config_manager
-    data_dir = getattr(cfg, "data_dir", None)
-    if not data_dir:
-        return
-
-    db_path = os.path.join(data_dir, "connection_monitor.db")
+    db_path = os.path.join(current_runtime().config_manager.data_dir, "connection_monitor.db")
     if not os.path.exists(db_path):
         return
 
     try:
         from app.modules.connection_monitor.storage import ConnectionMonitorStorage
 
-        storage = ConnectionMonitorStorage(db_path)
+        storage = current_runtime().derived_storage.get(
+            (ConnectionMonitorStorage, db_path), lambda: ConnectionMonitorStorage(db_path)
+        )
         enabled_targets = [t for t in storage.get_targets() if t.get("enabled")]
         if not enabled_targets:
             return
@@ -105,7 +112,7 @@ def _append_connection_monitor_trends(data: list[dict], hours: int, end: datetim
             aggregated = aggregated[::step]
         for bucket, latency_ms in aggregated:
             data.append({
-                "timestamp": datetime.fromtimestamp(bucket, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timestamp": epoch_to_utc(bucket),
                 "source": "connection_monitor",
                 "connection_monitor_latency_ms": latency_ms,
             })
@@ -113,16 +120,13 @@ def _append_connection_monitor_trends(data: list[dict], hours: int, end: datetim
         log.debug("Unable to append Connection Monitor trend data", exc_info=True)
 
 
-def _append_speedtest_trends(data: list[dict], db_path: str, hours: int, end: datetime) -> None:
+def _append_speedtest_trends(data: list[dict], hours: int, end: datetime) -> None:
     """Add Speedtest download/upload rows for dashboard sparklines."""
     try:
-        from app.modules.speedtest.storage import SpeedtestStorage
-
         start = end - timedelta(hours=hours)
-        storage = SpeedtestStorage(db_path)
-        for row in storage.get_speedtest_in_range(
-            start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        for row in core_derived_storage(SpeedtestStorage).get_speedtest_in_range(
+            start.strftime(UTC_FMT),
+            end.strftime(UTC_FMT),
         ):
             data.append({
                 "timestamp": row["timestamp"],
@@ -132,9 +136,6 @@ def _append_speedtest_trends(data: list[dict], db_path: str, hours: int, end: da
             })
     except Exception:
         log.debug("Unable to append Speedtest trend data", exc_info=True)
-
-
-_UTC_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 @data_bp.route("/api/trends/signal")
@@ -165,8 +166,8 @@ def api_trends():
     if not _storage:
         return jsonify([])
     range_type = (request.args.get("range", "1d") or "1d").strip().lower()
-    date_str = request.args.get("date", datetime.now().strftime("%Y-%m-%d"))
     tz_name = get_tz_name(current_runtime().config_manager)
+    date_str = request.args.get("date") or local_today(tz_name)
 
     hours = parse_time_range_hours(range_type, default="1d", allow_legacy=True)
     if hours is None:
@@ -196,8 +197,8 @@ def api_trends():
             end = datetime.now(timezone.utc)
         else:
             start = end - timedelta(hours=hours)
-            data = _storage.get_summary_between(start.strftime(_UTC_FMT), end.strftime(_UTC_FMT))
-        _append_speedtest_trends(data, _storage.db_path, hours, end)
+            data = _storage.get_summary_between(start.strftime(UTC_FMT), end.strftime(UTC_FMT))
+        _append_speedtest_trends(data, hours, end)
         _append_connection_monitor_trends(data, hours, end)
         data.sort(key=lambda row: row.get("timestamp") or "")
     localize_timestamps(data, tz_name)
@@ -209,7 +210,6 @@ def api_trends():
 def api_export():
     """Generate a structured markdown report for LLM analysis."""
     _storage = current_runtime().storage
-    _config_manager = current_runtime().config_manager
     state = current_runtime().get_state()
     analysis = state.get("analysis")
     if not analysis:
@@ -224,10 +224,10 @@ def api_export():
     us = analysis["us_channels"]
     ts = state.get("last_update", "unknown")
 
-    isp = _config_manager.get("isp_name", "") if _config_manager else ""
+    isp = current_runtime().config_manager.get("isp_name", "")
     conn = state.get("connection_info") or {}
-    ds_mbps = conn.get("max_downstream_kbps", 0) // 1000 if conn else 0
-    us_mbps = conn.get("max_upstream_kbps", 0) // 1000 if conn else 0
+    ds_mbps = (conn.get("max_downstream_kbps") or 0) // 1000
+    us_mbps = (conn.get("max_upstream_kbps") or 0) // 1000
 
     lines = [
         "# DOCSight – DOCSIS Cable Connection Status Report",
@@ -248,12 +248,12 @@ def api_export():
         "| Metric | Value |",
         "|--------|-------|",
         f"| Downstream Channels | {s.get('ds_total', 0)} |",
-        f"| DS Power (Min/Avg/Max) | {s.get('ds_power_min')} / {s.get('ds_power_avg')} / {s.get('ds_power_max')} dBmV |",
-        f"| DS SNR (Min/Avg) | {s.get('ds_snr_min')} / {s.get('ds_snr_avg')} dB |",
-        f"| DS Correctable Errors | {_format_error_count(_summary_error_count(s, 'ds_correctable_errors'))} |",
-        f"| DS Uncorrectable Errors | {_format_error_count(_summary_error_count(s, 'ds_uncorrectable_errors'))} |",
+        f"| DS Power (Min/Avg/Max) | {_format_optional(s.get('ds_power_min'))} / {_format_optional(s.get('ds_power_avg'))} / {_format_optional(s.get('ds_power_max'))} dBmV |",
+        f"| DS SNR (Min/Avg) | {_format_optional(s.get('ds_snr_min'))} / {_format_optional(s.get('ds_snr_avg'))} dB |",
+        f"| DS Correctable Errors | {_format_optional(_summary_error_count(s, 'ds_correctable_errors'), ',')} |",
+        f"| DS Uncorrectable Errors | {_format_optional(_summary_error_count(s, 'ds_uncorrectable_errors'), ',')} |",
         f"| Upstream Channels | {s.get('us_total', 0)} |",
-        f"| US Power (Min/Avg/Max) | {s.get('us_power_min')} / {s.get('us_power_avg')} / {s.get('us_power_max')} dBmV |",
+        f"| US Power (Min/Avg/Max) | {_format_optional(s.get('us_power_min'))} / {_format_optional(s.get('us_power_avg'))} / {_format_optional(s.get('us_power_max'))} dBmV |",
         "",
         "## Downstream Channels",
         "| Ch | Frequency | Power (dBmV) | SNR (dB) | Modulation | Corr. Errors | Uncorr. Errors | DOCSIS | Health |",
@@ -265,8 +265,8 @@ def api_export():
         err_corr = f"{corr:,}" if corr is not None else "-"
         err_uncorr = f"{uncorr:,}" if uncorr is not None else "-"
         lines.append(
-            f"| {ch.get('channel_id','')} | {ch.get('frequency','')} | {ch.get('power','')} "
-            f"| {ch.get('snr', '-')} | {ch.get('modulation','')} "
+            f"| {ch.get('channel_id','')} | {ch.get('frequency','')} | {_format_optional(ch.get('power'))} "
+            f"| {_format_optional(ch.get('snr'))} | {ch.get('modulation','')} "
             f"| {err_corr} | {err_uncorr} "
             f"| {ch.get('docsis_version','')} | {ch.get('health','')} |"
         )
@@ -278,7 +278,7 @@ def api_export():
     ]
     for ch in us:
         lines.append(
-            f"| {ch.get('channel_id','')} | {ch.get('frequency','')} | {ch.get('power','')} "
+            f"| {ch.get('channel_id','')} | {ch.get('frequency','')} | {_format_optional(ch.get('power'))} "
             f"| {ch.get('modulation','')} | {ch.get('multiplex','')} "
             f"| {ch.get('docsis_version','')} | {ch.get('health','')} |"
         )
@@ -299,17 +299,18 @@ def api_export():
                 "|-----------|----------|------|---------|",
             ]
             for ev in events:
+                # Messages can contain user text such as target labels (#1106). Escape
+                # pipes, and the backslashes right before them so they are kept as text.
+                message = re.sub(
+                    r"(\\*)\|",
+                    lambda m: m.group(1) * 2 + "\\|",
+                    " ".join(str(ev["message"]).split()),
+                )
                 lines.append(
-                    f"| {ev['timestamp']} | {ev['severity']} | {ev['event_type']} | {ev['message']} |"
+                    f"| {ev['timestamp']} | {ev['severity']} | {ev['event_type']} | {message} |"
                 )
 
-        speedtests = []
-        try:
-            from app.modules.speedtest.storage import SpeedtestStorage
-            _ss = SpeedtestStorage(_storage.db_path)
-            speedtests = _ss.get_recent_speedtests(limit=speedtest_limit)
-        except (ImportError, Exception):
-            pass
+        speedtests = core_derived_storage(SpeedtestStorage).get_recent_speedtests(limit=speedtest_limit)
         if speedtests:
             lines += [
                 "",
@@ -325,12 +326,7 @@ def api_export():
                 )
 
         if mode == "full":
-            try:
-                from app.modules.journal.storage import JournalStorage
-                _js = JournalStorage(_storage.db_path)
-                entries = _js.get_active_entries()
-            except (ImportError, Exception):
-                entries = []
+            entries = core_derived_storage(JournalStorage).get_active_entries()
             if entries:
                 lines += ["", "## Incident Journal"]
                 for inc in entries:
@@ -342,9 +338,7 @@ def api_export():
     # ── Dynamic reference values from active threshold profile ──
     from app import analyzer as _analyzer
     _thresh = _analyzer.get_thresholds()
-
-    _meta = _analyzer._t().get("_meta", {})
-    profile_name = _meta.get("operator", "Active Profile")
+    profile_name = _analyzer.active_threshold_profile()["label"] or "Active Profile"
 
     lines += ["", f"## Reference Values ({profile_name})", ""]
 
@@ -357,7 +351,8 @@ def api_export():
     for mod in sorted(k for k in _ds if not k.startswith("_")):
         t = _ds[mod]
         g = t.get("good", [0, 0])
-        w = t.get("warning", [0, 0])
+        # Without a warning band the analyzer tolerates only the good band.
+        w = t.get("warning", g)
         c = t.get("critical", [0, 0])
         lines.append(f"| {mod} | {g[0]} to {g[1]} | {w[0]} to {w[1]} | < {c[0]} or > {c[1]} |")
 
@@ -371,9 +366,20 @@ def api_export():
     for key in sorted(k for k in _us if not k.startswith("_")):
         t = _us[key]
         g = t.get("good", [0, 0])
-        w = t.get("warning", [0, 0])
+        w = t.get("warning", g)
         c = t.get("critical", [0, 0])
-        lines.append(f"| {key} | {g[0]} to {g[1]} | {w[0]} to {w[1]} | < {c[0]} or > {c[1]} |")
+        if key == "ofdma":
+            # Low OFDMA power is not rated, only levels below P1.6min.
+            low = OFDMA_MIN_PLAUSIBLE_POWER_DBMV
+            lines.append(f"| {key} | {low} to {g[1]} | {low} to {w[1]} | > {c[1]} |")
+        else:
+            lines.append(f"| {key} | {g[0]} to {g[1]} | {w[0]} to {w[1]} | > {c[1]} |")
+    lines.append("")
+    lines.append("Low upstream power on its own is rated at most marginal.")
+    lines.append(
+        "Low OFDMA upstream power is not rated, because the specification defines no OFDM level range; "
+        f"levels below {OFDMA_MIN_PLAUSIBLE_POWER_DBMV} dBmV (DOCSIS 3.1 P1.6min) are rated marginal."
+    )
 
     lines += [
         "",
@@ -387,7 +393,7 @@ def api_export():
         lines.append(
             f"| {mod} "
             f"| >= {t.get('good_min', 0)} "
-            f"| >= {t.get('warning_min', 0)} "
+            f"| >= {t.get('warning_min', t.get('good_min', 0))} "
             f"| < {t.get('critical_min', 0)} |"
         )
 
@@ -409,6 +415,33 @@ def api_export():
     return jsonify({"text": "\n".join(line for line in lines if line is not None)})
 
 
+@data_bp.route("/api/history/delete-before", methods=["POST"])
+@require_auth(session_only=True)
+def api_delete_history_before():
+    """Delete modem history before a local day, for example the readings from before a router reset."""
+    storage = current_runtime().storage
+    if not storage:
+        return jsonify({"success": False, "error": "Storage not initialized"}), 503
+    tz_name = get_tz_name(current_runtime().config_manager)
+    data = request.get_json(silent=True)
+    day = data.get("date") if isinstance(data, dict) else None
+    try:
+        cutoff = local_date_to_utc_range(day, tz_name)[0] if isinstance(day, str) and valid_date(day) else None
+    except OverflowError:  # a day near year 1 has no UTC start in an eastern timezone
+        cutoff = None
+    if cutoff is None:
+        return jsonify({"success": False, "error": "Invalid date"}), 400
+    if day > local_today(tz_name):
+        return jsonify({"success": False, "error": "The date lies in the future"}), 400
+    try:
+        deleted = storage.delete_history_before(cutoff, day)
+    except RuntimeError:
+        audit_log.warning("History deletion before %s failed partway: ip=%s", day, _get_client_ip())
+        return jsonify({"success": False, "error": "Deleting the history failed. See the DOCSight log for details."}), 500
+    audit_log.info("History deleted before %s: %d rows ip=%s", day, deleted, _get_client_ip())
+    return jsonify({"success": True, "deleted": deleted})
+
+
 @data_bp.route("/api/snapshots")
 @require_auth
 def api_snapshots():
@@ -426,29 +459,30 @@ def api_snapshot_at():
 
     ``time`` is wall-clock time in the configured zone, as the charts show it;
     ``step`` -1 or 1 moves to the previous or next snapshot. The previous
-    snapshot's uncorrectable counter lets the panel show new errors.
+    snapshot's uncorrectable counter lets the panel show new errors, when both
+    totals add up the same number of channels.
     """
     storage = current_runtime().storage
     if not storage:
         return jsonify({"error": "No storage"}), 500
-    value = (request.args.get("time") or "")[:19]
+    local = parse_local_time(request.args.get("time"))
     step = request.args.get("step", "0")
     if step not in ("-1", "0", "1"):
         return jsonify({"error": "step must be -1, 0 or 1"}), 400
-    try:
-        datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-        return jsonify({"error": "time must be YYYY-MM-DDTHH:MM:SS"}), 400
+    if local is None:
+        return jsonify({"error": "time must be YYYY-MM-DDTHH:MM[:SS]"}), 400
     tz_name = get_tz_name(current_runtime().config_manager)
-    timestamp = storage.get_snapshot_timestamp_near(local_to_utc(value, tz_name), int(step))
+    timestamp = storage.get_snapshot_timestamp_near(local_to_utc(local.strftime("%Y-%m-%dT%H:%M:%S"), tz_name), int(step))
     snapshot = storage.get_snapshot(timestamp) if timestamp else None
     if not snapshot:
         return jsonify({"error": "Snapshot not found"}), 404
     snapshot.pop("raw_data", None)
     previous = storage.get_snapshot_summary_before(timestamp)
+    snapshot["summary"]["ds_uncorrectable_channels"] = uncorrectable_channels(snapshot["summary"])
     payload = {
         "snapshot": snapshot,
         "previous_uncorrectable": previous.get("ds_uncorrectable_errors") if previous else None,
+        "previous_uncorrectable_channels": uncorrectable_channels(previous) if previous else None,
         "has_previous": previous is not None,
         "has_next": storage.get_snapshot_timestamp_near(timestamp, 1) is not None,
     }
@@ -466,4 +500,5 @@ def api_snapshot(timestamp):
     snap = _storage.get_snapshot(timestamp)
     if not snap:
         return jsonify({"error": "Snapshot not found"}), 404
+    snap.pop("raw_data", None)
     return jsonify(snap)

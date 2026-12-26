@@ -4,20 +4,21 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from html import escape, unescape
 from pathlib import Path
 
 import pytest
 
 from app.analyzer import analyze, get_thresholds
-from app.signal_health_view import (
-    build_home_snr_display_context,
-    build_metric_ranges,
-    _snr_channel_family,
-)
+from app.signal_health_view import build_home_snr_display_context, build_metric_ranges
 from app.config import ConfigManager
+from app.i18n import get_translations
+from app.module_contributions import validate_thresholds
 from app.storage import SnapshotStorage
 from app.modules.bnetz.storage import BnetzStorage
+from app.modules.speedtest.storage import SpeedtestStorage
 from app.runtime import current_runtime
+from tests.conftest import error_counter_coverage, mixed_error_counter_summary
 
 
 def _metric_card(html, label):
@@ -163,43 +164,33 @@ def _configure_speedtest(config_mgr):
     })
 
 
-class TestIndexRoute:
-    @pytest.mark.parametrize("family", ["sc_qam", "ofdm"])
-    @pytest.mark.parametrize("legacy_fields", [
-        {"type": "OFDM", "modulation": "4096QAM", "docsis_version": "3.1"},
-        {"type": "SC-QAM", "modulation": "256QAM", "docsis_version": "3.0"},
-        {"profile_modulation": "256QAM", "docsis_version": "3.1"},
-    ])
-    def test_snr_channel_family_metadata_is_authoritative(self, family, legacy_fields):
-        assert _snr_channel_family({**legacy_fields, "channel_family": family}) == family
-
-    @pytest.mark.parametrize(
-        ("channel", "family"),
-        [
-            ({"modulation": "256QAM", "docsis_version": "3.1"}, "sc_qam"),
-            ({"type": "256QAM", "docsis_version": "3.1"}, "ofdm"),
-            ({"type": "SC-QAM", "docsis_version": "3.1"}, "sc_qam"),
-            ({"modulation": "1024QAM", "docsis_version": "3.1"}, "ofdm"),
-            ({"modulation": "4096QAM", "docsis_version": "3.1"}, "ofdm"),
-            ({"type": "OFDM", "modulation": "1024QAM", "docsis_version": "3.1"}, "ofdm"),
-            ({"type": "OFDM", "modulation": "4096QAM", "docsis_version": "3.1"}, "ofdm"),
-            ({"profile_modulation": "256QAM", "docsis_version": "3.1"}, "ofdm"),
-            ({"channel_type": "OFDM", "modulation": "256QAM"}, "ofdm"),
-            ({}, "unknown"),
-        ],
+def _render_generic_speedtest_dashboard(app, tmp_path, analysis):
+    """Render the dashboard of a generic router with a configured, recent speedtest."""
+    mgr = ConfigManager(str(tmp_path / "data_speed"))
+    mgr.save({
+        "modem_type": "generic",
+        "speedtest_tracker_url": "http://speedtest.local",
+        "speedtest_tracker_token": "testtoken123",
+        "booked_download": 250,
+        "booked_upload": 50,
+    })
+    current_runtime().config_manager = mgr
+    current_runtime().storage = None
+    current_runtime().update_state(
+        analysis=analysis,
+        speedtest_latest={
+            "download_mbps": 230.5,
+            "upload_mbps": 41.2,
+            "ping_ms": 12.0,
+            "jitter_ms": 1.5,
+            "packet_loss_pct": 0,
+        },
     )
-    def test_snr_channel_family_legacy_fallback(self, channel, family):
-        assert _snr_channel_family(channel) == family
+    with app.test_client() as c:
+        return c.get("/")
 
-    @pytest.mark.parametrize("metadata", [None, "unknown", "invalid", "ofdma", "OFDM", [], {}])
-    @pytest.mark.parametrize(("channel", "family"), [
-        ({"profile_modulation": "256QAM", "docsis_version": "3.1"}, "ofdm"),
-        ({"modulation": "256QAM", "docsis_version": "3.0"}, "sc_qam"),
-        ({}, "unknown"),
-    ])
-    def test_snr_channel_family_invalid_metadata_falls_back(self, metadata, channel, family):
-        assert _snr_channel_family({**channel, "channel_family": metadata}) == family
 
+class TestIndexRoute:
     def test_home_snr_preserves_analyzer_ofdm_profile_family(self):
         raw = {
             "channelDs": {"docsis31": [{
@@ -278,10 +269,9 @@ class TestIndexRoute:
         assert "ds_sc_qam_snr" not in ranges
         assert "ds_ofdm_mer" not in ranges
 
-    def test_redirect_to_setup_when_unconfigured(self, tmp_path):
+    def test_redirect_to_setup_when_unconfigured(self, tmp_path, app):
         mgr = ConfigManager(str(tmp_path / "data2"))
         current_runtime().config_manager = mgr
-        app.config["TESTING"] = True
         with app.test_client() as c:
             resp = c.get("/")
             assert resp.status_code == 302
@@ -293,10 +283,24 @@ class TestIndexRoute:
         assert resp.status_code == 200
         assert b"DOCSight" in resp.data
 
-    def test_index_with_lang(self, client, sample_analysis):
+    def test_index_renders_without_a_modem_reported_upstream_speed(self, client, sample_analysis):
+        current_runtime().update_state(
+            analysis=sample_analysis, connection_info={"max_downstream_kbps": 1000000, "max_upstream_kbps": None},
+        )
+        resp = client.get("/?lang=en")
+        assert (resp.status_code, "1000/0 MBit/s" in resp.get_data(as_text=True)) == (200, True)
+
+    def test_dashboard_fragment_holds_only_what_the_refresh_swaps(self, client, sample_analysis):
         current_runtime().update_state(analysis=sample_analysis)
-        resp = client.get("/?lang=de")
-        assert resp.status_code == 200
+        full = client.get("/").get_data(as_text=True)
+        fragment = client.get("/?fragment=dashboard").get_data(as_text=True)
+
+        assert re.findall(r'<div id="([\w-]+)"', fragment)[:1] == ["view-dashboard"]
+        assert 'id="channel-current-values"' in fragment and 'id="channel-families"' in fragment
+        for absent in ("<html", "<script", 'id="view-trends"', 'id="view-channels"', 'id="topnav"'):
+            assert absent not in fragment
+        assert fragment.count("<div") == fragment.count("</div>")
+        assert len(fragment) < len(full) / 5
 
     def test_saved_server_theme_takes_precedence_over_the_system_preference(self, client, config_mgr, sample_analysis):
         current_runtime().update_state(analysis=sample_analysis)
@@ -426,14 +430,14 @@ class TestIndexRoute:
         assert "55.6 Mbit/s" in html_de
         assert "30.7 Mbit/s" in html_de
 
-    def test_modulation_template_shows_capacity_scope_and_caveats(self):
+    def test_modulation_template_shows_capacity_scope_and_caveats(self, app):
         template_path = (
             Path(__file__).resolve().parents[2]
             / "app" / "modules" / "modulation" / "templates" / "modulation_tab.html"
         )
         template = app.jinja_env.from_string(template_path.read_text(encoding="utf-8"))
 
-        html = template.render(t={})
+        html = template.render(t=get_translations("en"))
 
         assert 'id="modulation-capacity-panel"' in html
         assert "Calculated SC-QAM gross capacity" in html
@@ -450,19 +454,6 @@ class TestIndexRoute:
         assert 'id="mod-cap-us-current"' in html
         assert "Above tariff samples" not in html
         assert "Selected period" in html
-
-    def test_speed_kpi_links_to_speedtest_view_and_uses_rabbit_icon(self, client, config_mgr, sample_analysis):
-        _configure_speedtest(config_mgr)
-        current_runtime().update_state(analysis=sample_analysis, speedtest_latest=_latest_speedtest())
-
-        resp = client.get("/?lang=en")
-
-        assert resp.status_code == 200
-        html = resp.get_data(as_text=True)
-        kpi = _kpi(html, "home-kpi-speedtest")
-        assert '<a class="home-kpi-link" href="#speedtest">' in kpi
-        assert 'data-lucide="rabbit"' in kpi
-        assert 'id="metric-speed-card"' not in html
 
     def test_no_docsis_speed_kpi_card_links_to_speedtest_view_and_uses_rabbit_icon(self, client, config_mgr, no_docsis_analysis):
         _configure_speedtest(config_mgr)
@@ -511,15 +502,9 @@ class TestIndexRoute:
         sample_analysis["summary"]["ds_correctable_errors"] = None
         sample_analysis["summary"]["ds_uncorrectable_errors"] = 1000
         sample_analysis["summary"]["ds_uncorr_pct"] = None
-        sample_analysis["summary"]["error_counter_coverage"] = {
-            "total_channels": 1,
-            "correctable_channels": 0,
-            "uncorrectable_channels": 1,
-            "comparable_channels": 0,
-            "partial_channels": 1,
-            "unsupported_channels": 0,
-            "families": {},
-        }
+        sample_analysis["summary"]["error_counter_coverage"] = error_counter_coverage(
+            total=1, correctable=0, uncorrectable=1, comparable=0, partial=1,
+        )
         current_runtime().update_state(analysis=sample_analysis)
 
         resp = client.get("/")
@@ -533,25 +518,8 @@ class TestIndexRoute:
         assert b"None Corr" not in resp.data
 
     def test_index_mixed_error_support_labels_comparable_ratio_scope(self, client, sample_analysis):
-        sample_analysis["summary"].update({
-            "errors_supported": True,
-            "ds_correctable_errors": 9900,
-            "ds_uncorrectable_errors": 1100,
-            "ds_comparable_correctable_errors": 9900,
-            "ds_comparable_uncorrectable_errors": 100,
-            "ds_uncorr_pct": 1.0,
-            "health": "warning",
-            "health_issues": ["uncorr_errors_high"],
-            "error_counter_coverage": {
-                "total_channels": 2,
-                "correctable_channels": 1,
-                "uncorrectable_channels": 2,
-                "comparable_channels": 1,
-                "partial_channels": 1,
-                "unsupported_channels": 0,
-                "families": {},
-            },
-        })
+        sample_analysis["summary"].update(mixed_error_counter_summary())
+        sample_analysis["summary"].update(health="warning", health_issues=["uncorr_errors_high"])
         current_runtime().update_state(analysis=sample_analysis)
 
         resp = client.get("/")
@@ -895,15 +863,137 @@ class TestIndexRoute:
         assert injected_ranges["ds_ofdm_mer"]["good_label"] == "≥ 45 dB"
         assert injected_ranges["ds_ofdm_mer"]["bands"] != metric_ranges["ds_ofdm_mer"]["bands"]
 
-    def test_unreported_power_and_snr_are_missing_not_good(self, sample_analysis):
+    @pytest.mark.parametrize("unusable_limits", [False, True])
+    def test_unreported_power_and_snr_are_missing_not_good(self, sample_analysis, unusable_limits):
         for key in ("ds_power_avg", "us_power_avg", "ds_snr_avg"):
             sample_analysis["summary"][key] = None
         for channel in sample_analysis["ds_channels"]:
             channel["snr"] = None
-        ranges = build_metric_ranges(sample_analysis, get_thresholds())
+        thresholds = get_thresholds()
+        if unusable_limits:
+            # Profile validation accepts these; without a reading nothing is rated, so nothing may fail.
+            thresholds["downstream_power"]["256QAM"]["good"] = None
+            thresholds["upstream_power"]["sc_qam"]["warning"] = ["37.1", "51"]
+            thresholds["snr"]["256QAM"]["critical_min"] = "29"
+        ranges = build_metric_ranges(sample_analysis, thresholds)
         assert ranges["ds_power"]["health"] == "missing"
         assert ranges["us_power"]["health"] == "missing"
         assert ranges["snr"]["health"] == "missing"
+
+    def test_low_upstream_power_card_is_at_most_warning(self, sample_analysis):
+        summary = sample_analysis["summary"]
+        summary.update(us_power_min=33.0, us_power_avg=34.0, us_power_max=35.0)
+        summary["signal_families"] = {
+            "downstream": {"families": {}},
+            "upstream": {"families": {
+                "sc_qam": {"power": _family_metric("warning", 34.0, 33.0, 35.0)},
+                "ofdma": {"power": _family_metric("warning", 30.0, 30.0, 30.0)},
+            }},
+        }
+
+        ranges = build_metric_ranges(sample_analysis, get_thresholds())
+
+        for key in ("us_power", "us_sc_qam_power"):
+            assert ranges[key]["health"] == "warn", key
+            assert ranges[key]["bands"][0]["kind"] == "warn", key
+            assert ranges[key]["bands"][-1]["kind"] == "crit", key
+
+    @pytest.mark.parametrize("value, health", [(30.0, "good"), (17.0, "good"), (16.0, "warn"), (49.0, "warn"), (51.0, "crit")])
+    def test_ofdma_power_card_rates_only_the_high_side_and_implausible_levels(self, sample_analysis, value, health):
+        """Low OFDMA power is not rated, so the card must not contradict the analyzer."""
+        sample_analysis["summary"]["signal_families"] = {
+            "downstream": {"families": {}},
+            "upstream": {"families": {"ofdma": {"power": _family_metric("good", value, value, value)}}},
+        }
+
+        ranges = build_metric_ranges(sample_analysis, get_thresholds())
+
+        ofdma = ranges["us_ofdma_power"]
+        assert ofdma["health"] == health
+        assert [band["kind"] for band in ofdma["bands"]] == ["good", "tolerated", "warn", "crit"]
+        assert ofdma["good_label"] == "<= 47 dBmV"
+
+    def test_high_upstream_and_low_downstream_power_cards_stay_critical(self, sample_analysis):
+        sample_analysis["summary"].update(us_power_avg=55.0, ds_power_avg=-9.0)
+
+        ranges = build_metric_ranges(sample_analysis, get_thresholds())
+
+        assert ranges["us_power"]["health"] == "crit"
+        assert ranges["ds_power"]["health"] == "crit"
+        assert ranges["ds_power"]["bands"][0]["kind"] == "crit"
+
+    @pytest.mark.parametrize("ofdm_row, ofdm_power, ofdma_row, labels", [
+        ({"good": [-12, 12], "warning": [-15, 15]}, "-10.0", None,
+         {"ds_ofdm_power": ["-8 dBmV", "-8 - 12 dBmV", "20 dBmV"]}),
+        # The fallback critical band leaves no room for this good and warning band.
+        ({"good": [-14, -10], "warning": [-16, -9]}, "-8.5", None, {"ds_ofdm_power": ["-8 dBmV", "—", "20 dBmV"]}),
+        # Low OFDMA power is not rated, so the warning minimum must not widen the fallback good band.
+        ({"good": [-12, 12], "warning": [-15, 15]}, "-10.0", {"warning": [48, 52], "critical": [44, 55]},
+         {"us_ofdma_power": ["44 dBmV", "<= 47 dBmV", "55 dBmV"]}),
+        # An OFDMA critical minimum above the good band only scales the bar, which must still start in the good band.
+        ({"good": [-12, 12], "warning": [-15, 15]}, "-10.0",
+         {"good": [46, 48], "warning": [49, 52], "critical": [49, 55]},
+         {"us_ofdma_power": ["48 dBmV", "<= 48 dBmV", "55 dBmV"]}),
+    ])
+    def test_ranges_rate_and_draw_like_the_analyzer_when_the_profile_omits_a_band(
+        self, monkeypatch, ofdm_row, ofdm_power, ofdma_row, labels
+    ):
+        """A contributed profile may leave out any band; the bars must fill it in like the analyzer."""
+        profile = {
+            "downstream_power": {
+                "_default": "256QAM",
+                "256QAM": {"good": [-4, 13], "warning": [-6, 15]},
+                "ofdm": ofdm_row,
+            },
+            "upstream_power": {"_default": "sc_qam", "sc_qam": {"warning": [37.1, 51.0], "critical": [35, 53]}},
+            "snr": {
+                "_default": "256QAM",
+                "256QAM": {"good_min": 33, "critical_min": 29},
+                "ofdm": {"good_min": 27, "warning_min": 25.5},
+            },
+        }
+        upstream = [{"channelID": 3, "frequency": "37 MHz", "powerLevel": "45.0", "modulation": "64QAM",
+                     "type": "ATDMA", "multiplex": "ATDMA"}]
+        if ofdma_row:
+            profile["upstream_power"]["ofdma"] = ofdma_row
+            upstream.append({"channelID": 9, "frequency": "30-65 MHz", "powerLevel": "47.5", "modulation": "OFDMA",
+                             "type": "OFDMA", "multiplex": "OFDMA", "profile_modulation": "1024QAM"})
+        validate_thresholds(profile)
+        monkeypatch.setattr("app.analyzer._thresholds", profile)
+        analysis = analyze({
+            "docsis": "3.1",
+            "downstream": [
+                {"channelID": 1, "frequency": "602 MHz", "powerLevel": "18.0", "modulation": "256QAM",
+                 "mer": "31.0", "type": "SC-QAM", "corrErrors": 0, "nonCorrErrors": 0},
+                {"channelID": 33, "frequency": "751 MHz", "powerLevel": ofdm_power, "modulation": "OFDM",
+                 "mer": "28.5", "type": "OFDM", "corrErrors": 0, "nonCorrErrors": 0},
+            ],
+            "upstream": upstream,
+        })
+        sc_qam, ofdm = analysis["ds_channels"]
+        us_channels = analysis["us_channels"]
+
+        ranges = build_metric_ranges(analysis, get_thresholds())
+
+        checks = [
+            ("ds_sc_qam_power", sc_qam, "power"), ("ds_sc_qam_snr", sc_qam, "snr"),
+            ("ds_ofdm_power", ofdm, "power"), ("ds_ofdm_mer", ofdm, "snr"),
+            ("us_sc_qam_power", us_channels[0], "power"),
+        ]
+        # The upstream summary averages SC-QAM and OFDMA channels, so it follows one channel only without OFDMA.
+        checks.append(("us_ofdma_power", us_channels[1], "power") if ofdma_row else ("us_power", us_channels[0], "power"))
+        for key, channel, metric in checks:
+            health = channel.get(f"{metric}_health", "good")
+            bar = ranges[key]
+            assert bar["health"] == {"warning": "warn", "critical": "crit"}.get(health, health), key
+            edges = [edge for band in bar["bands"] for edge in (band["left"], round(band["left"] + band["width"], 3))]
+            assert edges == sorted(edges), key
+            under_marker = [b["kind"] for b in bar["bands"] if b["left"] <= bar["marker"] < b["left"] + b["width"]]
+            assert under_marker == [bar["health"]], key
+        assert ofdm["power_health"] == "critical" and ofdm["snr_health"] == "critical"
+        for key, expected in labels.items():
+            assert [ranges[key][k] for k in ("low_label", "good_label", "high_label")] == expected, key
+        assert [ranges["ds_ofdm_mer"][k] for k in ("low_label", "good_label")] == ["29 dB", "≥ 29 dB"]
 
     def test_unreported_power_reads_as_unavailable_on_home_and_in_the_family_readings(self, client, sample_analysis):
         sample_analysis["summary"]["us_power_avg"] = None
@@ -1193,12 +1283,33 @@ class TestIndexRoute:
         assert 'class="hero-modulation-card hero-modulation-warn"' in html
         assert 'href="#modulation"' in html
 
+    def test_home_marks_tolerated_upstream_modulation_instead_of_normal(self, client, sample_analysis):
+        sample_analysis["summary"].update({
+            "health": "tolerated",
+            "health_issues": ["us_modulation_tolerated"],
+        })
+        sample_analysis["us_channels"][0].update({
+            "modulation": "128QAM",
+            "health": "tolerated",
+            "health_detail": "modulation tolerated",
+        })
+        current_runtime().update_state(analysis=sample_analysis)
+
+        resp = client.get("/?lang=en")
+
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        card = html.split('data-modulation-dir="us"', 1)[1].split('class="hero-modulation-card ', 1)[0][:1500]
+        assert 'class="hero-modulation-card hero-modulation-tolerated"' in html
+        assert "Upstream modulation slightly reduced" in card
+        assert "No modulation degradation detected" not in card
+
     @pytest.mark.parametrize(
         ("issue", "detail", "expected_label"),
         [
-            ("ds_modulation_critical", "modulation critical", "Modulation kritisch degradiert"),
-            ("ds_modulation_marginal", "modulation warning", "Modulation degradiert"),
-            ("ds_modulation_tolerated", "modulation tolerated", "Modulation degradiert"),
+            ("ds_modulation_critical", "modulation critical", "Downstream-Modulation kritisch herabgesetzt"),
+            ("ds_modulation_marginal", "modulation warning", "Downstream-Modulation herabgesetzt"),
+            ("ds_modulation_tolerated", "modulation tolerated", "Downstream-Modulation leicht herabgesetzt"),
         ],
     )
     def test_home_translates_downstream_modulation_issues_in_german_dashboard(
@@ -1219,8 +1330,19 @@ class TestIndexRoute:
 
         assert resp.status_code == 200
         html = resp.get_data(as_text=True)
-        assert issue not in html
-        assert expected_label in html
+        # The translation bootstrap JSON carries the report catalog, whose
+        # labels are keyed by issue; only the rendered page must not show it.
+        rendered, bootstrap = html.split('id="docsight-dashboard-bootstrap">', 1)
+        assert issue not in rendered
+        if issue.endswith("_tolerated"):
+            # Tolerated findings stay out of the findings list; only the modulation card labels them.
+            ds_card = rendered.split('data-modulation-dir="ds"', 1)[1].split('class="hero-modulation-card ', 1)[0]
+            assert expected_label in ds_card
+            assert rendered.count(expected_label) == 1
+            translations = json.loads(bootstrap.split("</script>", 1)[0])["translations"]
+            assert translations[f"issue_{issue}"] == expected_label
+        else:
+            assert expected_label in rendered
         assert "Downstream-Details bleiben in der Modulationsansicht" in html
 
     def test_home_marks_critical_upstream_modulation(self, client, sample_analysis):
@@ -1266,44 +1388,43 @@ class TestIndexRoute:
         assert 'class="hero-modulation-card hero-modulation-warn"' not in modulation_context
         assert 'class="hero-modulation-card hero-modulation-crit"' not in modulation_context
 
-    def test_index_with_incomplete_bnetz(self, tmp_path, sample_analysis):
-        """Dashboard hides BNetzA card when entry has NULL fields (#148)."""
+    _BNETZ_CARD = '<span class="metric-label">Broadband Measurement (BNetzA)</span>'
+    _NO_AVERAGES = {"download_measured_avg": None, "upload_measured_avg": None}
+
+    @pytest.mark.parametrize("analysis, changes, shown, hidden", [
+        ("sample_analysis", _NO_AVERAGES, [], ['id="bnetz-source"']),
+        # A share needs a measured average and a booked maximum; otherwise "–" and no bar.
+        ("sample_analysis", {"download_measured_avg": None}, ['id="bnetz-source"', 'home-source-value num">&ndash;</strong>'], ['home-source-bar']),
+        ("sample_analysis", {"download_max": None}, ['home-source-value num">&ndash;</strong>'], ['home-source-bar']),
+        ("sample_analysis", {}, ['<small>% of tariff</small>', 'class="home-source-bar"'], []),
+        ("no_docsis_analysis", _NO_AVERAGES, [], [_BNETZ_CARD]),
+        ("no_docsis_analysis", {"upload_measured_avg": None}, [_BNETZ_CARD, "748 / 1000"], ["0 / 50 Mbit/s"]),
+        ("no_docsis_analysis", {"download_measured_avg": None}, [_BNETZ_CARD, "8 / 50 Mbit/s (16%)"], ["0 / 1000"]),
+        # Without a verdict in the protocol the source and the card say so instead of "No deviation".
+        ("sample_analysis", {"verdict_download": "unknown", "verdict_upload": "unknown"},
+         ['<span class="home-source-meta">Not assessed</span>'], ['home-source-meta">No deviation']),
+        ("no_docsis_analysis", {"verdict_download": "ok", "verdict_upload": "unknown"},
+         ['<span class="badge badge-muted">Not assessed</span>'], ['badge-good">No deviation']),
+    ])
+    def test_bnetz_dashboard_shows_only_measured_directions(
+        self, request, tmp_path, sample_bnetz_parsed, app, analysis, changes, shown, hidden,
+    ):
         mgr = ConfigManager(str(tmp_path / "data_bnetz"))
         mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
         current_runtime().config_manager = mgr
         storage = SnapshotStorage(str(tmp_path / "data_bnetz" / "docsight.db"))
         current_runtime().storage = storage
-        app.config["TESTING"] = True
-        # Save a BNetzA measurement with all numeric fields as None
-        bs = BnetzStorage(storage.db_path)
-        bs.save_bnetz_measurement({
-            "date": "2025-06-01",
-            "measurements_download": [],
-            "measurements_upload": [],
-        })
-        current_runtime().update_state(analysis=sample_analysis)
+        BnetzStorage(storage.db_path).save_bnetz_measurement(
+            {**sample_bnetz_parsed, **changes})
+        current_runtime().update_state(analysis=request.getfixturevalue(analysis))
         with app.test_client() as c:
-            resp = c.get("/")
-        assert resp.status_code == 200
-        assert b"bnetz_has_deviation" not in resp.data  # card should not render
+            html = c.get("/").get_data(as_text=True)
+        assert [text for text in shown if text not in html] == []
+        assert [text for text in hidden if text in html] == []
 
-    def test_no_docsis_shows_placeholder(self, client):
+    def test_no_docsis_shows_placeholder(self, client, no_docsis_analysis):
         """Generic router with empty channels shows no-DOCSIS placeholder."""
-        analysis = {
-            "summary": {
-                "ds_total": 0, "us_total": 0,
-                "ds_power_min": 0, "ds_power_max": 0, "ds_power_avg": 0,
-                "us_power_min": 0, "us_power_max": 0, "us_power_avg": 0,
-                "ds_snr_min": 0, "ds_snr_avg": 0, "ds_snr_max": 0,
-                "ds_correctable_errors": 0, "ds_uncorrectable_errors": 0,
-                "ds_uncorr_pct": 0,
-                "health": "good", "health_issues": [],
-                "us_capacity_mbps": 0,
-            },
-            "ds_channels": [],
-            "us_channels": [],
-        }
-        current_runtime().update_state(analysis=analysis)
+        current_runtime().update_state(analysis=no_docsis_analysis)
         resp = client.get("/")
         assert resp.status_code == 200
         assert b"no-docsis-placeholder" in resp.data
@@ -1311,46 +1432,9 @@ class TestIndexRoute:
         assert b"hero-card" not in resp.data
         assert b"channel-table" not in resp.data
 
-    def test_no_docsis_shows_speedtest_card(self, tmp_path):
+    def test_no_docsis_shows_speedtest_card(self, tmp_path, no_docsis_analysis, app):
         """When has_docsis=false but speedtest is configured, speed card appears."""
-        mgr = ConfigManager(str(tmp_path / "data_speed"))
-        mgr.save({
-            "modem_type": "generic",
-            "speedtest_tracker_url": "http://speedtest.local",
-            "speedtest_tracker_token": "testtoken123",
-            "booked_download": 250,
-            "booked_upload": 50,
-        })
-        current_runtime().config_manager = mgr
-        current_runtime().storage = None
-        app.config["TESTING"] = True
-
-        analysis = {
-            "summary": {
-                "ds_total": 0, "us_total": 0,
-                "ds_power_min": 0, "ds_power_max": 0, "ds_power_avg": 0,
-                "us_power_min": 0, "us_power_max": 0, "us_power_avg": 0,
-                "ds_snr_min": 0, "ds_snr_avg": 0, "ds_snr_max": 0,
-                "ds_correctable_errors": 0, "ds_uncorrectable_errors": 0,
-                "ds_uncorr_pct": 0,
-                "health": "good", "health_issues": [],
-                "us_capacity_mbps": 0,
-            },
-            "ds_channels": [],
-            "us_channels": [],
-        }
-        current_runtime().update_state(
-            analysis=analysis,
-            speedtest_latest={
-                "download_mbps": 230.5,
-                "upload_mbps": 41.2,
-                "ping_ms": 12.0,
-                "jitter_ms": 1.5,
-                "packet_loss_pct": 0,
-            },
-        )
-        with app.test_client() as c:
-            resp = c.get("/")
+        resp = _render_generic_speedtest_dashboard(app, tmp_path, no_docsis_analysis)
         assert resp.status_code == 200
         html = resp.data
         # No-DOCSIS placeholder should still appear
@@ -1361,48 +1445,9 @@ class TestIndexRoute:
         assert b"Ping:" in html
         assert b"12 ms" in html
 
-    def test_speedtest_card_uses_signal_family_card_anatomy(self, tmp_path):
+    def test_speedtest_card_uses_signal_family_card_anatomy(self, tmp_path, no_docsis_analysis, app):
         """Speed card follows the same rows, badge, sparkline, and range anatomy as signal-family cards."""
-        mgr = ConfigManager(str(tmp_path / "data_speed_anatomy"))
-        mgr.save({
-            "modem_type": "generic",
-            "speedtest_tracker_url": "http://speedtest.local",
-            "speedtest_tracker_token": "testtoken123",
-            "booked_download": 250,
-            "booked_upload": 50,
-        })
-        current_runtime().config_manager = mgr
-        current_runtime().storage = None
-        app.config["TESTING"] = True
-
-        analysis = {
-            "summary": {
-                "ds_total": 0, "us_total": 0,
-                "ds_power_min": 0, "ds_power_max": 0, "ds_power_avg": 0,
-                "us_power_min": 0, "us_power_max": 0, "us_power_avg": 0,
-                "ds_snr_min": 0, "ds_snr_avg": 0, "ds_snr_max": 0,
-                "ds_correctable_errors": 0, "ds_uncorrectable_errors": 0,
-                "ds_uncorr_pct": 0,
-                "health": "good", "health_issues": [],
-                "us_capacity_mbps": 0,
-            },
-            "ds_channels": [],
-            "us_channels": [],
-        }
-        current_runtime().update_state(
-            analysis=analysis,
-            speedtest_latest={
-                "download_mbps": 230.5,
-                "upload_mbps": 41.2,
-                "ping_ms": 12.0,
-                "jitter_ms": 1.5,
-                "packet_loss_pct": 0,
-            },
-        )
-
-        with app.test_client() as c:
-            resp = c.get("/")
-
+        resp = _render_generic_speedtest_dashboard(app, tmp_path, no_docsis_analysis)
         assert resp.status_code == 200
         card = _element_by_id(resp.get_data(as_text=True), "metric-speed-card")
         assert '<div class="metric-value-row">' in card
@@ -1525,14 +1570,6 @@ class TestChannelsPageLayout:
         assert html.index('id="channel-panel-status"') < tables[0]
         assert "Channel details" not in html
 
-    def test_status_is_the_default_channels_mode(self, client, sample_analysis):
-        current_runtime().update_state(analysis=sample_analysis)
-        html = client.get("/?lang=en").get_data(as_text=True)
-
-        assert 'class="segmented-option active" data-value="status"' in html
-        assert 'id="channel-panel-timeline" hidden' in html
-        assert 'href="#channels?mode=status"' in html
-
 
 def _kpi(home, kpi_id):
     start = home.rfind("<div", 0, home.index(f'id="{kpi_id}"'))
@@ -1573,14 +1610,85 @@ class TestHomeOverview:
         errors = _kpi(home, "home-kpi-errors")
         assert "Not reported by this modem" in errors
 
-    def test_speedtest_figure_and_source_follow_the_latest_result(self, client, config_mgr, sample_analysis):
+    def test_speedtest_figure_follows_the_latest_result_and_is_not_repeated_as_a_source(self, client, config_mgr, sample_analysis):
         _configure_speedtest(config_mgr)
         home = _dashboard_html(self._render(client, sample_analysis, speedtest_latest=_latest_speedtest()))
 
         kpi = _kpi(home, "home-kpi-speedtest")
         assert "<strong class=\"num\">812</strong>" in kpi and "<strong class=\"num\">54</strong>" in kpi and "Ping 12 ms" in kpi
+        # Download above upload, each with its arrow and a name for screen readers.
+        assert kpi.index('data-lucide="arrow-down"') < kpi.index("812") < kpi.index('data-lucide="arrow-up"') < kpi.index(">54<")
+        assert '<span class="sr-only">Download</span>' in kpi and '<span class="sr-only">Upload</span>' in kpi
         assert 'data-glossary-term-id="speedtest"' in kpi
-        assert '<a class="home-source" href="#speedtest">' in home
+        # The figure above is the speedtest's place on Home; the source row no longer repeats it.
+        assert 'class="home-source" href="#speedtest"' not in home
+
+    def test_speedtest_trace_holds_the_last_20_downloads_oldest_first_and_changes_only_with_a_new_one(self, client, config_mgr, sample_analysis, tmp_path):
+        _configure_speedtest(config_mgr)
+        storage = SnapshotStorage(str(tmp_path / "docsight.db"))
+        current_runtime().storage = storage
+        SpeedtestStorage(storage.db_path).save_speedtest_results(
+            [{"id": i, "timestamp": f"2026-11-{i:02d}T12:00:00Z", "download_mbps": 0 if i == 10 else 200 + i} for i in range(1, 26)]
+            + [{"id": 30, "timestamp": "2026-11-20T13:00:00Z"}])  # missing (null) and historical 0 inside the last 20
+        home = _dashboard_html(self._render(client, sample_analysis, speedtest_latest=_latest_speedtest()))
+
+        values = ",".join(str(200 + i) for i in range(7, 26) if i != 10)  # both null and 0 are skipped in the trace
+        assert f'data-spark-values="{values}"' in _tag_by_id(home, "spark-speed", "canvas")
+        # Home's refresh tag stays the same until a new speedtest arrives.
+        etag = client.get("/?fragment=dashboard&lang=en").headers["ETag"]
+        assert client.get("/?fragment=dashboard&lang=en", headers={"If-None-Match": etag}).status_code == 304
+        # The fragment renders without the full glossary, yet matches the tag the page started with.
+        assert f'data-etag="{escape(etag)}"' in client.get("/?lang=en").get_data(as_text=True)
+        SpeedtestStorage(storage.db_path).save_speedtest_results([{"id": 26, "timestamp": "2026-11-26T12:00:00Z", "download_mbps": 300}])
+        assert client.get("/?fragment=dashboard&lang=en", headers={"If-None-Match": etag}).status_code == 200
+
+    @pytest.mark.parametrize("download, status", [(90, "val-good"), (79.6, "val-good"), (60, "val-warn"), (30, "val-bad"), (0, "val-bad")])
+    def test_share_of_contract_is_colored_like_the_speedtest_card(self, client, config_mgr, sample_analysis, download, status):
+        _configure_speedtest(config_mgr)
+        config_mgr.save({"booked_download": 100, "booked_upload": 50})
+        latest = {**_latest_speedtest(), "download_mbps": download}
+        kpi = _kpi(_dashboard_html(self._render(client, sample_analysis, speedtest_latest=latest)), "home-kpi-speedtest")
+
+        assert f'<span class="{status}">{round(download)}% of contract</span>' in kpi
+
+    @pytest.mark.parametrize("overrides, booked, present, complete", [
+        ({"download_mbps": None, "upload_mbps": None, "ping_ms": None, "jitter_ms": None},
+         {"booked_download": 100, "booked_upload": 50}, ["—"], False),
+        ({"download_mbps": 812.4, "upload_mbps": None, "ping_ms": 12.0},
+         {"booked_download": 1000, "booked_upload": 50}, ["812", "—"], False),
+        ({"download_mbps": None, "upload_mbps": 54.2, "ping_ms": None}, {}, ["54", "—"], False),
+        ({"download_mbps": 0, "upload_mbps": 0, "ping_ms": 12.0},
+         {"booked_download": 100, "booked_upload": 50}, ["0", "MBit/s"], True),
+    ], ids=["failed", "download-only", "upload-only-unbooked", "measured-zero"])
+    def test_dashboard_speedtest_handles_failed_partial_and_real_zero(
+        self, client, config_mgr, sample_analysis, no_docsis_analysis, overrides, booked, present, complete,
+    ):
+        _configure_speedtest(config_mgr)
+        if booked:
+            config_mgr.save(booked)
+        latest = {**_latest_speedtest(), **overrides}
+        docsis_kpi = _kpi(_dashboard_html(self._render(client, sample_analysis, speedtest_latest=latest)), "home-kpi-speedtest")
+        card = _element_by_id(_dashboard_html(self._render(client, no_docsis_analysis, speedtest_latest=latest)), "metric-speed-card")
+        for surface in (docsis_kpi, card):
+            assert all(text in surface for text in present)
+            assert "None" not in surface and "badge-good" not in surface
+            assert ("The last reading failed" in surface) is (not complete)
+            if not complete:
+                assert "of contract" not in surface and "metric-range-viz" not in surface
+                if overrides["download_mbps"] is None and overrides["upload_mbps"] is None:
+                    assert "MBit/s" not in surface
+        if complete:
+            assert "0% of contract" in docsis_kpi
+            assert "badge-crit" in card and "metric-range-viz" in card
+
+    def test_a_single_speedtest_leaves_no_empty_trace(self, client, config_mgr, sample_analysis, tmp_path):
+        _configure_speedtest(config_mgr)
+        storage = SnapshotStorage(str(tmp_path / "docsight.db"))
+        current_runtime().storage = storage
+        SpeedtestStorage(storage.db_path).save_speedtest_results([{"id": 1, "timestamp": "2026-11-01T12:00:00Z", "download_mbps": 240}])
+        kpi = _kpi(_dashboard_html(self._render(client, sample_analysis, speedtest_latest=_latest_speedtest())), "home-kpi-speedtest")
+
+        assert "<strong class=\"num\">812</strong>" in kpi and 'id="spark-speed"' not in kpi
 
     def test_without_speedtest_there_is_no_speedtest_figure_or_source(self, client, sample_analysis):
         home = _dashboard_html(self._render(client, sample_analysis, speedtest_latest=None))
@@ -1652,3 +1760,148 @@ class TestHomeNoticePlacement:
         home = _dashboard_html(self._render(client, monkeypatch, no_docsis_analysis, severities=("info",)))
 
         assert home.index('data-notice-id="info-1"') < home.index('no-docsis-placeholder')
+
+
+class TestUpstreamPowerFindings:
+    """Low and high upstream power are different situations and get their own advice."""
+
+    def _insight(self, client, sample_analysis, issue, lang="en"):
+        analysis = deepcopy(sample_analysis)
+        analysis["summary"]["health"] = "critical" if "critical" in issue else "marginal"
+        analysis["summary"]["health_issues"] = [issue]
+        current_runtime().update_state(analysis=analysis)
+        resp = client.get(f"/?lang={lang}")
+        assert resp.status_code == 200
+        card = re.search(
+            r'<div class="insight-explanation">(.*?)</div>.*?<div class="insight-action"><i data-lucide="arrow-right"></i>(.*?)</div>',
+            resp.get_data(as_text=True),
+            re.S,
+        )
+        assert card, f"no insight card with an action for {issue} ({lang})"
+        return unescape(card.group(1).strip()), unescape(card.group(2).strip())
+
+    @pytest.mark.parametrize("severity", ["critical", "marginal"])
+    def test_low_power_uses_its_own_description_and_action(self, client, sample_analysis, severity):
+        from app.i18n import get_translations
+
+        t = get_translations("en")
+        low_desc, low_action = self._insight(client, sample_analysis, f"us_power_{severity}_low")
+        high_desc, high_action = self._insight(client, sample_analysis, f"us_power_{severity}_high")
+
+        assert low_desc == t[f"issue_us_power_{severity}_low_desc"]
+        assert low_action == t[f"insight_action_us_power_{severity}_low"]
+        assert high_desc == t[f"issue_us_power_{severity}_high_desc"]
+        assert high_action == t[f"insight_action_us_power_{severity}"]
+        assert low_desc != high_desc and low_action != high_action
+        assert "attenuation" in low_desc
+
+    def test_german_separates_low_and_high_advice(self, client, sample_analysis):
+        for severity in ("critical", "marginal"):
+            low = self._insight(client, sample_analysis, f"us_power_{severity}_low", "de")
+            high = self._insight(client, sample_analysis, f"us_power_{severity}_high", "de")
+            assert all(low) and all(high)
+            assert low[0] != high[0] and low[1] != high[1]
+
+
+class TestLowUpstreamPowerDashboard:
+    """Only low upstream power reads as marginal everywhere; stored critical history still renders."""
+
+    @staticmethod
+    def _render(client, analysis):
+        current_runtime().update_state(analysis=analysis)
+        resp = client.get("/?lang=en")
+        assert resp.status_code == 200
+        return resp.get_data(as_text=True)
+
+    @staticmethod
+    def _only_low_analysis():
+        return analyze({
+            "channelDs": {"docsis30": [{
+                "channelID": 1, "frequency": "602 MHz", "powerLevel": "3.0",
+                "modulation": "256QAM", "mse": "-35.0", "corrErrors": 0, "nonCorrErrors": 0,
+            }], "docsis31": []},
+            "channelUs": {"docsis30": [
+                {"channelID": 3, "frequency": "37 MHz", "powerLevel": "34.8", "modulation": "64QAM", "multiplex": "ATDMA"},
+                {"channelID": 4, "frequency": "44 MHz", "powerLevel": "42.0", "modulation": "64QAM", "multiplex": "ATDMA"},
+            ], "docsis31": []},
+        })
+
+    def test_only_low_upstream_power_renders_marginal_with_low_advice(self, client):
+        from app.i18n import get_translations
+
+        t = get_translations("en")
+        html = self._render(client, self._only_low_analysis())
+
+        assert 'class="hero-card glass dashboard-hero health-warn"' in html
+        assert 'data-line-status="warning"' in html
+        assert '<div class="insight-card insight-warn">' in html
+        assert "insight-crit" not in html
+        assert t["issue_us_power_marginal_low_desc"] in unescape(html)
+        assert t["insight_action_us_power_marginal_low"] in unescape(html)
+        assert f'<span class="badge badge-warn" title="{t["ch_power_warning_low"]}">' in html
+        assert "badge badge-crit" not in html
+
+    def test_stored_critical_low_snapshot_still_renders(self, client):
+        from app.i18n import get_translations
+
+        t = get_translations("en")
+        old = self._only_low_analysis()
+        old["analysis_meta"] = {
+            "analyzer_schema": 3,
+            "threshold_profile": {"id": "docsight.thresholds_vfkd", "version": "1.1.0"},
+        }
+        old["summary"].update(health="critical", health_issues=["us_power_critical_low"])
+        old["us_channels"][0].update(
+            health="critical", power_health="critical", health_detail="power critical low"
+        )
+
+        html = unescape(self._render(client, old))
+
+        assert 'class="hero-card glass dashboard-hero health-crit"' in html
+        assert '<div class="insight-card insight-crit">' in html
+        assert t["issue_us_power_critical_low"] in html
+        assert t["issue_us_power_critical_low_desc"] in html
+        assert t["insight_action_us_power_critical_low"] in html
+        assert f'<span class="badge badge-crit" title="{t["ch_power_critical_low"]}">' in html
+
+
+def test_report_dialog_lists_only_what_the_letter_and_pdf_contain(client, sample_analysis):
+    from bs4 import BeautifulSoup
+
+    current_runtime().update_state(analysis=sample_analysis)
+    soup = BeautifulSoup(client.get("/?lang=en").get_data(as_text=True), "html.parser")
+
+    items = [li.get_text(" ", strip=True) for li in soup.select(".report-builder-list li")]
+
+    assert items == [
+        "Signal summary",
+        "Speedtests, Connection Monitor and journal entries from the period, when available",
+        "BNetzA measurement and before/after comparison, if included",
+        "Editable complaint letter text plus a PDF package",
+    ]
+
+
+@pytest.mark.parametrize("change", ["error", "analysis", "lang"])
+def test_dashboard_fragment_answers_304_until_what_it_shows_changes(client, sample_analysis, change):
+    """The refresh fragment carries an ETag over its own markup: unchanged it answers 304, anything
+    Home shows differently gives a new ETag, and the full page names the ETag of its fragment."""
+    current_runtime().update_state(analysis=sample_analysis)
+    first = client.get("/?fragment=dashboard&lang=en")
+    etag = first.headers["ETag"]
+    assert first.status_code == 200 and "no-cache" in first.headers["Cache-Control"]
+    page = client.get("/?lang=en").get_data(as_text=True)
+    assert unescape(re.search(r'data-etag="([^"]+)"', page).group(1)) == etag  # quoted like the header
+    gzipped = client.get("/?fragment=dashboard&lang=en", headers={"Accept-Encoding": "gzip"}).headers["ETag"]
+    assert gzipped == "W/" + etag  # compression weakens the tag, the comparison stays weak
+    for tag, encoding in ((etag, "identity"), (etag, "gzip"), (gzipped, "gzip")):
+        unchanged = client.get("/?fragment=dashboard&lang=en", headers={"If-None-Match": tag, "Accept-Encoding": encoding})
+        assert unchanged.status_code == 304 and not unchanged.data
+    lang = "en"
+    if change == "error":
+        current_runtime().update_state(error="Modem unreachable")
+    elif change == "analysis":
+        current_runtime().update_state(analysis={**sample_analysis, "summary": {**sample_analysis["summary"], "ds_total": 32}})
+    else:
+        lang = "de"
+    changed = client.get(f"/?fragment=dashboard&lang={lang}", headers={"If-None-Match": etag})
+    assert changed.status_code == 200 and changed.headers["ETag"] != etag

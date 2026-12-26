@@ -1,6 +1,9 @@
 """Regression tests for downstream error-counter cohort semantics."""
 
+import pytest
+
 from app.analyzer import analyze, apply_cumulative_error_baseline
+from tests.drivers.driver_format_cases import CASE_BY_ID
 
 
 def _data(*channels):
@@ -131,6 +134,26 @@ def test_schema_3_baseline_uses_comparable_growth_and_keeps_raw_growth_separate(
     assert baseline["ds_raw_uncorrectable_recent_delta"] == 2600
 
 
+@pytest.mark.parametrize("stored_schema", [3, 3.0])
+def test_schema_3_baseline_survives_later_analyzer_schemas(stored_schema):
+    """Later schema bumps do not change counter semantics, so the baseline is kept."""
+    first = analyze(_data(_channel(1, "3.0", 9000, 0, family="sc_qam")))
+    first["analysis_meta"] = {"analyzer_schema": stored_schema}
+    previous = analyze(_data(_channel(1, "3.0", 9900, 100, family="sc_qam")))
+    apply_cumulative_error_baseline(previous, first)
+    previous["analysis_meta"] = {"analyzer_schema": stored_schema}
+    current = analyze(_data(_channel(1, "3.0", 10800, 200, family="sc_qam")))
+
+    apply_cumulative_error_baseline(current, previous)
+
+    baseline = current["summary"]["error_baseline"]
+    assert baseline["schema_baseline"] is False
+    assert baseline["ds_comparable_correctable_baseline"] == 9000
+    assert baseline["ds_comparable_uncorrectable_delta"] == 200
+    assert current["summary"]["ds_uncorr_pct"] == 10.0
+    assert "uncorr_errors_critical" in current["summary"]["health_issues"]
+
+
 def test_uncorrectable_only_growth_stays_out_of_ratio_health():
     previous = analyze(_data(
         _channel(1, "3.0", 10000, 0, family="sc_qam"),
@@ -170,3 +193,34 @@ def test_schema_2_predecessor_establishes_safe_schema_3_baseline():
     assert baseline["ds_comparable_correctable_delta"] == 0
     assert baseline["ds_comparable_uncorrectable_delta"] == 0
     assert current["summary"]["ds_uncorr_pct"] == 0.0
+
+
+@pytest.mark.parametrize("reading", [float("inf"), float("nan"), "inf", "bad"])
+def test_non_finite_or_unreadable_readings_are_unavailable(reading):
+    channel = _channel(1, "3.0", reading, reading, family="sc_qam") | {"powerLevel": reading, "mse": reading}
+    result = analyze(_data(channel))
+
+    ds = result["ds_channels"][0]
+    assert [ds[key] for key in ("power", "snr", "correctable_errors", "uncorrectable_errors")] == [None] * 4
+    assert result["summary"]["ds_correctable_errors"] is None
+    assert result["summary"]["error_counter_coverage"]["unsupported_channels"] == 1
+
+
+@pytest.mark.parametrize(("case_id", "counters"), [
+    ("tc4400_html.success_scqam_ofdm_ofdma", [(3, 30), (9, 1)]),
+    ("vodafone_station_cga_json.success_all_lanes", [(None, None)] * 2),
+    ("vodafone_station_tg_embedded_json.success_all_lanes", [(None, None)] * 2),
+])
+def test_driver_counters_reach_the_analyzer_and_are_absent_when_not_reported(case_id, counters):
+    result = analyze(CASE_BY_ID[case_id].observe().output)
+
+    assert [(ch["correctable_errors"], ch["uncorrectable_errors"]) for ch in result["ds_channels"]] == counters
+
+
+@pytest.mark.parametrize(("raw", "counter"), [
+    (0, 0), ("5", 5), (5.0, 5), (False, None), (0.5, None), (-1, None), ("-1", None),
+])
+def test_counters_are_whole_non_negative_numbers(raw, counter):
+    result = analyze(_data(_channel(1, "3.0", raw, raw, family="sc_qam")))
+
+    assert (result["ds_channels"][0]["correctable_errors"], result["ds_channels"][0]["uncorrectable_errors"]) == (counter, counter)

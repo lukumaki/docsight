@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import logging
 import re
+import socket
+import threading
 import time
-from abc import ABC, abstractmethod
 from urllib.parse import quote, urlsplit
 
 import http_ece
@@ -34,9 +36,27 @@ def _urlsafe_b64decode(value):
     return base64.urlsafe_b64decode(value + b"=" * (-len(value) % 4))
 
 
+def _require_public_endpoint(url):
+    """Raise unless the push endpoint is HTTPS and every address its host resolves to is public."""
+    if url.scheme != "https" or not url.hostname:
+        raise WebPushException("Push endpoint must be an HTTPS URL")
+    try:
+        infos = socket.getaddrinfo(url.hostname, url.port or 443, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError, ValueError):
+        raise WebPushException("Push endpoint host cannot be resolved") from None
+    if not infos:
+        raise WebPushException("Push endpoint host cannot be resolved")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if not ip.is_global or ip.is_multicast:
+            raise WebPushException("Push endpoint resolves to a non-public address")
+
+
 def webpush(subscription_info, data, vapid_private_key, vapid_claims, timeout=10):
     """Encrypt ``data`` for one browser subscription (RFC 8291) and post it with VAPID (RFC 8292)."""
     endpoint = subscription_info["endpoint"]
+    url = urlsplit(endpoint)
+    _require_public_endpoint(url)
     keys = subscription_info["keys"]
     body = http_ece.encrypt(
         data.encode(),
@@ -45,11 +65,10 @@ def webpush(subscription_info, data, vapid_private_key, vapid_claims, timeout=10
         auth_secret=_urlsafe_b64decode(keys["auth"]),
         version="aes128gcm",
     )
-    url = urlsplit(endpoint)
     claims = {**vapid_claims, "aud": f"{url.scheme}://{url.netloc}", "exp": int(time.time()) + 12 * 3600}
     headers = Vapid.from_string(private_key=vapid_private_key).sign(claims)
     headers.update({"Content-Encoding": "aes128gcm", "TTL": "0"})
-    response = requests.post(endpoint, data=body, headers=headers, timeout=timeout)
+    response = requests.post(endpoint, data=body, headers=headers, timeout=timeout, allow_redirects=False)
     if response.status_code > 202:
         raise WebPushException(f"Push failed: HTTP {response.status_code}", response=response)
     return response
@@ -95,16 +114,39 @@ def _safe_endpoint_label(url: str) -> str:
     return f"{parsed.scheme}://{host}{port_label}"
 
 
-class NotificationChannel(ABC):
-    """Base class for notification channels."""
+class NotificationChannel:
+    """Base class for notification channels; send() POSTs the JSON request built by _request()."""
 
-    @abstractmethod
+    _last_error = ""
+
+    def _request(self, payload: NotificationPayload) -> tuple[str, object, dict[str, str]]:
+        """Return the URL, JSON body and headers for one notification."""
+        raise NotImplementedError
+
     def send(self, payload: NotificationPayload) -> bool:
-        """Send a notification payload. Returns True on success."""
+        """Send a notification payload. Returns True on success.
+
+        Failures are logged with the safe label and the status or exception
+        type, never the URL or the exception text.
+        """
+        try:
+            url, body, headers = self._request(payload)
+            requests.post(url, json=body, headers=headers, timeout=10).raise_for_status()
+        except requests.HTTPError as e:
+            self._last_error = f"HTTP {e.response.status_code if e.response is not None else 'unknown'}"
+        except Exception as e:
+            self._last_error = type(e).__name__
+        else:
+            self._last_error = ""
+            return True
+        log.warning("%s POST failed (%s): %s", self._log_name, self._log_label, self._last_error)
+        return False
 
 
 class WebhookChannel(NotificationChannel):
     """HTTP POST webhook — works with ntfy, Discord, Gotify, custom endpoints."""
+
+    _log_name = "Webhook"
 
     def __init__(self, url, headers=None):
         self._url = url
@@ -113,32 +155,14 @@ class WebhookChannel(NotificationChannel):
         if headers:
             self._headers.update(headers)
 
-    def send(self, payload: NotificationPayload) -> bool:
-        try:
-            r = requests.post(
-                self._url,
-                json=payload,
-                headers=self._headers,
-                timeout=10,
-            )
-            r.raise_for_status()
-            return True
-        except requests.HTTPError as e:
-            status = e.response.status_code if e.response is not None else "unknown"
-            log.warning(
-                "Webhook POST failed (%s): HTTP %s (%s)",
-                self._log_label,
-                status,
-                type(e).__name__,
-            )
-            return False
-        except Exception as e:
-            log.warning("Webhook POST failed (%s): %s", self._log_label, type(e).__name__)
-            return False
+    def _request(self, payload):
+        return self._url, payload, self._headers
 
 
 class AppriseChannel(NotificationChannel):
     """Apprise API channel using /notify or /notify/{config_key}."""
+
+    _log_name = "Apprise"
 
     _TYPE_BY_SEVERITY = {
         "info": "info",
@@ -152,7 +176,6 @@ class AppriseChannel(NotificationChannel):
         self._tag = (tag or "").strip()
         self._token = (token or "").strip()
         self._log_label = "Apprise API"
-        self._last_error = ""
 
     @staticmethod
     def _format_body(payload: NotificationPayload) -> str:
@@ -185,36 +208,14 @@ class AppriseChannel(NotificationChannel):
             return f"{self._base_url}/notify/{quote(self._config_key, safe='')}"
         return f"{self._base_url}/notify"
 
-    def send(self, payload: NotificationPayload) -> bool:
-        try:
-            apprise_payload = self._format_payload(payload)
-            if self._tag:
-                apprise_payload["tag"] = self._tag
-            headers = {"Content-Type": "application/json"}
-            if self._token:
-                headers["Authorization"] = f"Bearer {self._token}"
-            r = requests.post(
-                self._notify_url(),
-                json=apprise_payload,
-                headers=headers,
-                timeout=10,
-            )
-            r.raise_for_status()
-            self._last_error = ""
-            return True
-        except requests.HTTPError as e:
-            status = e.response.status_code if e.response is not None else "unknown"
-            self._last_error = f"HTTP {status}"
-            log.warning(
-                "Apprise POST failed (%s): HTTP %s",
-                self._log_label,
-                status,
-            )
-            return False
-        except Exception as e:
-            self._last_error = type(e).__name__
-            log.warning("Apprise POST failed (%s): %s", self._log_label, type(e).__name__)
-            return False
+    def _request(self, payload):
+        apprise_payload = self._format_payload(payload)
+        if self._tag:
+            apprise_payload["tag"] = self._tag
+        headers = {"Content-Type": "application/json"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return self._notify_url(), apprise_payload, headers
 
 
 class WebPushChannel(NotificationChannel):
@@ -224,7 +225,6 @@ class WebPushChannel(NotificationChannel):
         self._storage = storage
         self._vapid_private_key = (vapid_private_key or "").strip()
         self._vapid_subject = (vapid_subject or "mailto:admin@example.com").strip()
-        self._last_error = ""
         self._log_label = "PWA Web Push"
 
     @staticmethod
@@ -248,15 +248,6 @@ class WebPushChannel(NotificationChannel):
             "url": cls._notification_url(event_type),
         }
 
-    @staticmethod
-    def _response_status(exc) -> int | None:
-        response = getattr(exc, "response", None)
-        status = getattr(response, "status_code", None)
-        try:
-            return int(status) if status is not None else None
-        except (TypeError, ValueError):
-            return None
-
     def send(self, payload: NotificationPayload) -> bool:
         if not self._storage or not self._vapid_private_key:
             self._last_error = "Web Push is not configured"
@@ -269,6 +260,8 @@ class WebPushChannel(NotificationChannel):
 
         data = json.dumps(self._format_payload(payload), separators=(",", ":"))
         errors = []
+        expired = []
+        delivered = 0
         for record in subscriptions:
             subscription = record.get("subscription") or {}
             endpoint = subscription.get("endpoint") or record.get("endpoint") or ""
@@ -280,31 +273,30 @@ class WebPushChannel(NotificationChannel):
                     vapid_claims={"sub": self._vapid_subject},
                 )
             except WebPushException as exc:
-                status = self._response_status(exc)
+                status = getattr(exc.response, "status_code", "unknown")
                 if status in (404, 410) and endpoint:
                     self._storage.delete_pwa_push_subscription(endpoint)
-                    errors.append(f"expired:{status}")
+                    expired.append(f"expired:{status}")
                     continue
-                errors.append(f"HTTP {status or 'unknown'}")
-                log.warning("Web Push POST failed (%s): HTTP %s", self._log_label, status or "unknown")
+                errors.append(f"HTTP {status}")
+                log.warning("Web Push POST failed (%s): HTTP %s", self._log_label, status)
             except Exception as exc:
-                status = self._response_status(exc)
-                if status in (404, 410) and endpoint:
-                    self._storage.delete_pwa_push_subscription(endpoint)
-                    errors.append(f"expired:{status}")
-                    continue
                 errors.append(type(exc).__name__)
                 log.warning("Web Push POST failed (%s): %s", self._log_label, type(exc).__name__)
+            else:
+                delivered += 1
 
-        if errors:
-            self._last_error = "; ".join(errors)
-            return False
-        self._last_error = ""
-        return True
+        if not delivered:
+            errors += expired
+        # A partial delivery counts as sent, so its cooldown holds; test() still reports the error.
+        self._last_error = "; ".join(errors)
+        return bool(delivered)
 
 
 class DiscordWebhookChannel(NotificationChannel):
     """Discord-native webhook channel with rich embed formatting."""
+
+    _log_name = "Discord webhook"
 
     def __init__(self, url):
         self._url = url
@@ -334,15 +326,15 @@ class DiscordWebhookChannel(NotificationChannel):
         for key, value in details.items():
             if isinstance(value, (dict, list)):
                 value = json.dumps(value, default=str)
-            name = key.replace("_", " ").title()[:_DISCORD_EMBED_FIELD_NAME_MAX]
-            val_str = str(value)[:_DISCORD_EMBED_FIELD_VALUE_MAX]
+            name = str(key).replace("_", " ").title().strip()[:_DISCORD_EMBED_FIELD_NAME_MAX] or "-"
+            val_str = str(value).strip()[:_DISCORD_EMBED_FIELD_VALUE_MAX] or "-"
             total_chars += len(name) + len(val_str)
             if total_chars > _DISCORD_EMBED_TOTAL_MAX:
                 break
             fields.append({
                 "name": name,
                 "value": val_str,
-                "inline": len(str(value)) < 40,
+                "inline": len(val_str) < 40,
             })
             if len(fields) >= _DISCORD_EMBED_FIELDS_MAX:
                 break
@@ -351,27 +343,8 @@ class DiscordWebhookChannel(NotificationChannel):
 
         return embed
 
-    def send(self, payload: NotificationPayload) -> bool:
-        try:
-            discord_payload = {"embeds": [self._format_embed(payload)]}
-            r = requests.post(
-                self._url,
-                json=discord_payload,
-                headers={"Content-Type": "application/json"},
-                timeout=10,
-            )
-            r.raise_for_status()
-            return True
-        except requests.HTTPError as e:
-            # Sanitize: raise_for_status() embeds the full URL (with token)
-            log.warning(
-                "Discord webhook POST failed (%s): HTTP %s",
-                self._log_label, e.response.status_code if e.response is not None else "unknown",
-            )
-            return False
-        except Exception as e:
-            log.warning("Discord webhook POST failed (%s): %s", self._log_label, type(e).__name__)
-            return False
+    def _request(self, payload):
+        return self._url, {"embeds": [self._format_embed(payload)]}, {"Content-Type": "application/json"}
 
 
 def is_discord_webhook_url(url: str) -> bool:
@@ -388,6 +361,7 @@ class NotificationDispatcher:
         # key -> last_sent_timestamp, where key is either event_type or
         # event_type:severity when a severity-specific cooldown is configured.
         self._cooldown_tracker = {}
+        self._lock = threading.Lock()
 
     def _get_cooldown_overrides(self) -> dict[str, int]:
         try:
@@ -434,7 +408,7 @@ class NotificationDispatcher:
                 channels.append(WebPushChannel(
                     self._storage,
                     vapid_private_key=vapid_private_key,
-                    vapid_subject=self._config_mgr.get("notify_pwa_push_vapid_subject") or "mailto:admin@example.com",
+                    vapid_subject=self._config_mgr.get("notify_pwa_push_vapid_subject"),
                 ))
         return channels
 
@@ -445,33 +419,48 @@ class NotificationDispatcher:
             return
             
         for event in events:
-            if not self._should_send(event):
+            claim = self._claim(event)
+            if claim is None:
                 continue
             payload = self._build_payload(event)
+            sent = False
             for channel in channels:
                 try:
-                    channel.send(payload)
+                    if channel.send(payload):
+                        sent = True
                 except Exception as e:
                     log.warning(
                         "Notification failed (%s): %s",
                         type(channel).__name__, type(e).__name__,
                     )
+            if not sent:
+                self._release(*claim)
 
     def _should_send(self, event) -> bool:
-        # Severity filter
-        min_severity = self._config_mgr.get("notify_min_severity", "warning")
-        min_level = SEVERITY_ORDER.get(min_severity, 1)
-        event_level = SEVERITY_ORDER.get(event.get("severity", "info"), 0)
-        if event_level < min_level:
-            return False
+        return self._claim(event) is not None
+
+    def _release(self, severity_key: str, claimed_at: float, previous: float | None) -> None:
+        """Undo a cooldown claim whose notification reached no channel."""
+        with self._lock:
+            if self._cooldown_tracker.get(severity_key) != claimed_at:
+                return
+            if previous is None:
+                del self._cooldown_tracker[severity_key]
+            else:
+                self._cooldown_tracker[severity_key] = previous
+
+    def _claim(self, event) -> tuple[str, float, float | None] | None:
+        """Reserve the cooldown slot for ``event``; None when it must not be sent."""
+        severity = self._severity(event)
+        min_severity = str(self._config_mgr.get("notify_min_severity", "warning") or "warning").lower()
+        if SEVERITY_ORDER.get(severity, 0) < SEVERITY_ORDER.get(min_severity, 1):
+            return None
 
         # Cooldown per event_type and severity. Exact event_type:severity
         # overrides take precedence. Legacy event-only overrides still provide
         # the cooldown value for every severity of that event, but non-disabled
         # cooldown tracking remains severity-specific.
-        now = time.time()
         event_type = str(event.get("event_type", "unknown") or "unknown")
-        severity = str(event.get("severity", "info") or "info").lower()
 
         default_cooldown = self._coerce_cooldown(
             self._config_mgr.get("notify_cooldown", 3600),
@@ -488,19 +477,25 @@ class NotificationDispatcher:
         cooldown = self._coerce_cooldown(cooldown, default_cooldown)
 
         if cooldown == 0:  # 0 = disabled, never send this type/severity
-            return False
-        if severity_key in self._cooldown_tracker:
-            if (now - self._cooldown_tracker[severity_key]) < cooldown:
-                return False
-        self._cooldown_tracker[severity_key] = now
-        return True
+            return None
+        with self._lock:
+            now = time.time()
+            previous = self._cooldown_tracker.get(severity_key)
+            if previous is not None and (now - previous) < cooldown:
+                return None
+            self._cooldown_tracker[severity_key] = now
+        return severity_key, now, previous
+
+    @staticmethod
+    def _severity(event) -> str:
+        return str(event.get("severity") or "info").lower()
 
     @staticmethod
     def _build_payload(event: EventDict) -> NotificationPayload:
         return {
             "source": "docsight",
             "timestamp": event.get("timestamp", utc_now()),
-            "severity": event.get("severity", "info"),
+            "severity": NotificationDispatcher._severity(event),
             "event_type": event.get("event_type", "unknown"),
             "message": event.get("message", ""),
             "details": event.get("details", {}),
@@ -522,11 +517,8 @@ class NotificationDispatcher:
         errors = []
         for channel in channels:
             try:
-                if not channel.send(payload):
-                    detail = getattr(channel, "_last_error", "")
-                    errors.append(
-                        f"{type(channel).__name__}: {detail or 'send returned false'}",
-                    )
+                if not channel.send(payload) or channel._last_error:
+                    errors.append(f"{type(channel).__name__}: {channel._last_error}")
             except Exception as e:
                 log.warning(
                     "Notification test failed for channel %s: %s",

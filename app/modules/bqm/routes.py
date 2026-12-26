@@ -3,34 +3,32 @@
 from app.tz import valid_date, get_tz_name
 import logging
 from datetime import datetime
-from urllib.parse import urlparse
 
 from flask import Blueprint, request, jsonify, make_response
 
-from app.web_auth import require_auth, _get_client_ip
-from app.runtime import current_runtime
+from app.web_auth import confirmed_delete_all, require_auth, _get_client_ip
+from app.runtime import core_derived_storage, current_runtime, derived_storage_for
 from app.tz import local_today, utc_now
 
-from .auth import extract_share_id, validate_share_id, ThinkBroadbandBatchAbort, fetch_share_csv, is_csv_url
+from .auth import (
+    BASE_URL, SHARE_PATH, extract_share_id, fetch_graph, is_share_url, validate_share_id, ThinkBroadbandBatchAbort,
+)
+from .collector import collect_bqm
 from .csv_parser import parse_bqm_csv
 from .storage import BqmStorage
-from .thinkbroadband import fetch_graph
 
 audit_log = logging.getLogger("docsis.audit")
 log = logging.getLogger("docsis.web.bqm")
 
 bp = Blueprint("bqm_module", __name__)
 
-_TBB_SHARE_PATH = "/broadband/monitoring/quality/share/"
-_TBB_HOSTS = {"thinkbroadband.com", "www.thinkbroadband.com"}
-
 def _get_bqm_storage():
-    core_storage = current_runtime().storage
-    if not core_storage:
-        return None
-    return current_runtime().derived_storage.get(
-        f"bqm:{core_storage.db_path}", lambda: BqmStorage(core_storage.db_path)
-    )
+    return core_derived_storage(BqmStorage)
+
+
+def _image_mimetype(image):
+    """Imported graphs may be JPEGs; fetched ones are PNGs."""
+    return "image/jpeg" if image[:3] == b"\xff\xd8\xff" else "image/png"
 
 
 def _rows_to_columns(rows):
@@ -44,92 +42,26 @@ def _rows_to_columns(rows):
     }
 
 
-def _is_thinkbroadband_share_url(url):
-    """Return True for direct ThinkBroadband share URLs only."""
-    try:
-        parsed = urlparse((url or "").strip())
-    except Exception:
-        return False
-    return (
-        parsed.scheme == "https"
-        and (parsed.hostname or "").lower() in _TBB_HOSTS
-        and (parsed.path or "").startswith(_TBB_SHARE_PATH)
-    )
-
-
 def run_bqm_initial_fetch(config_manager=None, storage=None):
     """Fetch and store BQM data immediately after setup or manual request."""
     config_manager = config_manager or current_runtime().config_manager
     core_storage = storage or current_runtime().storage
-    if not config_manager or not core_storage:
+    if not core_storage:
         return {"success": False, "error": "BQM storage is not ready"}
 
     bqm_url = (config_manager.get("bqm_url") or "").strip()
     if not bqm_url:
         return {"success": False, "error": "BQM URL is not configured"}
 
-    if not _is_thinkbroadband_share_url(bqm_url):
+    if not is_share_url(bqm_url) or not extract_share_id(bqm_url):
         return {"success": False, "error": "Use a ThinkBroadband CSV Yesterday share URL for fetch now"}
 
-    bs = BqmStorage(core_storage.db_path)
-    collection_date = local_today(get_tz_name(current_runtime().config_manager))
-
-    if is_csv_url(bqm_url):
-        share_id = extract_share_id(bqm_url)
-        if not share_id:
-            return {"success": False, "error": "BQM share URL is invalid"}
-        try:
-            content = fetch_share_csv(share_id, variant="y")
-            if not content:
-                return {"success": False, "error": "BQM CSV download failed"}
-            rows = parse_bqm_csv(content)
-            if not rows:
-                return {"success": False, "error": "BQM CSV contained no valid rows"}
-            bs.store_csv_data(rows)
-        except ThinkBroadbandBatchAbort:
-            return {"success": False, "error": "ThinkBroadband temporarily rejected the BQM request"}
-        except ValueError:
-            return {"success": False, "error": "BQM CSV is invalid"}
-        except Exception:
-            log.exception("BQM initial CSV fetch failed")
-            return {"success": False, "error": "BQM initial fetch failed"}
-
-        dates = sorted({row["date"] for row in rows})
-        target_date = dates[-1]
-        bs.record_collection_success(
-            collection_date=collection_date,
-            target_date=target_date,
-            mode="csv",
-            rows=len(rows),
-        )
-        return {
-            "success": True,
-            "mode": "csv",
-            "rows": len(rows),
-            "date": target_date,
-            "date_range": {"start": dates[0], "end": dates[-1]},
-        }
-
-    share_id = extract_share_id(bqm_url)
-    if not share_id:
-        return {"success": False, "error": "Use a ThinkBroadband CSV Yesterday share URL for fetch now"}
-    image_url = f"https://www.thinkbroadband.com/broadband/monitoring/quality/share/{share_id}.png"
-    image = fetch_graph(image_url)
-    if not image:
-        return {"success": False, "error": "BQM graph download failed"}
-    target_date = collection_date
-    bs.save_bqm_graph(image, graph_date=target_date)
-    bs.record_collection_success(
-        collection_date=collection_date,
-        target_date=target_date,
-        mode="png",
-        rows=1,
-    )
-    return {"success": True, "mode": "png", "date": target_date}
+    today = local_today(get_tz_name(config_manager))
+    return collect_bqm(derived_storage_for(BqmStorage, core_storage.db_path), bqm_url, today, today)
 
 
 @bp.route("/api/bqm/fetch-now", methods=["POST"])
-@require_auth
+@require_auth(token_writes=True)
 def api_bqm_fetch_now():
     """Fetch configured BQM data immediately."""
     result = run_bqm_initial_fetch()
@@ -218,8 +150,8 @@ def api_bqm_image(date):
     if not image:
         return jsonify({"error": "No BQM graph for this date"}), 404
     resp = make_response(image)
-    resp.headers["Content-Type"] = "image/png"
-    resp.headers["Cache-Control"] = "public, max-age=86400"
+    resp.headers["Content-Type"] = _image_mimetype(image)
+    resp.headers["Cache-Control"] = "private, max-age=86400"
     return resp
 
 
@@ -229,15 +161,16 @@ def api_bqm_live():
     """Fetch live BQM graph PNG from ThinkBroadband, fallback to today's cached."""
     _config_manager = current_runtime().config_manager
     bs = _get_bqm_storage()
-    bqm_url = _config_manager.get("bqm_url") if _config_manager else None
+    bqm_url = _config_manager.get("bqm_url")
     image = None
     source = "cached"
     ts = None
 
-    # Only fetch live PNG if the URL is a PNG share link (not CSV/XML)
-    is_png = bqm_url and bqm_url.strip().lower().endswith(".png")
-    if is_png and not (_config_manager and _config_manager.is_demo_mode()):
-        image = fetch_graph(bqm_url)
+    # Only fetch live PNG if the URL is a ThinkBroadband PNG share link (not CSV/XML)
+    share_id = extract_share_id(bqm_url)
+    is_png = share_id and is_share_url(bqm_url) and bqm_url.strip().lower().endswith(".png")
+    if is_png and not _config_manager.is_demo_mode():
+        image = fetch_graph(f"{BASE_URL}{SHARE_PATH}{share_id}.png")
         if image:
             source = "live"
             ts = utc_now()
@@ -252,7 +185,7 @@ def api_bqm_live():
         return jsonify({"error": "No BQM graph available"}), 404
 
     resp = make_response(image)
-    resp.headers["Content-Type"] = "image/png"
+    resp.headers["Content-Type"] = _image_mimetype(image)
     resp.headers["Cache-Control"] = "no-cache"
     resp.headers["X-BQM-Source"] = source
     if ts:
@@ -317,7 +250,7 @@ def api_bqm_import():
             errors.append({"filename": fname, "error": "Invalid date"})
             continue
 
-        data = f.read()
+        data = f.read(_MAX_SIZE + 1)
         if len(data) > _MAX_SIZE:
             errors.append({"filename": fname, "error": "File too large (max 2 MB)"})
             continue
@@ -334,9 +267,9 @@ def api_bqm_import():
                 skipped_dates.append(date)
             elif result == "replaced":
                 replaced += 1
-        except Exception as e:
-            log.error("BQM import error for %s: %s", fname, e)
-            errors.append({"filename": fname, "error": str(e)})
+        except Exception as exc:  # the filename can be the share ID
+            log.error("BQM import error for %s: %s", date, type(exc).__name__)
+            errors.append({"filename": fname, "error": "Import failed"})
 
     return jsonify({
         "imported": imported,
@@ -371,10 +304,10 @@ def api_bqm_import_csv():
         return jsonify({"error": "No file provided"}), 400
 
     # Read and check actual file size (not request size)
-    raw = f.read()
+    raw = f.read(_MAX_CSV_SIZE + 1)
     if len(raw) > _MAX_CSV_SIZE:
         return jsonify({"error": f"File too large (max {_MAX_CSV_SIZE // 1024 // 1024} MB)"}), 413
-    content = raw.decode("utf-8", errors="replace")
+    content = raw.decode("utf-8-sig", errors="replace")
     del raw
     if not content.strip():
         return jsonify({"error": "Empty file"}), 400
@@ -391,9 +324,9 @@ def api_bqm_import_csv():
 
     try:
         bs.store_csv_data(rows)
-    except Exception as exc:
-        log.error("BQM CSV import DB error: %s", exc)
-        return jsonify({"error": f"Database error: {exc}"}), 500
+    except Exception:
+        log.exception("BQM CSV import DB error")
+        return jsonify({"error": "Import failed. See the DOCSight log for details."}), 500
 
     dates = sorted(set(r["date"] for r in rows))
     log.info("BQM CSV import: %d rows parsed, %d days (%s to %s)",
@@ -418,11 +351,7 @@ def api_bqm_delete():
         return jsonify({"error": "No data"}), 400
 
     if data.get("all"):
-        if data.get("confirm") != "DELETE_ALL":
-            return jsonify({"error": "Confirmation required: set confirm to 'DELETE_ALL'"}), 400
-        deleted = bs.delete_all_bqm_graphs()
-        audit_log.info("All BQM images deleted: ip=%s count=%d", _get_client_ip(), deleted)
-        return jsonify({"deleted": deleted})
+        return confirmed_delete_all(data, bs.delete_all_bqm_graphs, "BQM images")
 
     start = data.get("start")
     end = data.get("end")

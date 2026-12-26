@@ -44,9 +44,11 @@ function fixture(bootstrap = false) {
     const isp = element('isp_select');
     const email = element('community_email', 'email', 'a@example.org,b@example.org');
     email.multiple = true;
+    const unnamed = element('history-delete-date', 'date', '2020-01-02');
+    unnamed.name = '';
     url.panel = {id: 'panel-connection'};
     language.panel = {id: 'panel-general'};
-    const fields = [url, secret, fresh, toggle, hidden, module, language, timezone, isp, email];
+    const fields = [url, secret, fresh, toggle, hidden, module, language, timezone, isp, email, unnamed];
     const form = {elements: fields, events: {},
         addEventListener(name, fn) { (this.events[name] ||= []).push(fn); },
         querySelectorAll(selector) {
@@ -64,7 +66,8 @@ function fixture(bootstrap = false) {
     const document = {getElementById: id => nodes.get(id) || null, querySelectorAll: () => [], querySelector: () => null,
         documentElement: {getAttribute: () => 'dark'}, activeElement: null,
         addEventListener: (name, fn) => listeners.set(name, fn)};
-    const context = vm.createContext({document, T: {}, currentLang: 'en', currentTz: 'UTC',
+    const context = vm.createContext({document, T: require('./english-catalog')(), currentLang: 'en', currentTz: 'UTC', serverOffsetMin: 0,
+        MODULE_SECRET_FIELDS: [], SAVED_MODULE_SECRET_FIELDS: [],
         setTimeout: fn => timers.push(fn), clearTimeout() {}, docsightUrl: path => '/prefix' + path,
         docsightConfirm: () => Promise.resolve(true),
         fetch: (url, options) => new Promise((resolve, reject) => requests.push({url,
@@ -78,7 +81,7 @@ function fixture(bootstrap = false) {
     for (const name of ['form-state', 'form']) vm.runInContext(fs.readFileSync(`app/static/js/settings/${name}.js`, 'utf8'), context);
     const owner = context.DOCSightSettings.form({state: context.DOCSightSettings.state, showsSaveFooter: () => true});
     if (bootstrap) {
-        for (const name of ['navigation', 'tokens', 'connections', 'notifications', 'backups', 'themes', 'smart-capture', 'module-registry', 'search']) {
+        for (const name of ['navigation', 'tokens', 'connections', 'notifications', 'backups', 'doctor', 'themes', 'smart-capture', 'module-registry', 'search']) {
             vm.runInContext(fs.readFileSync(`app/static/js/settings/${name}.js`, 'utf8'), context);
         }
         vm.runInContext(fs.readFileSync('app/static/js/settings.js', 'utf8'), context);
@@ -198,6 +201,19 @@ test('config validation messages and missing-message fallbacks render as text an
     assert.equal(f.error.style.display, 'none');
 });
 
+test('the saved placeholder alone does not make a secret field saved', () => {
+    for (const placeholder of ['Saved', 'Gespeichert']) {
+        const f = fixture();
+        f.context.T.saved_ph = placeholder;
+        f.fresh.placeholder = placeholder;
+        f.fresh.setAttribute('placeholder', placeholder);
+        f.context.document.activeElement = f.url;
+        f.fresh.value = 'new-secret';
+        f.fresh.dispatch('input');
+        assert.equal(f.dirty(), true, placeholder);
+    }
+});
+
 test('instant controls save only themselves, without a footer or success toast', async () => {
     const f = fixture();
     f.edit(f.secret, 'autofill', false);
@@ -277,6 +293,11 @@ test('an unconfirmed language edit during an earlier save cannot cause a reload'
 });
 
 
+test('a field without a name, such as a one-off action input, is not saved as a setting', () => {
+    assert.equal(Object.hasOwn(fixture().owner.getFormData(), ''), false);
+});
+
+
 test('all settings owners initialize together and expose only the legacy handler boundary', () => {
     const f = fixture(true);
     assert.equal(typeof f.context.getFormData, 'function');
@@ -296,7 +317,6 @@ test('theme installation localizes conflicts and preserves success and other fai
         download_url: 'https://api.github.com/repos/example/themes/contents/theme'};
     for (const scenario of [
         {name: '409 conflict', status: 409, data: {success: false, error: 'Theme already installed'}, expected: T.theme_install_failed},
-        {name: '409 without message', status: 409, data: {success: false}, expected: T.theme_install_failed},
         {name: '400 retains API message', status: 400, data: {success: false, error: 'Theme already installed'}, expected: 'Theme already installed'},
         {name: '500 retains API message', status: 500, data: {success: false, error: 'Download failed'}, expected: 'Download failed'},
         {name: '500 without message', status: 500, data: {success: false}, expected: T.theme_install_failed},

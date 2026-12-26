@@ -11,6 +11,14 @@ const source = ['static/js/journal-entry.js', 'static/js/journal-timeline.js', '
     .map(file => fs.readFileSync(path.resolve(__dirname, '../../app/modules/journal', file), 'utf8'))
     .join('\n');
 
+/* The page's shared scripts, then the journal. */
+function runJournalPage(context) {
+    for (const file of ['utils.js', 'trusted-html.js']) {
+        vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../../app/static/js', file), 'utf8'), context, {filename: file});
+    }
+    vm.runInContext(source, context, {filename: 'journal'});
+}
+
 function functionBody(name, nextName) {
     const start = source.indexOf(`function ${name}(`);
     const end = source.indexOf(`function ${nextName}(`, start + 1);
@@ -77,6 +85,7 @@ function journalHarness() {
             this.children.push(child);
             return child;
         }
+        remove() {}
         addEventListener(type, listener) {
             assert.equal(typeof listener, 'function');
             this.listeners.set(type, [...(this.listeners.get(type) || []), listener]);
@@ -98,6 +107,7 @@ function journalHarness() {
         }
     }
     const document = {
+        body: new Element('body'),
         createElement(tagName) {
             const node = new Element(tagName);
             created.push(node);
@@ -116,17 +126,16 @@ function journalHarness() {
     };
     const context = vm.createContext({
         document,
-        T: {},
+        T: require('./english-catalog')(),
         URLSearchParams,
         // Keep hostile values intact to test the rendering boundary even when
         // upstream URL validation would reject them in the application.
         docsightUrl: value => '/docsight' + value,
-        escapeHtml: value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
         fetch: () => assert.fail('Unexpected fetch'),
         showToast: () => assert.fail('Unexpected toast')
     });
     context.window = context;
-    vm.runInContext(source, context, {filename: 'journal'});
+    runJournalPage(context);
     for (const id of ['header', 'entries', 'chart-card', 'signals', 'bnetz']) {
         nodes.set('incident-timeline-' + id, document.createElement('div'));
     }
@@ -228,6 +237,128 @@ test('PDF buttons pass raw hostile and numeric incident values through click lis
     assert.equal(context.injected, undefined);
 });
 
+const mark = text => '<mark class="search-highlight">' + text + '</mark>';
+for (const [text, query, expected] of [
+    [`Don't work for 39 hours`, '39', `Don&#39;t work for ${mark('39')} hours`],
+    ['Q&A amplifier', 'amp', `Q&amp;A ${mark('amp')}lifier`],
+    ['say "hi"', 'quot', 'say &quot;hi&quot;'],
+    ['Literal &amp; text', '&amp;', `Literal ${mark('&amp;amp;')} text`],
+    ['AT&T outage', 't&t', `A${mark('T&amp;T')} outage`],
+    ['<img src=x onerror=alert(1)> & <b>', '<b>', `&lt;img src=x onerror=alert(1)&gt; &amp; ${mark('&lt;b&gt;')}`],
+    ['axb (a+b)* a.b', 'a.b', `axb (a+b)* ${mark('a.b')}`],
+    ['axb (a+b)* a.b', '(A+B)*', `axb ${mark('(a+b)*')} a.b`],
+    ['İstanbul link', 'stan', `İ${mark('stan')}bul link`],
+    ['No match here', '', 'No match here'],
+]) {
+    test(`search highlight of ${JSON.stringify(query)} in ${JSON.stringify(text)} matches the text, not its escaping`, () => {
+        const {context} = journalHarness();
+        const html = context.highlightText(text, query);
+        assert.equal(html, expected);
+        assert.equal(html.replace(/<\/?mark[^>]*>/g, ''), context.escapeHtml(text));
+    });
+}
+
+test('the case BNetzA list leaves out a direction that was not measured', () => {
+    const {context, nodes, htmlWrites} = journalHarness();
+    const bnetzDiv = nodes.get('incident-timeline-bnetz');
+    bnetzDiv.allowChartHTML = true;
+    context.formatDateDE = value => value;
+    const row = {date: '2026-05-02', verdict: 'ok', download_max_tariff: 1000, download_measured_avg: 400.4, upload_max_tariff: 50, upload_measured_avg: 45.2};
+    context.renderIncidentTimeline({
+        incident: {id: 1, name: 'Slow line', status: 'open'},
+        bnetz: [{...row, download_measured_avg: null}, {...row, upload_measured_avg: null}],
+    });
+    const html = String(htmlWrites.find(write => write.node === bnetzDiv).value);
+    assert.deepEqual(html.match(/<span>[\u2191\u2193][^<]*<\/span>/g), ['<span>\u2191 45.2 / 50 Mbps</span>', '<span>\u2193 400.4 / 1000 Mbps</span>']);
+});
+
+test('the case BNetzA list says when a measurement has no verdict instead of claiming no deviation', () => {
+    const {context, nodes, htmlWrites} = journalHarness();
+    const bnetzDiv = nodes.get('incident-timeline-bnetz');
+    bnetzDiv.allowChartHTML = true;
+    context.formatDateDE = value => value;
+    context.renderIncidentTimeline({
+        incident: {id: 1, name: 'Slow line', status: 'open'},
+        bnetz: ['unknown', 'ok', 'deviation'].map(verdict => ({date: '2026-05-02', verdict})),
+    });
+    const html = String(htmlWrites.find(write => write.node === bnetzDiv).value);
+    assert.deepEqual(html.match(/incident-timeline-bnetz-verdict [^<]*/g), [
+        'incident-timeline-bnetz-verdict val-muted">Not assessed',
+        'incident-timeline-bnetz-verdict val-good">No deviation',
+        'incident-timeline-bnetz-verdict val-crit">Deviation found',
+    ]);
+});
+
+/* Records every HTML string the case views write, with every label, date and
+   status hostile, so each one has to arrive escaped. */
+function recordingJournal() {
+    const writes = [];
+    const XSS = '"><img src=x onerror=alert(1)>';
+    class Node {
+        constructor(tag) {
+            Object.assign(this, {tag, children: [], attrs: {}, style: {}, dataset: {}, tBodies: [], className: '', hidden: false});
+            this.classList = {add() {}, remove() {}, toggle() {}};
+        }
+        set innerHTML(value) { writes.push(value); this.children = []; }
+        appendChild(child) { this.children.push(child); return child; }
+        replaceChildren() { this.children = []; }
+        setAttribute(name, value) { this.attrs[name] = String(value); }
+        addEventListener() {}
+        querySelector() { return new Node('div'); }
+        querySelectorAll() { return []; }
+    }
+    const ids = ['incident-summary', 'incident-filter-bar', 'journal-table', 'journal-tbody', 'incident-timeline-table',
+        ...['header', 'entries', 'chart-card', 'signals', 'bnetz'].map(id => 'incident-timeline-' + id)];
+    const nodes = new Map(ids.map(id => [id, new Node('div')]));
+    // Unknown verdict labels stay missing so their fallback is visible.
+    const T = new Proxy(require('./english-catalog')(), {get: (t, key) => (typeof key === 'string' && !(key.startsWith('bnetz_verdict_') && !(key in t)) ? XSS + key : t[key])});
+    const context = vm.createContext({
+        T,
+        document: {
+            createElement: tag => new Node(tag),
+            createTextNode: value => ({textContent: String(value)}),
+            getElementById: id => nodes.get(id) || null,
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            addEventListener() {},
+        },
+        URLSearchParams,
+        formatDateDE: value => XSS + value,
+        formatDocsightTime: value => String(value),
+        docsightParseTime: value => new Date(value),
+    });
+    context.window = context;
+    runJournalPage(context);
+    return {context, writes, XSS};
+}
+
+test('case summary, filter bar, timeline and journal table escape labels, dates and ids and allowlist the status class', () => {
+    const {context, writes, XSS} = recordingJournal();
+    const inc = {id: XSS, name: 'Slow line', status: XSS, start_date: '2026-05-01', end_date: '2026-05-03',
+        description: 'desc', entry_count: XSS};
+    context._incidentsData = [inc];
+    context.renderIncidentBar([inc]);
+    context.renderIncidentSummary(XSS);
+    context.renderIncidentTimeline({
+        incident: inc,
+        entries: [{id: XSS, date: '2026-05-02', title: 't', attachment_count: XSS}],
+        timeline: [
+            {source: 'modem', timestamp: '2026-05-02T00:00:00', health: XSS, ds_snr_min: XSS, ds_power_avg: XSS, ds_uncorrectable_errors: XSS},
+            {source: 'speedtest', timestamp: '2026-05-02T01:00:00', download_mbps: 100, upload_mbps: 10, ping_ms: XSS},
+        ],
+        bnetz: [{date: '2026-05-02', verdict: 'ok'}, {date: '2026-05-03', verdict: 'constructor'}],
+    });
+    context._bulkMode = true;
+    context.renderJournalTable([{id: XSS, date: '2026-05-02', title: 't', description: 'd', attachment_count: XSS}], '');
+
+    assert.ok(writes.length >= 8);
+    for (const html of writes) assert.doesNotMatch(html, /<img|"&gt;/i);
+    assert.match(writes.join(''), /bnetz-verdict val-good">.*bnetz-verdict val-muted">constructor</);
+    const statusClasses = writes.join('').match(/incident-(?:summary|pill)-status-[^"\s]*/g);
+    assert.deepEqual([...new Set(statusClasses)].sort(), ['incident-pill-status-open', 'incident-summary-status-open']);
+    assert.match(writes.join(''), /class="st-health-badge health-unknown"/);
+});
+
 for (const outcome of ['success', 'http-error', 'network-error']) {
     test(`PDF download restores static SVG and text safely after ${outcome}`, async () => {
         const {context, document, nodes, created, htmlWrites} = journalHarness();
@@ -236,7 +367,7 @@ for (const outcome of ['success', 'http-error', 'network-error']) {
         button.className = 'incident-timeline-pdf-btn';
         button.textContent = 'Untrusted DOM content ' + hostile;
         nodes.get('incident-timeline-header').appendChild(button);
-        context.T.incident_download_pdf = outcome === 'success' ? 'Translated ' + hostile : '';
+        if (outcome === 'success') context.T.incident_download_pdf = 'Translated ' + hostile;
         const clicks = [];
         button.addEventListener('click', () => clicks.push('clicked'));
         const queries = {lang: 'de', name: hostile, number: 'customer-42', address: 'Somewhere & here'};
@@ -257,6 +388,8 @@ for (const outcome of ['success', 'http-error', 'network-error']) {
             revokeObjectURL: url => revoked.push(url)
         };
         context.showToast = (...args) => toasts.push(args);
+        const later = [];
+        context.setTimeout = (fn, ms) => later.push([fn, ms]);
         const incidentId = 'incident-' + hostile;
         const incidentName = 'name-' + hostile;
         context.downloadIncidentPdf(incidentId, incidentName);
@@ -267,7 +400,7 @@ for (const outcome of ['success', 'http-error', 'network-error']) {
         await new Promise(resolve => setImmediate(resolve));
 
         assert.equal(button.disabled, false);
-        assert.equal(button.textContent, ' ' + (context.T.incident_download_pdf || 'Download PDF Report'));
+        assert.equal(button.textContent, ' ' + context.T.incident_download_pdf);
         assert.equal(htmlWrites.length, 1);
         assert.equal(htmlWrites[0].node, button);
         assert.match(htmlWrites[0].value, /^<svg .*width="16" height="16"/);
@@ -282,12 +415,16 @@ for (const outcome of ['success', 'http-error', 'network-error']) {
             assert.equal(anchors[0].clickCount, 1);
             assert.equal(anchors[0].download, 'DOCSight_Beschwerde_' + incidentName.replace(/[^a-zA-Z0-9]/g, '_') + '_' + new Date().toISOString().slice(0, 10) + '.pdf');
             assert.deepEqual(blobs, ['pdf-blob']);
+            // The blob URL outlives the click so the browser can start the download.
+            assert.deepEqual(revoked, []);
+            assert.deepEqual(later.map(([, ms]) => ms), [1000]);
+            later[0][0]();
             assert.deepEqual(revoked, ['blob:report']);
             assert.deepEqual(toasts, []);
         } else {
             assert.equal(anchors.length, 0);
             assert.deepEqual(revoked, []);
-            assert.deepEqual(toasts, [['Error generating report', 'error']]);
+            assert.deepEqual(toasts, [['Network error', 'error']]);
         }
         assert.equal(context.injected, undefined);
     });

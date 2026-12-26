@@ -2,6 +2,8 @@
 
 import logging
 
+import pytest
+
 from app import module_download
 
 
@@ -14,33 +16,24 @@ def test_safe_url_label_removes_path_query_and_credentials():
     assert "token" not in label
 
 
-def test_safe_url_label_treats_malformed_ports_as_invalid():
-    assert module_download.safe_url_label("https://evil.example:999999/path?token=abc") == "<invalid-url>"
+@pytest.mark.parametrize("url", ["https://evil.example:999999/path?token=abc", 123])
+def test_safe_url_label_treats_malformed_urls_as_invalid(url):
+    assert module_download.safe_url_label(url) == "<invalid-url>"
 
 
-def test_registry_fetch_handles_malformed_port_without_raising(caplog):
-    url = "https://evil.example:999999/private/registry.json?token=abc"
-
+@pytest.mark.parametrize(("url", "label", "leaked"), [
+    ("https://evil.example:999999/private/registry.json?token=abc", "<invalid-url>", ("999999", "private", "token=abc")),
+    ("https://user:secret@evil.example/private/registry.json?token=abc", "<custom-endpoint>", ("evil.example", "secret", "private", "token=abc")),
+])
+def test_registry_fetch_logs_redacted_rejected_url(caplog, url, label, leaked):
     with caplog.at_level(logging.ERROR, logger="docsis.module_download"):
-        assert module_download.fetch_registry(url) == []
+        with pytest.raises(module_download.RegistryFetchError) as exc:
+            module_download.fetch_registry(url)
 
-    assert "<invalid-url>" in caplog.text
-    assert "999999" not in caplog.text
-    assert "private" not in caplog.text
-
-
-def test_registry_fetch_logs_redacted_untrusted_url(caplog):
-    url = "https://user:secret@evil.example/private/registry.json?token=abc"
-
-    with caplog.at_level(logging.ERROR, logger="docsis.module_download"):
-        assert module_download.fetch_registry(url) == []
-
-    rendered = caplog.text
-    assert "<custom-endpoint>" in rendered
-    assert "evil.example" not in rendered
-    assert "secret" not in rendered
-    assert "private" not in rendered
-    assert "token=abc" not in rendered
+    assert label in caplog.text
+    for secret in leaked:
+        assert secret not in caplog.text
+        assert secret not in str(exc.value)
 
 
 def test_download_logs_redacted_untrusted_nested_urls(caplog, monkeypatch, tmp_path):
@@ -56,11 +49,11 @@ def test_download_logs_redacted_untrusted_nested_urls(caplog, monkeypatch, tmp_p
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             import json
             return json.dumps(entries).encode("utf-8")
 
-    monkeypatch.setattr(module_download.urllib.request, "urlopen", lambda *args, **kwargs: FakeResponse())
+    monkeypatch.setattr(module_download, "_open_trusted_url", lambda *args, **kwargs: FakeResponse())
 
     with caplog.at_level(logging.WARNING, logger="docsis.module_download"):
         assert module_download.download_github_directory("https://api.github.com/repos/example/repo/contents", str(tmp_path)) is True

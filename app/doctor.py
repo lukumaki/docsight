@@ -9,6 +9,7 @@ services unless a future explicit probe mode is added.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import platform
@@ -17,10 +18,10 @@ import shutil
 import sqlite3
 import stat
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 from app.storage.sqlite import open_readonly
@@ -32,7 +33,10 @@ from .config import (
     HASH_KEYS,
     MODULE_SECRET_KEYS,
     SECRET_KEYS,
+    parse_disabled_modules,
+    parse_stored_bool,
 )
+from .version import get_app_version
 
 DOCTOR_VERSION = 1
 STATUS_ORDER = ("pass", "warn", "fail", "skipped")
@@ -49,10 +53,21 @@ _SENSITIVE_NAME_PARTS = (
     "api_key",
     "webhook",
 )
+# Settings whose names say nothing secret but whose values identify a person or place.
+_PERSONAL_KEYS = {
+    "modem_user",
+    "weather_latitude",
+    "weather_longitude",
+    "notify_pwa_push_vapid_subject",
+    "notify_pwa_push_vapid_public_key",
+}
 _URL_NAME_PARTS = ("url", "host", "endpoint", "registry")
-_PATH_NAME_PARTS = ("path", "dir", "file")
 _MAC_RE = re.compile(r"\b[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\b")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# Candidates only; _redact_ipv6 validates them so times like 12:34:56 stay untouched.
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?:(?<![\w:])|(?<=\w):)(?:[0-9A-Fa-f]{0,4}:){2,8}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{1,4})?(?!\w)"
+)
 _SERIAL_CUSTOMER_RE = re.compile(
     r"\b(?:SERIAL|CUSTOMER|ACCOUNT|KUNDEN|CLIENT|CONTRACT)[-_A-Z0-9]*\b",
     re.IGNORECASE,
@@ -82,16 +97,6 @@ class CheckResult:
     core: bool = True
     details: dict[str, Any] = field(default_factory=dict)
 
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "category": self.category,
-            "status": self.status,
-            "message": self.message,
-            "core": self.core,
-            "details": self.details,
-        }
-
 
 def _is_sensitive_key(key: str | None) -> bool:
     if not key:
@@ -102,26 +107,32 @@ def _is_sensitive_key(key: str | None) -> bool:
         or key in MODULE_SECRET_KEYS
         or key in HASH_KEYS
         or key in DEMO_HIDE_KEYS
+        or lowered in _PERSONAL_KEYS
         or any(part in lowered for part in _SENSITIVE_NAME_PARTS)
     )
 
 
-def _looks_like_url_key(key: str | None) -> bool:
-    if not key:
-        return False
-    lowered = key.lower()
-    return any(part in lowered for part in _URL_NAME_PARTS)
+def _key_has(key: str | None, parts: tuple[str, ...]) -> bool:
+    return any(part in (key or "").lower() for part in parts)
 
 
-def _looks_like_path_key(key: str | None) -> bool:
-    if not key:
-        return False
-    lowered = key.lower()
-    return any(part in lowered for part in _PATH_NAME_PARTS)
+def _redact_ipv6(match: re.Match[str]) -> str:
+    text = match.group(0)
+    # The candidate can take in a separating colon, as in "peer:fe80::1: refused", or a port.
+    port = text.rfind(":")
+    for start, end in ((0, len(text)), (0, len(text) - 1), (1, len(text)), (1, len(text) - 1), (0, port), (1, port)):
+        try:
+            ipaddress.IPv6Address(text[start:end])
+        except ValueError:
+            continue
+        return text[:start] + "<ip:redacted>" + text[end:]
+    return text
 
 
 def _scrub_text(value: str) -> str:
+    value = _collapse_home(value)
     value = _MAC_RE.sub("<mac:redacted>", value)
+    value = _IPV6_CANDIDATE_RE.sub(_redact_ipv6, value)
     value = _IPV4_RE.sub("<ip:redacted>", value)
     value = _SERIAL_CUSTOMER_RE.sub("<id:redacted>", value)
     value = _LONG_SECRET_RE.sub(lambda m: m.group(0).split("=", 1)[0] + "=" + _MASK, value)
@@ -141,12 +152,16 @@ def _redact_url(value: str) -> str:
 
 
 def _collapse_home(value: str) -> str:
-    home = str(Path.home())
-    if home and value == home:
-        return "~"
-    if home and value.startswith(home + os.sep):
-        return "~" + value[len(home):]
-    return value
+    """Replace the home directory, which names the user, wherever it occurs (also inside error texts)."""
+    try:
+        home = Path.home()
+    except RuntimeError:  # no HOME and no passwd entry
+        return value
+    if home.parent == home:
+        return value
+    # OSError texts repeat Windows paths with doubled backslashes.
+    variants = sorted({re.escape(str(home)), re.escape(str(home).replace("\\", "\\\\"))}, key=len, reverse=True)
+    return re.sub(r"(?<![\w.-])(?:" + "|".join(variants) + r")(?![\w-]|\.\w)", "~", value)
 
 
 def redact_value(value: Any, key: str | None = None) -> Any:
@@ -157,8 +172,11 @@ def redact_value(value: Any, key: str | None = None) -> Any:
     free-form strings are scrubbed for common private identifiers.
     """
 
-    if value is None or isinstance(value, bool | int | float):
+    # Booleans stay readable: flags such as metrics_require_token match the secret name parts.
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int | float):
+        return _MASK if _is_sensitive_key(key) else value
     if isinstance(value, Mapping):
         return {str(k): redact_value(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple, set)):
@@ -171,26 +189,13 @@ def redact_value(value: Any, key: str | None = None) -> Any:
         return {"configured": True}
     if _is_sensitive_key(key):
         return _MASK
-    if _looks_like_url_key(key) or re.match(r"^[a-z][a-z0-9+.-]*://", text, re.I):
+    if _key_has(key, _URL_NAME_PARTS) or re.match(r"^[a-z][a-z0-9+.-]*://", text, re.I):
         return _redact_url(text)
-    if _looks_like_path_key(key):
-        return _scrub_text(_collapse_home(text))
     return _scrub_text(text)
 
 
 def _safe_path(path: str | Path) -> str:
     return redact_value(str(path), "path")
-
-
-def _get_version() -> str:
-    for candidate in (Path("/app/VERSION"), Path(__file__).resolve().parents[1] / "VERSION"):
-        try:
-            version = candidate.read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            continue
-        if version:
-            return version
-    return "dev"
 
 
 def _load_config_file(data_dir: Path) -> tuple[dict[str, Any], CheckResult]:
@@ -234,24 +239,22 @@ def _load_config_file(data_dir: Path) -> tuple[dict[str, Any], CheckResult]:
     )
 
 
-def _check_runtime(environ: Mapping[str, str]) -> list[CheckResult]:
+def _check_runtime(environ: Mapping[str, str]) -> CheckResult:
     docker_detected = Path("/.dockerenv").exists() or bool(environ.get("container"))
-    return [
-        CheckResult(
-            id="runtime.version",
-            category="runtime",
-            status="pass",
-            message="DOCSight runtime information collected",
-            details={
-                "app_version": _get_version(),
-                "python": platform.python_version(),
-                "platform": redact_value(platform.platform(), "platform"),
-                "deployment": "docker" if docker_detected else "native_python",
-                "uid": os.getuid() if hasattr(os, "getuid") else None,
-                "gid": os.getgid() if hasattr(os, "getgid") else None,
-            },
-        )
-    ]
+    return CheckResult(
+        id="runtime.version",
+        category="runtime",
+        status="pass",
+        message="DOCSight runtime information collected",
+        details={
+            "app_version": get_app_version(),
+            "python": platform.python_version(),
+            "platform": redact_value(platform.platform(), "platform"),
+            "deployment": "docker" if docker_detected else "native_python",
+            "uid": os.getuid() if hasattr(os, "getuid") else None,
+            "gid": os.getgid() if hasattr(os, "getgid") else None,
+        },
+    )
 
 
 def _check_data_dir(data_dir: Path) -> CheckResult:
@@ -273,8 +276,6 @@ def _check_data_dir(data_dir: Path) -> CheckResult:
         )
 
     writable = os.access(data_dir, os.W_OK | os.X_OK)
-    error = "" if writable else "current user cannot write to or traverse the data directory"
-
     usage = shutil.disk_usage(data_dir)
     details = {
         "path": _safe_path(data_dir),
@@ -282,8 +283,8 @@ def _check_data_dir(data_dir: Path) -> CheckResult:
         "free_bytes": usage.free,
         "total_bytes": usage.total,
     }
-    if error:
-        details["error"] = redact_value(error, "error")
+    if not writable:
+        details["error"] = "current user cannot write to or traverse the data directory"
     return CheckResult(
         id="storage.data_dir",
         category="storage",
@@ -413,7 +414,7 @@ def _config_value(raw_config: Mapping[str, Any], environ: Mapping[str, str], key
 
 
 def _check_configured_mode(raw_config: Mapping[str, Any], environ: Mapping[str, str]) -> CheckResult:
-    demo_mode = str(_config_value(raw_config, environ, "demo_mode")).lower() in {"true", "1", "yes", "on"}
+    demo_mode = parse_stored_bool(_config_value(raw_config, environ, "demo_mode"))
     modem_type = _config_value(raw_config, environ, "modem_type")
     configured = demo_mode or "modem_type" in raw_config or bool(environ.get("MODEM_TYPE"))
     env_overrides = sorted(name for name in _ALLOWED_ENV_KEYS if environ.get(name) not in (None, ""))
@@ -444,9 +445,9 @@ def _check_configured_mode(raw_config: Mapping[str, Any], environ: Mapping[str, 
 
 
 def _check_backup(raw_config: Mapping[str, Any], environ: Mapping[str, str]) -> CheckResult:
-    enabled = str(_config_value(raw_config, environ, "backup_enabled")).lower() in {"true", "1", "yes", "on"}
+    enabled = parse_stored_bool(_config_value(raw_config, environ, "backup_enabled"))
     backup_path = _config_value(raw_config, environ, "backup_path")
-    if not enabled and not backup_path:
+    if not enabled:  # the backup module stores a default folder, which only matters with backups on
         return CheckResult(
             id="storage.backup_path",
             category="storage",
@@ -454,7 +455,7 @@ def _check_backup(raw_config: Mapping[str, Any], environ: Mapping[str, str]) -> 
             message="automatic backups are not configured",
             core=False,
         )
-    if enabled and not backup_path:
+    if not backup_path:
         return CheckResult(
             id="storage.backup_path",
             category="storage",
@@ -475,6 +476,79 @@ def _check_backup(raw_config: Mapping[str, Any], environ: Mapping[str, str]) -> 
     )
 
 
+def _check_admin_password(raw_config: Mapping[str, Any], environ: Mapping[str, str]) -> CheckResult:
+    """Without an admin password, DOCSight is locked until one is set, unless the operator opted out."""
+    from .web_auth import auth_disabled_requested, desktop_mode_requested
+
+    def result(status, message):
+        return CheckResult(id="auth.admin_password", category="security", status=status, message=message, core=False)
+
+    if _config_value(raw_config, environ, "admin_password"):
+        return result("pass", "an admin password is set")
+    if parse_stored_bool(_config_value(raw_config, environ, "demo_mode")):
+        return result("skipped", "demo mode needs no admin password")
+    if desktop_mode_requested(environ):
+        return result("pass", "the desktop app only listens on this computer")
+    if auth_disabled_requested(environ):
+        return result("warn", "AUTH_DISABLED is set: everyone who reaches DOCSight can see and change everything")
+    return result("warn", "no admin password yet: open DOCSight within 15 minutes after it starts and set one")
+
+
+def _check_community_modules(
+    raw_config: Mapping[str, Any], environ: Mapping[str, str], check_id: str,
+    needs: Callable[[dict[str, Any], Path], bool], warn: str, passed: str,
+) -> CheckResult:
+    """Name the enabled community modules that keep a CSP rule relaxed."""
+    from .manifest_contract import validate_manifest_contract
+    from .module_paths import DEFAULT_MODULES_DIR
+    from .module_registry import (
+        discover_builtin_modules, discover_builtin_theme_modules, discover_builtin_threshold_modules,
+    )
+
+    root = Path(environ.get("MODULES_DIR") or DEFAULT_MODULES_DIR)
+    disabled = parse_disabled_modules(_config_value(raw_config, environ, "disabled_modules"))
+    if not root.is_dir():
+        return CheckResult(id=check_id, category="modules", status="skipped",
+                           message="no community modules directory", core=False)
+    builtin = (*discover_builtin_modules(str(Path(__file__).parent / "modules")),
+               *discover_builtin_threshold_modules(), *discover_builtin_theme_modules())
+    needing, seen = [], {mod.id for mod in builtin}  # the loader reserves built-in ids first
+    for manifest in sorted(root.glob("*/manifest.json"), key=lambda path: path.parent.name):  # loader order
+        try:
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        # DOCSight loads neither a manifest that breaks the contract nor a module whose id is taken.
+        if validate_manifest_contract(raw) or raw["id"] in seen:
+            continue
+        seen.add(raw["id"])
+        if raw["id"] not in disabled and needs(raw, manifest.parent):
+            needing.append(raw["id"])
+    if needing:
+        return CheckResult(id=check_id, category="modules", status="warn", message=warn,
+                           core=False, details={"modules": needing})
+    return CheckResult(id=check_id, category="modules", status="pass", message=passed, core=False)
+
+
+def _check_module_csp(raw_config: Mapping[str, Any], environ: Mapping[str, str]) -> list[CheckResult]:
+    """Enabled community modules with inline JavaScript or without Trusted Types relax the CSP."""
+    from .module_inline_code import module_has_inline_code, module_needs_report_only
+
+    return [
+        _check_community_modules(
+            raw_config, environ, "modules.inline_scripts", lambda raw, path: module_has_inline_code(path),
+            "community modules with inline JavaScript keep inline scripts allowed; update them",
+            "no enabled community module needs inline scripts",
+        ),
+        _check_community_modules(
+            raw_config, environ, "modules.trusted_types",
+            lambda raw, path: module_needs_report_only(raw.get("trustedTypes", False), path, raw["contributes"]),
+            "community modules without Trusted Types keep them in report-only mode; update them",
+            "no enabled community module keeps Trusted Types in report-only mode",
+        ),
+    ]
+
+
 def _integration_check(
     check_id: str,
     name: str,
@@ -485,18 +559,10 @@ def _integration_check(
 ) -> CheckResult:
     enabled = True
     if enabled_key:
-        enabled = str(_config_value(raw_config, environ, enabled_key)).lower() in {"true", "1", "yes", "on"}
+        enabled = parse_stored_bool(_config_value(raw_config, environ, enabled_key))
     values = {key: _config_value(raw_config, environ, key) for key in required}
     present = {key: bool(value) for key, value in values.items()}
-    if enabled_key and not enabled and not any(present.values()):
-        return CheckResult(
-            id=check_id,
-            category="integrations",
-            status="skipped",
-            message=f"{name} is not configured",
-            core=False,
-        )
-    if not any(present.values()) and not enabled_key:
+    if not any(present.values()) and not (enabled_key and enabled):
         return CheckResult(
             id=check_id,
             category="integrations",
@@ -587,22 +653,25 @@ def build_report(data_dir: str | None = None, environ: Mapping[str, str] | None 
     env = dict(os.environ if environ is None else environ)
     root = Path(data_dir or env.get("DATA_DIR") or "/data")
     raw_config, config_check = _load_config_file(root)
-    checks: list[CheckResult] = []
-    checks.extend(_check_runtime(env))
-    checks.append(_check_data_dir(root))
-    checks.append(config_check)
-    checks.append(_check_configured_mode(raw_config, env))
-    checks.append(_check_secret_files(root, raw_config))
-    checks.append(_check_database(root))
-    checks.append(_check_backup(raw_config, env))
-    checks.extend(_check_integrations(raw_config, env))
+    checks = [
+        _check_runtime(env),
+        _check_data_dir(root),
+        config_check,
+        _check_configured_mode(raw_config, env),
+        _check_secret_files(root, raw_config),
+        _check_database(root),
+        _check_backup(raw_config, env),
+        *_check_integrations(raw_config, env),
+        _check_admin_password(raw_config, env),
+        *_check_module_csp(raw_config, env),
+    ]
 
-    serializable_checks = [check.as_dict() for check in checks]
+    serializable_checks = [asdict(check) for check in checks]
     # Final defensive scrub in case a future check forgot to redact details.
     serializable_checks = redact_value(serializable_checks)  # type: ignore[assignment]
     return {
         "doctor_version": DOCTOR_VERSION,
-        "app_version": _get_version(),
+        "app_version": serializable_checks[0]["details"]["app_version"],
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "data_dir": _safe_path(root),
         "checks": serializable_checks,

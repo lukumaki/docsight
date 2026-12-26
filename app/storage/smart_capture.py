@@ -4,6 +4,11 @@ import json
 import sqlite3
 
 from ..tz import utc_now
+from .events import decode_details
+
+
+def _status_value(status):
+    return status.value if hasattr(status, "value") else str(status)
 
 
 class SmartCaptureMethods:
@@ -25,7 +30,7 @@ class SmartCaptureMethods:
                 "fired_at, suppression_reason, details, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (trigger_event_id, trigger_timestamp, trigger_type, action_type,
-                 status.value, fired_at, suppression_reason,
+                 _status_value(status), fired_at, suppression_reason,
                  json.dumps(details) if details else None,
                  utc_now()),
             )
@@ -38,15 +43,7 @@ class SmartCaptureMethods:
                 "SELECT * FROM smart_capture_executions WHERE id = ?",
                 (execution_id,),
             ).fetchone()
-        if not row:
-            return None
-        result = dict(row)
-        if result["details"]:
-            try:
-                result["details"] = json.loads(result["details"])
-            except (json.JSONDecodeError, TypeError):
-                pass
-        return result
+        return {**row, "details": decode_details(row["details"])} if row else None
 
     def update_execution(self, execution_id, status=None, fired_at=None,
                          completed_at=None, linked_result_id=None,
@@ -57,7 +54,7 @@ class SmartCaptureMethods:
         params = []
         if status is not None:
             updates.append("status = ?")
-            params.append(status.value if hasattr(status, 'value') else str(status))
+            params.append(_status_value(status))
         if fired_at is not None:
             updates.append("fired_at = ?")
             params.append(fired_at)
@@ -95,16 +92,7 @@ class SmartCaptureMethods:
                 "AND action_type = ? ORDER BY fired_at ASC",
                 (action_type,),
             ).fetchall()
-        results = []
-        for r in rows:
-            record = dict(r)
-            if record["details"]:
-                try:
-                    record["details"] = json.loads(record["details"])
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            results.append(record)
-        return results
+        return [{**r, "details": decode_details(r["details"])} for r in rows]
 
     def get_latest_smart_capture_fire(self, action_type):
         """Return the latest fired_at timestamp for accepted Smart Capture actions."""
@@ -163,7 +151,7 @@ class SmartCaptureMethods:
         Returns True if the row was updated, False if status had already changed.
         Prevents race between expiry (main loop) and matching (collector thread)."""
         updates = ["status = ?"]
-        params = [new_status.value if hasattr(new_status, 'value') else str(new_status)]
+        params = [_status_value(new_status)]
         if completed_at is not None:
             updates.append("completed_at = ?")
             params.append(completed_at)
@@ -190,16 +178,7 @@ class SmartCaptureMethods:
         params.extend([limit, offset])
         with self._read() as conn:
             rows = conn.execute(query, params).fetchall()
-        results = []
-        for r in rows:
-            record = dict(r)
-            if record["details"]:
-                try:
-                    record["details"] = json.loads(record["details"])
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            results.append(record)
-        return results
+        return [{**r, "details": decode_details(r["details"])} for r in rows]
 
     def expire_stale_pending(self, cutoff_timestamp):
         """Bulk-expire PENDING executions with created_at before cutoff.

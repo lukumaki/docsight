@@ -1,63 +1,85 @@
 """Tests for ThinkBroadband BQM graph fetching, storage, and API."""
 
+import io
 import sqlite3
-from datetime import date
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import pytest
+import requests
+from werkzeug.datastructures import FileStorage
 
-from app.modules.bqm.collector import BQMCollector
-from app.modules.bqm.thinkbroadband import fetch_graph
+from app.modules.bqm.auth import MAX_GRAPH_BYTES, ThinkBroadbandBatchAbort, fetch_graph
+from app.modules.bqm.collector import BQMCollector, collect_bqm
+from app.modules.bqm.csv_parser import EXPECTED_COLUMNS
+from app.modules.bqm.routes import run_bqm_initial_fetch
 from app.modules.bqm.storage import BqmStorage
-from app.module_loader import ModuleInfo
+from app.module_registry import ModuleInfo
 from app.storage import SnapshotStorage
 from app.config import ConfigManager
+from app.i18n import get_translations
 from app.runtime import current_runtime
+from tests.conftest import post_bounded_upload
+from tests.test_bqm_csv_parser import PARSED_ROWS, VALID_CSV
+from tests.test_error_responses import _upload
+from tests.test_smart_capture_api import configured_client
+
+pytestmark = pytest.mark.usefixtures("route_app")
 
 
 # ── Fetcher Tests ──
 
+_SHARE_ID = "a" * 40
+_SHARE_URL = "https://www.thinkbroadband.com/broadband/monitoring/quality/share/" + _SHARE_ID
+
+
+def _response(status, content):
+    """A real requests response for ``status`` returned from the share graph URL."""
+    response = requests.Response()
+    response.status_code, response._content, response.url = status, content, _SHARE_URL + ".png"
+    response._content_consumed = True
+    return response
+
+
+_FAILED_GETS = pytest.mark.parametrize("get", [
+    MagicMock(side_effect=requests.ConnectionError(f"Max retries exceeded with url: {_SHARE_URL}.png")),
+    MagicMock(return_value=_response(404, b"x" * 200)),
+    MagicMock(return_value=_response(300, b"<html>" + b"x" * 200)),
+], ids=["network-error", "http-404", "http-300-html"])
+
 
 class TestBQMFetcher:
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_fetch_success(self, mock_urlopen):
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = b"\x89PNG" + b"\x00" * 200
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
+    @pytest.mark.parametrize("content, fetched", [
+        (b"\x89PNG\r\n\x1a\n" + b"\x00" * 200, True),
+        (b"", False),
+        (b"\x89PNG\r\n\x1a\ntiny", False),
+        (b"<html>" + b"x" * 200, False),
+        (b"\x89PNG\r\n\x1a\n" + b"\x00" * MAX_GRAPH_BYTES, False),
+    ], ids=["png", "empty", "too-small", "not-png", "too-large"])
+    @patch("app.modules.bqm.auth.requests.get")
+    def test_fetch_content(self, mock_get, content, fetched):
+        mock_get.return_value = _response(200, content)
+        assert fetch_graph(_SHARE_URL + ".png") == (content if fetched else None)
+        assert mock_get.call_args.kwargs["allow_redirects"] is False
+        assert mock_get.call_args.kwargs["stream"] is True
 
-        result = fetch_graph("https://example.com/graph.png")
-        assert result is not None
-        assert len(result) > 100
+    @pytest.mark.parametrize("url", [
+        "https://example.com/graph.png",
+        "http://www.thinkbroadband.com/broadband/monitoring/quality/share/" + _SHARE_ID + ".png",
+        "https://evil.example/broadband/monitoring/quality/share/" + _SHARE_ID + ".png",
+        "http://192.168.1.1/router.png",
+    ], ids=["other-host", "plain-http", "share-path-elsewhere", "lan-address"])
+    @patch("app.modules.bqm.auth.requests.get")
+    def test_fetch_rejects_non_share_urls_without_a_request(self, mock_get, url):
+        assert fetch_graph(url) is None
+        mock_get.assert_not_called()
 
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_fetch_empty_response(self, mock_urlopen):
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = b""
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
-
-        result = fetch_graph("https://example.com/graph.png")
-        assert result is None
-
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_fetch_too_small(self, mock_urlopen):
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = b"tiny"
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
-
-        result = fetch_graph("https://example.com/graph.png")
-        assert result is None
-
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_fetch_network_error(self, mock_urlopen):
-        mock_urlopen.side_effect = Exception("Connection refused")
-        result = fetch_graph("https://example.com/graph.png")
-        assert result is None
+    @_FAILED_GETS
+    def test_fetch_failure_logs_no_share_id(self, get, caplog):
+        with patch("app.modules.bqm.auth.requests.get", get):
+            assert fetch_graph(_SHARE_URL + ".png") is None
+        assert _SHARE_ID not in caplog.text
 
     @pytest.mark.parametrize("url", ["", None])
     def test_fetch_invalid_url(self, url):
@@ -82,26 +104,7 @@ def sample_png():
 @pytest.fixture
 def sample_csv_rows():
     return [
-        {
-            "timestamp": "2026-03-15T19:00:00+00:00",
-            "date": "2026-03-15",
-            "sent_polls": 100,
-            "lost_polls": 0,
-            "latency_min_ms": 30.43,
-            "latency_avg_ms": 33.85,
-            "latency_max_ms": 52.69,
-            "score": 1,
-        },
-        {
-            "timestamp": "2026-03-15T19:01:40+00:00",
-            "date": "2026-03-15",
-            "sent_polls": 100,
-            "lost_polls": 2,
-            "latency_min_ms": 30.62,
-            "latency_avg_ms": 34.38,
-            "latency_max_ms": 54.41,
-            "score": 201,
-        },
+        *(dict(row) for row in PARSED_ROWS),
         {
             "timestamp": "2026-03-16T19:00:00+00:00",
             "date": "2026-03-16",
@@ -205,8 +208,6 @@ class TestBQMStorage:
         rows = bqm_storage.get_data_for_range("2026-03-15", "2026-03-16")
         assert len(rows) == 3
         assert bqm_storage.get_csv_dates() == ["2026-03-16", "2026-03-15"]
-        assert bqm_storage.has_csv_data("2026-03-16") is True
-        assert bqm_storage.has_csv_data("2026-03-14") is False
 
     def test_store_csv_data_reraises_storage_errors(self, bqm_storage, sample_csv_rows, monkeypatch):
         def boom(*args, **kwargs):
@@ -242,17 +243,32 @@ def _sample_bqm_csv(date="2026-03-15"):
     )
 
 
+def _bqm_config(tmp_path, url, **config):
+    """Return (db_path, storage, config manager) for a collector using ``url``."""
+    db_path = str(tmp_path / "collector.db")
+    mgr = ConfigManager(str(tmp_path / "data"))
+    mgr.save({"modem_password": "test", "modem_type": "fritzbox", "bqm_url": url, **config})
+    return db_path, SnapshotStorage(db_path, max_days=7), mgr
+
+
+@pytest.fixture
+def fixed_clock():
+    """Pin the configured-zone clock of the collector and of fetch-now to 2099-01-02 14:05."""
+    now = MagicMock(return_value=datetime(2099, 1, 2, 14, 5))
+    with patch("app.tz.local_now", now), patch("app.modules.bqm.collector.local_now", now):
+        yield now
+
+
+_BQM_CALLERS = pytest.mark.parametrize("run, png_date", [
+    (lambda mgr, storage: BQMCollector(mgr, storage).collect().data, "2099-01-01"),
+    (lambda mgr, storage: run_bqm_initial_fetch(mgr, storage), "2099-01-02"),
+], ids=["collector", "fetch-now"])
+
+
 class TestBQMCollector:
     @patch("app.modules.bqm.collector.fetch_share_csv")
     def test_collect_records_persistent_success_metadata(self, mock_fetch, tmp_path):
-        db_path = str(tmp_path / "collector.db")
-        storage = SnapshotStorage(db_path, max_days=7)
-        mgr = ConfigManager(str(tmp_path / "data"))
-        mgr.save({
-            "modem_password": "test",
-            "modem_type": "fritzbox",
-            "bqm_url": "https://www.thinkbroadband.com/broadband/monitoring/quality/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2-y.csv",
-        })
+        db_path, storage, mgr = _bqm_config(tmp_path, _SHARE_URL + "-2-y.csv")
         mock_fetch.return_value = _sample_bqm_csv()
 
         collector = BQMCollector(mgr, storage)
@@ -264,16 +280,10 @@ class TestBQMCollector:
         assert meta["last_success_target_date"] == "2026-03-15"
         assert meta["last_success_rows"] == "1"
 
+    @pytest.mark.usefixtures("fixed_clock")
     @patch("app.modules.bqm.collector.fetch_share_csv")
     def test_new_collector_skips_when_target_date_already_collected(self, mock_fetch, tmp_path):
-        db_path = str(tmp_path / "collector-skip.db")
-        storage = SnapshotStorage(db_path, max_days=7)
-        mgr = ConfigManager(str(tmp_path / "data"))
-        mgr.save({
-            "modem_password": "test",
-            "modem_type": "fritzbox",
-            "bqm_url": "https://www.thinkbroadband.com/broadband/monitoring/quality/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2-y.csv",
-        })
+        db_path, storage, mgr = _bqm_config(tmp_path, _SHARE_URL + "-2-y.csv")
         bs = BqmStorage(db_path)
         bs.record_collection_success(
             collection_date="2099-01-02",
@@ -282,64 +292,85 @@ class TestBQMCollector:
             rows=1440,
         )
 
-        class FixedDate(date):
-            @classmethod
-            def today(cls):
-                return cls(2099, 1, 2)
-
-        with patch("app.modules.bqm.collector.date", FixedDate):
-            result = BQMCollector(mgr, storage).collect()
+        result = BQMCollector(mgr, storage).collect()
 
         assert result.success is True
-        assert result.data == {"skipped": True, "reason": "already_collected", "date": "2099-01-01"}
+        assert result.data == {"skipped": True, "reason": "already_collected"}
         mock_fetch.assert_not_called()
 
+    @_BQM_CALLERS
     @patch("app.modules.bqm.collector.fetch_graph")
-    def test_png_collection_records_yesterday_target_for_restart_skip(self, mock_fetch, tmp_path, sample_png):
-        db_path = str(tmp_path / "collector-png.db")
-        storage = SnapshotStorage(db_path, max_days=7)
-        mgr = ConfigManager(str(tmp_path / "data"))
-        mgr.save({
-            "modem_password": "test",
-            "modem_type": "fritzbox",
-            "bqm_url": "https://www.thinkbroadband.com/broadband/monitoring/quality/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png",
-            "bqm_collect_time": "14:00",
-        })
+    def test_png_collection_records_yesterday_target_for_restart_skip(
+        self, mock_fetch, run, png_date, tmp_path, sample_png, fixed_clock,
+    ):
+        """The collector stores the graph under yesterday, fetch-now under today."""
+        db_path, storage, mgr = _bqm_config(tmp_path, _SHARE_URL + ".png", timezone="Pacific/Kiritimati")
         mock_fetch.return_value = sample_png
 
-        class FixedDate(date):
-            @classmethod
-            def today(cls):
-                return cls(2099, 1, 2)
+        assert run(mgr, storage) == {"success": True, "date": png_date, "mode": "png"}
 
-        def fake_strftime(fmt, *args):
-            if fmt == "%Y-%m-%d":
-                return "2099-01-02"
-            if fmt == "%H:%M":
-                return "14:05"
-            if fmt == "%Y-%m-%dT%H:%M:%SZ":
-                return "2099-01-02T14:05:00Z"
-            raise AssertionError(f"unexpected strftime format: {fmt}")
-
-        with patch("app.modules.bqm.collector.date", FixedDate), patch(
-            "app.modules.bqm.collector.time.strftime",
-            side_effect=fake_strftime,
-        ):
-            result = BQMCollector(mgr, storage).collect()
-
-        assert result.success is True
-        assert result.data == {"date": "2099-01-01", "mode": "png"}
+        fixed_clock.assert_called_with("Pacific/Kiritimati")
+        mock_fetch.assert_called_once_with(_SHARE_URL + ".png")
+        assert BqmStorage(db_path).get_bqm_dates() == [png_date]
         meta = BqmStorage(db_path).get_collection_metadata()
-        assert meta["last_success_target_date"] == "2099-01-01"
+        assert meta["last_success_collection_date"] == "2099-01-02"
+        assert meta["last_success_target_date"] == png_date
         assert meta["last_success_mode"] == "png"
+
+    @_BQM_CALLERS
+    @patch("app.modules.bqm.collector.fetch_graph")
+    def test_failed_graph_write_does_not_mark_day_collected(self, mock_fetch, run, png_date, tmp_path, sample_png):
+        db_path, storage, mgr = _bqm_config(tmp_path, _SHARE_URL + ".png")
+        mock_fetch.return_value = sample_png
+        BqmStorage(db_path)
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TRIGGER reject_graph BEFORE INSERT ON bqm_graphs BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+
+        assert run(mgr, storage) == {"success": False, "error": "BQM fetch failed"}
+        assert BqmStorage(db_path).get_collection_metadata() == {}
+
+    @pytest.mark.parametrize("url", [
+        "https://example.com/graph.png",
+        "https://example.com/graphs/" + "b" * 40 + ".png",
+    ], ids=["plain", "hex-filename"])
+    @patch("app.modules.bqm.collector.fetch_graph")
+    def test_png_url_outside_thinkbroadband_is_not_fetched(self, mock_fetch, url, bqm_storage):
+        result = collect_bqm(bqm_storage, url, "2099-01-02", "2099-01-01")
+        assert result == {"success": False, "error": "BQM graph URL is not a ThinkBroadband share URL"}
+        mock_fetch.assert_not_called()
+        assert bqm_storage.get_bqm_dates() == []
+        assert bqm_storage.get_collection_metadata() == {}
+
+    @pytest.mark.parametrize("fetched, error", [
+        ("", "BQM CSV download failed"),
+        (",".join(EXPECTED_COLUMNS) + "\n", "BQM CSV contained no valid rows"),
+        ("not a bqm csv\n", "BQM CSV is invalid"),
+        (ThinkBroadbandBatchAbort("HTTP 429"), "ThinkBroadband temporarily rejected the BQM request"),
+        (sqlite3.OperationalError("database is locked"), "BQM fetch failed"),
+    ], ids=["empty", "no-rows", "bad-header", "batch-abort", "unexpected"])
+    def test_csv_failure_does_not_mark_day_collected(self, fetched, error, bqm_storage):
+        with patch("app.modules.bqm.collector.fetch_share_csv", side_effect=[fetched]):
+            result = collect_bqm(bqm_storage, _SHARE_URL + "-2-y.csv", "2099-01-02", "2099-01-01")
+
+        assert result == {"success": False, "error": error}
+        assert bqm_storage.get_collection_metadata() == {}
 
 
 # ── API Tests ──
 
 
 
-def _enabled_bqm_loader():
-    module = ModuleInfo(
+def single_module_loader(module):
+    """Module loader stub whose only (enabled) module is ``module``."""
+    return SimpleNamespace(
+        get_enabled_modules=lambda: [module],
+        get_modules=lambda: [module],
+        get_theme_modules=lambda: [],
+    )
+
+
+def bqm_module(**fields):
+    return ModuleInfo(
         id="docsight.bqm",
         name="BQM",
         description="Test module context",
@@ -349,24 +380,15 @@ def _enabled_bqm_loader():
         type="integration",
         contributes={},
         path="",
-        template_paths={"tab": "bqm_tab.html", "dialogs": "bqm_dialogs.html"},
-        has_js=True,
+        **fields,
     )
 
-    class Loader:
-        @staticmethod
-        def get_enabled_modules():
-            return [module]
 
-        @staticmethod
-        def get_modules():
-            return [module]
-
-        @staticmethod
-        def get_theme_modules():
-            return []
-
-    return Loader()
+def _enabled_bqm_loader():
+    return single_module_loader(bqm_module(
+        template_paths={"tab": "bqm_tab.html", "dialogs": "bqm_dialogs.html"},
+        has_js=True,
+    ))
 
 
 @pytest.fixture
@@ -390,16 +412,10 @@ def bqm_api_storage(tmp_path, sample_png, sample_csv_rows):
 @pytest.fixture
 def bqm_client(tmp_path, bqm_api_storage):
     s, today = bqm_api_storage
-    data_dir = str(tmp_path / "data")
-    mgr = ConfigManager(data_dir)
-    mgr.save({"modem_password": "test", "modem_type": "fritzbox", "bqm_url": "https://example.com/graph.png"})
-    current_runtime().config_manager = mgr
-    current_runtime().storage = s
     previous_module_loader = current_runtime().module_loader
     current_runtime().module_loader = _enabled_bqm_loader()
-    app.config["TESTING"] = True
     try:
-        with app.test_client() as client:
+        with configured_client(tmp_path / "data", s, bqm_url=_SHARE_URL + ".png") as client:
             yield client, today
     finally:
         current_runtime().module_loader = previous_module_loader
@@ -418,7 +434,15 @@ class TestBQMAPI:
         resp = client.get(f"/api/bqm/image/{today}")
         assert resp.status_code == 200
         assert resp.content_type == "image/png"
+        assert resp.headers["Cache-Control"] == "private, max-age=86400"
         assert resp.data == sample_png
+
+    def test_bqm_image_serves_imported_jpeg_as_jpeg(self, bqm_client):
+        client, _ = bqm_client
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 200
+        BqmStorage(current_runtime().storage.db_path).import_bqm_graph("2026-01-01", jpeg)
+        resp = client.get("/api/bqm/image/2026-01-01")
+        assert (resp.status_code, resp.content_type, resp.data) == (200, "image/jpeg", jpeg)
 
     def test_bqm_image_not_found(self, bqm_client):
         client, _ = bqm_client
@@ -431,13 +455,7 @@ class TestBQMAPI:
         assert resp.status_code == 400
 
     def test_bqm_dates_empty(self, tmp_path):
-        data_dir = str(tmp_path / "data3")
-        mgr = ConfigManager(data_dir)
-        mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
-        current_runtime().config_manager = mgr
-        current_runtime().storage = None
-        app.config["TESTING"] = True
-        with app.test_client() as client:
+        with configured_client(tmp_path / "data3") as client:
             resp = client.get("/api/bqm/dates")
             assert resp.status_code == 200
             assert resp.get_json() == []
@@ -460,6 +478,33 @@ class TestBQMAPI:
         assert data["days"] == 2
         assert data["points"] == 3
         assert data["data"]["latency_avg"][-1] == 31.56
+
+    @pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"], ids=["plain", "utf8-bom"])
+    def test_import_csv_upload(self, bqm_client, prefix):
+        client, _ = bqm_client
+        with patch.object(BqmStorage, "store_csv_data") as store:
+            resp = client.post("/api/bqm/import-csv", data={"file": (io.BytesIO(prefix + VALID_CSV.encode()), "bqm.csv")},
+                               content_type="multipart/form-data")
+        assert (resp.status_code, resp.get_json()) == (
+            200, {"parsed_rows": 2, "days": 1, "date_range": {"start": "2026-03-15", "end": "2026-03-15"}})
+        store.assert_called_once_with(PARSED_ROWS)
+
+    def test_uploads_are_read_only_up_to_their_limit(self, bqm_client, sample_png):
+        client, _ = bqm_client
+
+        with patch.object(BqmStorage, "import_bqm_graph") as import_graph:
+            image, image_reads = post_bounded_upload(client, "/api/bqm/import", {
+                "files[]": FileStorage(io.BytesIO(sample_png + bytes(2 * 1024 * 1024)), "graph.png"),
+                "dates": "2026-01-01",
+            })
+            csv, csv_reads = post_bounded_upload(client, "/api/bqm/import-csv", {
+                "file": FileStorage(io.BytesIO(VALID_CSV.encode()), "bqm.csv"),
+            })
+
+        assert image.get_json()["errors"] == [{"filename": "graph.png", "error": "File too large (max 2 MB)"}]
+        import_graph.assert_not_called()
+        assert csv.status_code == 200
+        assert (image_reads, csv_reads) == ([2 * 1024 * 1024 + 1], [50 * 1024 * 1024 + 1])
 
     def test_bqm_csv_data_range_cap(self, bqm_client):
         client, _ = bqm_client
@@ -498,12 +543,18 @@ class TestBQMAPI:
         assert resp.status_code == 200
         assert resp.get_json()["valid"] is False
 
+    @patch("app.modules.bqm.auth.fetch_share_csv", side_effect=ThinkBroadbandBatchAbort("HTTP 429"))
+    def test_validate_monitor_reports_rejection(self, _fetch, bqm_client):
+        client, _ = bqm_client
+        resp = client.post("/api/bqm/validate-monitor", json={"url": _SHARE_URL + "-2-y.csv"})
+        assert resp.get_json() == {"valid": False, "error": "ThinkBroadband rejected the request: HTTP 429"}
+
     def test_validate_monitor_missing_fields(self, bqm_client):
         client, _ = bqm_client
         resp = client.post("/api/bqm/validate-monitor", json={})
         assert resp.status_code == 400
 
-    @patch("app.modules.bqm.routes.fetch_share_csv")
+    @patch("app.modules.bqm.collector.fetch_share_csv")
     def test_fetch_now_downloads_and_stores_csv(self, mock_fetch, bqm_client):
         client, _ = bqm_client
         mock_fetch.return_value = _sample_bqm_csv("2026-03-15")
@@ -520,7 +571,7 @@ class TestBQMAPI:
         assert data["rows"] == 1
         assert data["date"] == "2026-03-15"
 
-    @patch("app.modules.bqm.routes.fetch_graph")
+    @patch("app.modules.bqm.collector.fetch_graph")
     def test_fetch_now_rejects_arbitrary_png_url(self, mock_fetch, bqm_client):
         client, _ = bqm_client
         client.post("/api/config", json={"bqm_url": "http://192.168.1.1/router.png"})
@@ -570,17 +621,35 @@ class TestBQMAPI:
         mock_fetch.assert_not_called()
 
 
+    @pytest.mark.parametrize("bqm_url, method, path, kwargs", [
+        ("", "post", "/api/config", {"json": {"bqm_url": _SHARE_URL + "-2-y.csv"}}),
+        (_SHARE_URL + "-2-y.csv", "post", "/api/bqm/fetch-now", {}),
+        (_SHARE_URL + ".png", "post", "/api/bqm/fetch-now", {}),
+        (_SHARE_URL + ".png", "get", "/api/bqm/live", {}),
+        ("", "post", "/api/bqm/validate-monitor", {"json": {"url": _SHARE_URL + "-2-y.csv"}}),
+        ("", "post", "/api/bqm/import", _upload("files[]", b"\x89PNG graph", _SHARE_ID + ".png", dates="2026-01-01")),
+        ("", "post", "/api/bqm/import-csv",
+         _upload("file", (VALID_CSV + f'"{_SHARE_ID}","{_SHARE_ID}","","1","1","1","1"\n').encode(), "bqm.csv")),
+    ], ids=["initial-fetch", "csv-fetch", "png-fetch", "live-graph", "validate-monitor", "graph-import", "csv-row"])
+    @patch.object(BqmStorage, "import_bqm_graph", side_effect=sqlite3.OperationalError(f"disk full: {_SHARE_ID}"))
+    @patch("app.modules.bqm.auth.requests.get",
+           side_effect=requests.ConnectionError(f"Max retries exceeded with url: {_SHARE_URL}-2-y.csv"))
+    def test_failures_keep_share_id_out_of_logs(self, _get, _import, bqm_client, caplog, bqm_url, method, path, kwargs):
+        client, _ = bqm_client
+        client.post("/api/config", json={"bqm_url": bqm_url})
+        caplog.clear()
+        getattr(client, method)(path, **kwargs)
+        assert caplog.records
+        assert _SHARE_ID not in caplog.text
+
+
 class TestBQMLive:
     """Tests for the /api/bqm/live endpoint."""
 
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_live_success(self, mock_urlopen, bqm_client, sample_png):
+    @patch("app.modules.bqm.auth.requests.get")
+    def test_live_success(self, mock_get, bqm_client, sample_png):
         """Live fetch succeeds: returns fresh PNG with live source header."""
-        mock_resp = MagicMock()
-        mock_resp.read.return_value = sample_png
-        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_urlopen.return_value = mock_resp
+        mock_get.return_value = _response(200, sample_png)
 
         client, _ = bqm_client
         resp = client.get("/api/bqm/live")
@@ -589,31 +658,36 @@ class TestBQMLive:
         assert resp.headers.get("X-BQM-Source") == "live"
         assert resp.headers.get("X-BQM-Timestamp") is not None
         assert resp.data == sample_png
+        assert mock_get.call_args.args == (_SHARE_URL + ".png",)
 
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_live_fallback_to_cached(self, mock_urlopen, bqm_client, sample_png):
-        """Live fetch fails: falls back to today's cached image."""
-        mock_urlopen.side_effect = Exception("Network error")
-
+    @pytest.mark.parametrize("bqm_url", [
+        "http://192.168.1.1/router.png",
+        "https://evil.example/redirect?next=" + _SHARE_URL + ".png",
+    ], ids=["lan-address", "embedded-share-url"])
+    @patch("app.modules.bqm.auth.requests.get")
+    def test_live_never_fetches_a_non_share_url(self, mock_get, bqm_client, bqm_url, sample_png):
         client, _ = bqm_client
+        client.post("/api/config", json={"bqm_url": bqm_url})
         resp = client.get("/api/bqm/live")
+        mock_get.assert_not_called()
+        assert (resp.status_code, resp.headers.get("X-BQM-Source"), resp.data) == (200, "cached", sample_png)
+
+    @_FAILED_GETS
+    def test_live_fallback_to_cached(self, get, bqm_client, sample_png):
+        """Live fetch fails: falls back to today's cached image."""
+        client, _ = bqm_client
+        with patch("app.modules.bqm.auth.requests.get", get):
+            resp = client.get("/api/bqm/live")
         assert resp.status_code == 200
         assert resp.content_type == "image/png"
         assert resp.headers.get("X-BQM-Source") == "cached"
         assert resp.data == sample_png
 
-    @patch("app.modules.bqm.thinkbroadband.urllib.request.urlopen")
-    def test_live_both_fail(self, mock_urlopen, tmp_path):
+    @patch("app.modules.bqm.auth.requests.get", side_effect=requests.ConnectionError("Network error"))
+    def test_live_both_fail(self, _mock_get, tmp_path):
         """Both live and cached fail: returns 404."""
-        mock_urlopen.side_effect = Exception("Network error")
 
-        data_dir = str(tmp_path / "data_live")
-        mgr = ConfigManager(data_dir)
-        mgr.save({"modem_password": "test", "modem_type": "fritzbox", "bqm_url": "https://example.com/graph.png"})
-        current_runtime().config_manager = mgr
-        current_runtime().storage = None
-        app.config["TESTING"] = True
-        with app.test_client() as client:
+        with configured_client(tmp_path / "data_live", bqm_url="https://example.com/graph.png") as client:
             resp = client.get("/api/bqm/live")
             assert resp.status_code == 404
 
@@ -668,17 +742,23 @@ class TestBqmUiRender:
         assert 'id="bqm_url"' in html
         assert 'id="bqm_collect_time"' in html
 
+    @staticmethod
+    def _render(client, name):
+        """Render one BQM template on its own with the English catalog."""
+        with open(f"app/modules/bqm/templates/{name}", "r", encoding="utf-8") as f:
+            source = f.read()
+        with client.application.test_request_context():
+            return client.application.jinja_env.from_string(source).render(t=get_translations("en"), config={})
+
     def test_settings_explains_csv_yesterday_and_bulk_import(self, bqm_client):
-        with open("app/modules/bqm/templates/bqm_settings.html", "r", encoding="utf-8") as f:
-            html = f.read()
+        html = self._render(bqm_client[0], "bqm_settings.html")
         assert "CSV Yesterday" in html
         assert "CSV Live" in html
         assert "12 months" in html
         assert "bulk import" in html.lower()
 
     def test_bqm_setup_modal_points_to_csv_yesterday_and_bulk_import(self, bqm_client):
-        with open("app/modules/bqm/templates/bqm_dialogs.html", "r", encoding="utf-8") as f:
-            html = f.read()
+        html = self._render(bqm_client[0], "bqm_dialogs.html")
         assert "CSV Yesterday share URL" in html
         assert "CSV Live is for spot checks only" in html
         assert "one initial fetch" in html
@@ -692,13 +772,13 @@ class TestBqmUiRender:
         with open("app/modules/bqm/static/main.js", "r", encoding="utf-8") as f:
             js = f.read()
         assert 'aria-label="{{ t.bqm_import_title }}"' in html
-        assert 'aria-label="{{ t.get(\'bqm_csv_import\', \'Import CSV\') }}"' in html
+        assert 'aria-label="{{ t.bqm_csv_import }}"' in html
         assert 'aria-label="{{ t.bqm_delete }}"' in html
         assert "document.createElement('button')" in js
         # The visible day number stays in the name; month, year and data kind are screen reader text.
         assert "cell.appendChild(document.createTextNode(String(d)));" in js
         assert "bqmScreenReaderText(monthNames[month] + ' ')" in js
-        assert "T.bqm_cached_png || 'Cached PNG'" in js
+        assert "T.bqm_cached_png" in js
 
 
 class TestBqmChartConfig:

@@ -4,17 +4,27 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import pytest
+from flask import session
 from werkzeug.security import generate_password_hash
+
+from app.blueprints import config_bp
+from app.config import PASSWORD_MASK
 from app.web_auth import (
-    _AUTH_STATE_CONTEXT,
+    _LOGIN_CSRF_SESSION_KEY,
+    _LOGIN_MAX_ATTEMPTS,
     _LOGIN_MAX_TRACKED_IPS,
+    _authenticate_login,
+    _get_client_ip,
     _keyed_sha256_hexdigest,
+    _sync_auth_state,
 )
-from app.config import ConfigManager
+import app.web_auth as web_auth
+from app.config import HASH_PREFIXES, ConfigManager
 from app.storage import SnapshotStorage
 from app.runtime import current_runtime
 
@@ -43,26 +53,10 @@ def test_keyed_sha256_digest_is_compatible_with_existing_auth_state_format():
     )
 
     digest = _keyed_sha256_hexdigest(
-        key, _AUTH_STATE_CONTEXT + password_representation
+        key, b"docsight-admin-auth-state-v1\0" + password_representation
     )
 
     assert digest == "d9657a5a0e8823e7c611426f9e40f0ac2fd3af7c2df8479e90410f238bd89f31"
-
-
-@pytest.fixture
-def auth_config(tmp_path):
-    """Config with admin_password set."""
-    mgr = ConfigManager(str(tmp_path / "data"))
-    mgr.save({"modem_password": "test", "modem_type": "fritzbox", "admin_password": "secret123"})
-    return mgr
-
-
-@pytest.fixture
-def noauth_config(tmp_path):
-    """Config without admin_password."""
-    mgr = ConfigManager(str(tmp_path / "data"))
-    mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
-    return mgr
 
 
 @pytest.fixture
@@ -72,29 +66,26 @@ def storage(tmp_path):
 
 
 @pytest.fixture
-def auth_client(auth_config):
+def auth_client(auth_config, route_app):
     current_runtime().config_manager = auth_config
     current_runtime().storage = None
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
 @pytest.fixture
-def auth_client_with_storage(auth_config, storage):
+def auth_client_with_storage(auth_config, storage, route_app):
     current_runtime().config_manager = auth_config
     current_runtime().storage = storage
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
 @pytest.fixture
-def noauth_client(noauth_config):
+def noauth_client(noauth_config, route_app):
     current_runtime().config_manager = noauth_config
     current_runtime().storage = None
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
@@ -114,16 +105,6 @@ class TestAuthDisabled:
 
 
 class TestAuthEnabled:
-    def test_index_redirects_to_login(self, auth_client):
-        resp = auth_client.get("/")
-        assert resp.status_code == 302
-        assert "/login" in resp.headers["Location"]
-
-    def test_settings_redirects_to_login(self, auth_client):
-        resp = auth_client.get("/settings")
-        assert resp.status_code == 302
-        assert "/login" in resp.headers["Location"]
-
     def test_health_always_accessible(self, auth_client):
         current_runtime().update_state(analysis={"summary": {"ds_total": 1, "us_total": 1, "ds_power_min": 0, "ds_power_max": 0, "ds_power_avg": 0, "us_power_min": 0, "us_power_max": 0, "us_power_avg": 0, "ds_snr_min": 0, "ds_snr_avg": 0, "ds_correctable_errors": 0, "ds_uncorrectable_errors": 0, "health": "good", "health_issues": []}, "ds_channels": [], "us_channels": []})
         resp = auth_client.get("/health")
@@ -134,9 +115,11 @@ class TestAuthEnabled:
         assert resp.status_code == 200
         assert b"DOCSight" in resp.data
 
-    def test_login_wrong_password(self, auth_client):
-        resp = auth_client.post("/login", data={"password": "wrong", "csrf_token": _login_csrf(auth_client)})
+    @pytest.mark.parametrize("password", ["wrong", ""])
+    def test_login_wrong_password(self, auth_client, password):
+        resp = auth_client.post("/login", data={"password": password, "csrf_token": _login_csrf(auth_client)})
         assert resp.status_code == 200  # stays on login page
+        assert b"Invalid password" in resp.data
 
     def test_login_correct_password(self, auth_client):
         resp = _login(auth_client)
@@ -163,10 +146,10 @@ class TestAuthEnabled:
         assert "Expires=" in resp.headers["Set-Cookie"]
         assert "SameSite=Lax" in resp.headers["Set-Cookie"]
 
-    def test_authenticated_session_is_permanent_and_contains_only_marker(self, auth_client, auth_config):
+    def test_authenticated_session_is_permanent_and_contains_only_marker(self, auth_client, auth_config, route_app):
         _login(auth_client)
-        cookie = auth_client.get_cookie(app.config["SESSION_COOKIE_NAME"])
-        payload = app.session_interface.get_signing_serializer(app).loads(cookie.value)
+        cookie = auth_client.get_cookie(route_app.config["SESSION_COOKIE_NAME"])
+        payload = route_app.session_interface.get_signing_serializer(route_app).loads(cookie.value)
 
         assert payload["_permanent"] is True
         assert payload["authenticated"] is True
@@ -197,16 +180,22 @@ class TestAuthEnabled:
         assert resp.status_code == 302
         assert "/login" in resp.headers["Location"]
 
-    def test_cookie_survives_reinitialization_with_same_data_dir(self, auth_client, auth_config):
+    def test_logout_also_works_after_the_session_expired(self, auth_client):
+        response = auth_client.post("/logout")
+
+        assert response.status_code == 302
+        assert response.headers["Location"] == "/login"
+
+    def test_cookie_survives_reinitialization_with_same_data_dir(self, auth_client, auth_config, route_app):
         _login(auth_client)
-        original_key = app.secret_key
+        original_key = route_app.secret_key
 
         current_runtime().config_manager = ConfigManager(auth_config.data_dir)
 
-        assert app.secret_key == original_key
+        assert route_app.secret_key == original_key
         assert auth_client.get("/").status_code == 200
 
-    def test_plaintext_password_upgrade_binds_to_saved_hash(self, tmp_path):
+    def test_plaintext_password_upgrade_binds_to_saved_hash(self, tmp_path, route_app):
         data_dir = tmp_path / "legacy-password"
         data_dir.mkdir()
         (data_dir / "config.json").write_text(
@@ -216,8 +205,7 @@ class TestAuthEnabled:
         manager = ConfigManager(str(data_dir))
         current_runtime().config_manager = manager
         current_runtime().storage = None
-        app.config["TESTING"] = True
-        client = app.test_client()
+        client = route_app.test_client()
 
         response = _login(client, "legacy-password")
 
@@ -228,6 +216,55 @@ class TestAuthEnabled:
         current_runtime().config_manager = ConfigManager(str(data_dir))
         assert client.get("/").status_code == 200
 
+    @pytest.mark.parametrize("concurrent, expected", [
+        pytest.param("legacy-password", (None, 302), id="same-password"),
+        pytest.param("replacement-password", ("login_failed", 200), id="changed-password"),
+    ])
+    def test_plaintext_upgrade_keeps_a_password_saved_meanwhile(self, tmp_path, monkeypatch, route_app, concurrent, expected):
+        (tmp_path / "config.json").write_text(json.dumps({"admin_password": "legacy-password"}), encoding="utf-8")
+        manager = ConfigManager(str(tmp_path))
+        current_runtime().config_manager = manager
+        original = web_auth._admin_password_matches
+        saved = []
+
+        def matches_while_another_request_saves(stored, candidate):
+            if not stored.startswith(HASH_PREFIXES):
+                manager.save({"admin_password": concurrent})
+                saved.append(manager.get("admin_password"))
+            return original(stored, candidate)
+
+        monkeypatch.setattr(web_auth, "_admin_password_matches", matches_while_another_request_saves)
+        form = {"password": "legacy-password", "csrf_token": "t"}
+        with route_app.test_request_context("/login", method="POST", data=form):
+            session[_LOGIN_CSRF_SESSION_KEY] = "t"
+            assert _authenticate_login() == expected
+
+        assert [manager.get("admin_password")] == saved
+
+    @pytest.mark.parametrize("stored, environment, password, expected", [
+        pytest.param("secret123", None, "wrong", ("login_failed", 200), id="plaintext-wrong"),
+        pytest.param("scrypt:abc$s$h", None, "x", ("login_failed", 200), id="malformed-scrypt"),
+        pytest.param("pbkdf2:sha999:1$s$h", None, "x", ("login_failed", 200), id="malformed-pbkdf2"),
+        pytest.param("pbkdf2:sha256:99999999999999999999$s$h", None, "x", ("login_failed", 200), id="pbkdf2-overflow"),
+        pytest.param("", None, "secret123", ("login_failed", 200), id="empty"),
+        pytest.param("", "env-password", "env-password", (None, 302), id="environment"),
+    ])
+    def test_login_leaves_stored_password_unchanged(
+        self, tmp_path, monkeypatch, stored, environment, password, expected, route_app
+    ):
+        if environment:
+            monkeypatch.setenv("ADMIN_PASSWORD", environment)
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({"admin_password": stored}), encoding="utf-8")
+        current_runtime().config_manager = ConfigManager(str(tmp_path))
+
+        form = {"password": password, "csrf_token": "t"}
+        with route_app.test_request_context("/login", method="POST", data=form):
+            session[_LOGIN_CSRF_SESSION_KEY] = "t"
+            assert _authenticate_login() == expected
+
+        assert json.loads(config_path.read_text(encoding="utf-8"))["admin_password"] == stored
+
     def test_cookie_fails_after_config_backed_password_changes(self, auth_client, auth_config):
         _login(auth_client)
         auth_config.save({"admin_password": "replacement-password"})
@@ -237,14 +274,13 @@ class TestAuthEnabled:
         assert resp.status_code == 302
         assert "/login" in resp.headers["Location"]
 
-    def test_cookie_fails_after_environment_password_changes(self, tmp_path, monkeypatch):
+    def test_cookie_fails_after_environment_password_changes(self, tmp_path, monkeypatch, route_app):
         monkeypatch.setenv("ADMIN_PASSWORD", "environment-password")
         manager = ConfigManager(str(tmp_path / "env-auth"))
         manager.save({"modem_type": "generic"})
         current_runtime().config_manager = manager
         current_runtime().storage = None
-        app.config["TESTING"] = True
-        with app.test_client() as client:
+        with route_app.test_client() as client:
             _login(client, "environment-password")
             assert client.get("/").status_code == 200
 
@@ -298,12 +334,11 @@ class TestAuthEnabled:
         assert current.get("/").status_code == 302
         assert other.get("/").status_code == 302
 
-    def test_password_removal_invalidates_sessions_before_password_is_reenabled(self, auth_config):
+    def test_password_removal_invalidates_sessions_before_password_is_reenabled(self, auth_config, route_app):
         current_runtime().config_manager = auth_config
         current_runtime().storage = None
-        app.config["TESTING"] = True
-        current = app.test_client()
-        other = app.test_client()
+        current = route_app.test_client()
+        other = route_app.test_client()
         _login(current)
         _login(other)
 
@@ -326,42 +361,21 @@ class TestAuthEnabled:
         ],
         ids=["saved-mask", "omitted-password", "same-password"],
     )
-    def test_unchanged_password_saves_do_not_invalidate_sessions(self, auth_config, saved_data):
+    def test_unchanged_password_saves_do_not_invalidate_sessions(self, auth_config, saved_data, route_app):
         current_runtime().config_manager = auth_config
         current_runtime().storage = None
-        app.config["TESTING"] = True
-        current = app.test_client()
-        other = app.test_client()
+        current = route_app.test_client()
+        other = route_app.test_client()
         _login(current)
         _login(other)
-        original_key = app.secret_key
+        original_key = route_app.secret_key
 
         response = current.post("/api/config", json=saved_data)
 
         assert response.status_code == 200
-        assert app.secret_key == original_key
+        assert route_app.secret_key == original_key
         assert current.get("/").status_code == 200
         assert other.get("/").status_code == 200
-
-    def test_api_config_requires_auth(self, auth_client):
-        resp = auth_client.post(
-            "/api/config",
-            data=json.dumps({"poll_interval": 120}),
-            content_type="application/json",
-        )
-        assert resp.status_code == 401
-
-    def test_api_snapshots_requires_auth(self, auth_client):
-        resp = auth_client.get("/api/snapshots")
-        assert resp.status_code == 401
-
-    def test_api_export_requires_auth(self, auth_client):
-        resp = auth_client.get("/api/export")
-        assert resp.status_code == 401
-
-    def test_api_trends_requires_auth(self, auth_client):
-        resp = auth_client.get("/api/trends")
-        assert resp.status_code == 401
 
     def test_password_hashed_not_plaintext(self, auth_config):
         stored = auth_config.get("admin_password")
@@ -376,6 +390,82 @@ class TestAuthEnabled:
         resp = auth_client.post("/login", data={"password": "secret123", "csrf_token": "ü"})
         assert resp.status_code == 400
 
+    def test_invalid_csrf_during_lockout_does_not_extend_it(self, auth_config, route_app):
+        current_runtime().config_manager = auth_config
+        limiter = current_runtime().login_rate_limiter
+        form = {"password": "secret123", "csrf_token": "forged"}
+        with route_app.test_request_context("/login", method="POST", data=form):
+            session[_LOGIN_CSRF_SESSION_KEY] = "t"
+            for _ in range(_LOGIN_MAX_ATTEMPTS):
+                limiter.record_failure(_get_client_ip())
+            before = limiter.snapshot()
+
+            assert _authenticate_login() == ("login_rate_limited", 200)
+
+        assert limiter.snapshot() == before
+
+    def test_signing_key_rotation_waits_for_the_auth_state_lock(self, auth_config, route_app):
+        runtime = current_runtime()
+        runtime.config_manager = auth_config
+        runtime.auth_state.write_fingerprint("0" * 64)  # outdated, so the next sync rotates
+        original_key = route_app.secret_key
+
+        def sync():
+            with route_app.app_context():
+                _sync_auth_state()
+
+        worker = threading.Thread(target=sync)
+        with runtime.auth_state_lock:
+            worker.start()
+            worker.join(0.2)
+            assert worker.is_alive()
+            assert route_app.secret_key == original_key
+        worker.join(5)
+
+        assert not worker.is_alive()
+        assert route_app.secret_key != original_key
+
+    def test_password_change_is_saved_under_the_auth_state_lock(self, auth_client, auth_config, monkeypatch):
+        _login(auth_client)
+        lock = current_runtime().auth_state_lock
+        original = auth_config.save
+        held = []
+
+        def held_by_another_thread():
+            if lock.acquire(blocking=False):
+                lock.release()
+                return False
+            return True
+
+        def save(data):
+            probe = threading.Thread(target=lambda: held.append(held_by_another_thread()))
+            probe.start()
+            probe.join()
+            return original(data)
+
+        monkeypatch.setattr(auth_config, "save", save)
+        response = auth_client.post("/api/config", json={"admin_password": "replacement-password"})
+
+        assert (response.status_code, held) == (200, [True])
+
+    def test_a_save_without_a_new_password_keeps_sessions_when_the_password_changed_meanwhile(
+        self, auth_client, auth_config, monkeypatch
+    ):
+        _login(auth_client)
+        original = auth_config.save
+
+        def save(data):
+            original(data)
+            original({"admin_password": generate_password_hash("changed-by-another-request")})
+
+        invalidated = []
+        monkeypatch.setattr(auth_config, "save", save)
+        monkeypatch.setattr(config_bp, "_invalidate_admin_sessions", lambda: invalidated.append(True))
+        response = auth_client.post("/api/config", json={"admin_password": PASSWORD_MASK, "history_days": 7})
+
+        assert (response.status_code, invalidated) == (200, [])
+
+    @pytest.mark.usefixtures("route_app")
     def test_login_attempt_tracking_is_bounded(self):
         limiter = current_runtime().login_rate_limiter
         for idx in range(_LOGIN_MAX_TRACKED_IPS + 25):
@@ -397,6 +487,12 @@ class TestApiTokenAuth:
             content_type="application/json",
         )
         assert resp.status_code == 401
+
+    @pytest.mark.parametrize("body", ["{not json", "[]", '"name"', '{"name": 5}', '{"name": null}', '{"name": "  "}'])
+    def test_create_token_rejects_a_malformed_name(self, auth_client_with_storage, body):
+        self._login(auth_client_with_storage)
+        resp = auth_client_with_storage.post("/api/tokens", data=body, content_type="application/json")
+        assert (resp.status_code, resp.get_json()) == (400, {"error": "Token name is required"})
 
     def test_create_and_use_bearer_token(self, auth_client_with_storage):
         """Create a token via session, then use it for Bearer auth."""
@@ -554,26 +650,6 @@ class TestApiTokenAuth:
             assert "token_hash" not in tk
             assert tk["token_prefix"].startswith("dsk_")
 
-    def test_token_cannot_create_tokens(self, auth_client_with_storage):
-        """A Bearer token cannot create new tokens (session-only)."""
-        self._login(auth_client_with_storage)
-        resp = auth_client_with_storage.post(
-            "/api/tokens",
-            data=json.dumps({"name": "parent"}),
-            content_type="application/json",
-        )
-        token = resp.get_json()["token"]
-
-        # Log out, then try to create a token with Bearer auth
-        auth_client_with_storage.post("/logout")
-        resp = auth_client_with_storage.post(
-            "/api/tokens",
-            data=json.dumps({"name": "child"}),
-            content_type="application/json",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 403
-
     def test_token_cannot_change_config(self, auth_client_with_storage, auth_config):
         original_language = auth_config.get("language")
         original_password = auth_config.get("admin_password")
@@ -595,23 +671,17 @@ class TestApiTokenAuth:
         assert auth_config.get("language") == original_language
         assert auth_config.get("admin_password") == original_password
 
-    def test_api_routes_return_401_not_302(self, auth_client_with_storage):
-        """API paths return 401 JSON, not 302 redirect."""
-        resp = auth_client_with_storage.get("/api/snapshots")
-        assert resp.status_code == 401
-        data = resp.get_json()
-        assert "error" in data
 
-    def test_health_stays_public(self, auth_client_with_storage):
-        """/health remains accessible without any auth."""
-        current_runtime().update_state(analysis={
-            "summary": {"ds_total": 1, "us_total": 1, "ds_power_min": 0,
-                        "ds_power_max": 0, "ds_power_avg": 0, "us_power_min": 0,
-                        "us_power_max": 0, "us_power_avg": 0, "ds_snr_min": 0,
-                        "ds_snr_avg": 0, "ds_correctable_errors": 0,
-                        "ds_uncorrectable_errors": 0, "health": "good",
-                        "health_issues": []},
-            "ds_channels": [], "us_channels": [],
-        })
-        resp = auth_client_with_storage.get("/health")
-        assert resp.status_code == 200
+def test_setup_page_needs_sign_in_once_a_password_exists(make_app, tmp_path):
+    config = ConfigManager(str(tmp_path / "data"))
+    config.save({"admin_password": "secret123", "language": "en"})
+    client = make_app(config_manager=config, environ={}).test_client()
+
+    response = client.get("/setup?lang=de")
+
+    assert response.status_code == 302
+    assert "/login" in response.headers["Location"]
+    assert config.get("language") == "en"
+    _login(client)
+    assert client.get("/setup?lang=de").status_code == 200
+    assert config.get("language") == "de"

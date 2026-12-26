@@ -1,11 +1,11 @@
 """Tests for Smart Capture per-trigger sub-filter functions."""
 
-import pytest
 from unittest.mock import MagicMock
+
+import pytest
 
 from app.smart_capture.sub_filters import (
     modulation_sub_filter,
-    snr_sub_filter,
     error_spike_sub_filter,
     health_sub_filter,
     packet_loss_sub_filter,
@@ -91,13 +91,6 @@ class TestModulationSubFilter:
         config = _config()
         event = self._event([])
         assert modulation_sub_filter(config, event) is True
-
-
-class TestSnrSubFilter:
-    def test_always_passes(self):
-        config = _config()
-        event = {"event_type": "snr_change", "severity": "warning", "details": {}}
-        assert snr_sub_filter(config, event) is True
 
 
 class TestErrorSpikeSubFilter:
@@ -200,7 +193,7 @@ class TestCMCollectorSmartCapture:
         with patch("app.modules.connection_monitor.collector.ConnectionMonitorStorage"):
             with patch("app.modules.connection_monitor.collector.ProbeEngine"):
                 from app.modules.connection_monitor.collector import ConnectionMonitorCollector
-                config = MagicMock()
+                config = MagicMock(data_dir="/unused")  # storage is patched
                 config.get = MagicMock(side_effect=lambda k, d=None: cm_defaults.get(k, d))
                 storage = MagicMock()
                 storage.db_path = ":memory:"
@@ -211,23 +204,27 @@ class TestCMCollectorSmartCapture:
                 collector.set_smart_capture(mock_engine)
                 assert collector._smart_capture is mock_engine
 
-    def test_check_events_calls_evaluate_with_annotated_events(self):
+    def test_check_events_calls_evaluate_with_annotated_events(self, request):
         """_check_events() must save via save_events_with_ids and pass annotated events to evaluate."""
-        from unittest.mock import patch, call
+        from unittest.mock import patch
         cm_defaults = {
             "connection_monitor_probe_method": "auto",
             "connection_monitor_outage_threshold": "5",
             "connection_monitor_loss_warning_pct": "2.0",
         }
         with patch("app.modules.connection_monitor.collector.ConnectionMonitorStorage"):
-            with patch("app.modules.connection_monitor.collector.ProbeEngine"):
+            with patch("app.modules.connection_monitor.collector.ProbeEngine"), \
+                    patch("app.modules.connection_monitor.collector.TracerouteProbe"):
                 from app.modules.connection_monitor.collector import ConnectionMonitorCollector
-                config = MagicMock()
+                config = MagicMock(data_dir="/unused")  # storage is patched
                 config.get = MagicMock(side_effect=lambda k, d=None: cm_defaults.get(k, d))
                 storage = MagicMock()
                 storage.db_path = ":memory:"
                 web = MagicMock()
                 collector = ConnectionMonitorCollector(config_mgr=config, storage=storage, web=web)
+        # The packet loss event reaches the traceroute trigger; keep it offline.
+        collector._traceroute_probe.run.return_value = MagicMock(hops=[])
+        request.addfinalizer(collector.stop)
 
         mock_engine = MagicMock()
         collector.set_smart_capture(mock_engine)
@@ -247,9 +244,36 @@ class TestCMCollectorSmartCapture:
         collector._core_storage.save_events_with_ids = MagicMock()
 
         samples = [{"target_id": 1, "timeout": False}]
-        collector._check_events(samples)
+        collector._check_events(samples, [{"id": 1, "label": "Cloudflare DNS", "host": "1.1.1.1"}])
 
         # Verify save_events_with_ids was called (not save_events)
         collector._core_storage.save_events_with_ids.assert_called_once_with(test_events)
         # Verify evaluate was called with the same events
         mock_engine.evaluate.assert_called_once_with(test_events)
+
+
+class TestMissingValues:
+    """Stored events and settings can hold None where a value is expected."""
+
+    def test_modulation_tolerates_none_fields(self):
+        config = _config(sc_trigger_modulation_direction=None, sc_trigger_modulation_min_qam=None)
+        event = {"details": {"changes": [{"direction": None, "current_rank": None}]}}
+        assert modulation_sub_filter(config, event) is True
+        assert modulation_sub_filter(_config(), {"details": {"changes": None}}) is True
+
+    def test_modulation_none_direction_does_not_match_a_set_direction(self):
+        config = _config(sc_trigger_modulation_direction="DS")
+        assert modulation_sub_filter(config, {"details": {"changes": [{"direction": None, "current_rank": 1}]}}) is False
+
+    def test_error_spike_tolerates_none_delta(self):
+        assert error_spike_sub_filter(_config(sc_trigger_error_spike_min_delta=10), {"details": {"delta": None}}) is False
+
+    @pytest.mark.parametrize("value", ["lots", None, [], "1.5"])
+    def test_error_spike_ignores_an_unreadable_minimum(self, value):
+        assert error_spike_sub_filter(_config(sc_trigger_error_spike_min_delta=value), {"details": {"delta": 0}}) is True
+
+    def test_health_level_none_counts_as_any_degradation(self):
+        assert health_sub_filter(_config(sc_trigger_health_level=None), {"details": {}}) is True
+
+    def test_packet_loss_tolerates_none(self):
+        assert packet_loss_sub_filter(_config(), {"details": {"packet_loss_pct": None}}) is False

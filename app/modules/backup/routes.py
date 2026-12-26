@@ -4,20 +4,18 @@ import logging
 import os
 import shutil
 import tempfile
-import time
-from collections import defaultdict
-from datetime import datetime
 
-from flask import Blueprint, request, jsonify, redirect, send_file, url_for
+from flask import Blueprint, request, jsonify, send_file
 
-from app.web_auth import require_auth, _auth_required, _get_client_ip
+from app.web_auth import desktop_mode_requested, require_auth, _get_client_ip
 from app.runtime import current_runtime
 
 from werkzeug.utils import secure_filename
 
 from .backup import (
-    _write_backup_archive, browse_directory, cleanup_old_backups, create_backup_to_file,
-    list_backups, restore_backup, validate_backup,
+    BackupTooLargeError, MAX_RESTORE_UPLOAD_BYTES, _write_backup_archive, backup_filename,
+    browse_directory, cleanup_old_backups, configured_backup_dir, create_backup_to_file,
+    list_backups, positive_int, restore_backup, validate_backup,
 )
 
 audit_log = logging.getLogger("docsis.audit")
@@ -25,51 +23,34 @@ log = logging.getLogger("docsis.web")
 
 bp = Blueprint("backup_bp", __name__)
 
-_RESTORE_MAX_ATTEMPTS = 5
-_RESTORE_WINDOW = 3600  # 1 hour
+def _backup_too_large_response(action, exc):
+    log.warning("%s: %s", action, exc)
+    return jsonify({"error": "Backup exceeds maximum allowed size"}), 400
 
 
-def _check_restore_rate_limit() -> bool:
-    """Return True if the client has exceeded the restore rate limit."""
-    restore_attempts = current_runtime().derived_storage.get(
-        "backup_restore_attempts", lambda: defaultdict(list)
-    )
-    ip = _get_client_ip()
-    now = time.time()
-    attempts = restore_attempts[ip]
-    restore_attempts[ip] = [t for t in attempts if now - t < _RESTORE_WINDOW]
-    return len(restore_attempts[ip]) >= _RESTORE_MAX_ATTEMPTS
-
-
-def _record_restore_attempt():
-    """Record a restore attempt for the current client IP."""
-    restore_attempts = current_runtime().derived_storage.get(
-        "backup_restore_attempts", lambda: defaultdict(list)
-    )
-    restore_attempts[_get_client_ip()].append(time.time())
-
-
-def _int_config(config_mgr, key, default):
-    """Read an integer-like config value safely."""
-    try:
-        value = int(config_mgr.get(key, default))
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
+def _read_upload():
+    """Return (archive bytes, None), or (None, error response) for a missing or too large upload."""
+    if "file" not in request.files:
+        return None, (jsonify({"error": "No file provided"}), 400)
+    f = request.files["file"]
+    if not f.filename:
+        return None, (jsonify({"error": "No file selected"}), 400)
+    limit = MAX_RESTORE_UPLOAD_BYTES
+    data = f.read(limit + 1)
+    if len(data) > limit:
+        return None, (jsonify({"error": "File too large"}), 400)
+    return data, None
 
 
 @bp.route("/api/backup", methods=["POST"])
-@require_auth
+@require_auth(session_only=True)
 def api_backup_download():
     """Create a backup and stream it as download."""
     _config_manager = current_runtime().config_manager
-    if not _config_manager:
-        return jsonify({"error": "Not initialized"}), 500
     temp_dir = None
     response = None
     try:
-        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        filename = f"docsight_backup_{ts}.tar.gz"
+        filename = backup_filename()
         temp_dir = tempfile.mkdtemp(
             prefix=".docsight-backup-download-",
             dir=_config_manager.data_dir,
@@ -97,62 +78,74 @@ def api_backup_download():
         temp_dir = None
         audit_log.info("Backup downloaded: ip=%s", _get_client_ip())
         return response
-    except Exception as e:
+    except BaseException as exc:
         if response is not None:
             response.close()
         if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)
-        log.error("Backup creation failed: %s", e)
-        return jsonify({"error": str(e)}), 500
+        if not isinstance(exc, Exception):
+            raise
+        if isinstance(exc, BackupTooLargeError):
+            return _backup_too_large_response("Backup creation failed", exc)
+        log.exception("Backup creation failed")
+        return jsonify({"error": "Backup failed. See the DOCSight log for details."}), 500
+
+
+def _configured_backup_path(config_manager):
+    """Return the validated configured backup path, or (None, error response)."""
+    try:
+        return configured_backup_dir(config_manager), None
+    except ValueError:
+        return None, (jsonify({"error": "Path not allowed or not a directory"}), 400)
 
 
 @bp.route("/api/backup/scheduled", methods=["POST"])
-@require_auth
+@require_auth(session_only=True)
 def api_backup_scheduled():
     """Create a backup in the configured backup path."""
     _config_manager = current_runtime().config_manager
-    if not _config_manager:
-        return jsonify({"error": "Not initialized"}), 500
-    backup_path = _config_manager.get("backup_path", "/backup")
-    retention = _int_config(_config_manager, "backup_retention", 5)
+    backup_path, error = _configured_backup_path(_config_manager)
+    if error:
+        return error
+    retention = positive_int(_config_manager, "backup_retention", 5)
     try:
         filename = create_backup_to_file(_config_manager.data_dir, backup_path)
         cleanup_old_backups(backup_path, keep=retention)
         audit_log.info("Scheduled backup created: ip=%s file=%s", _get_client_ip(), filename)
         return jsonify({"success": True, "filename": filename})
-    except Exception as e:
-        log.error("Scheduled backup failed: %s", e)
-        return jsonify({"error": str(e)}), 500
+    except BackupTooLargeError as exc:
+        return _backup_too_large_response("Scheduled backup failed", exc)
+    except Exception:
+        log.exception("Scheduled backup failed")
+        return jsonify({"error": "Backup failed. See the DOCSight log for details."}), 500
 
 
 @bp.route("/api/backup/list")
-@require_auth
+@require_auth(session_only=True)
 def api_backup_list():
     """List backups in the configured backup path."""
-    _config_manager = current_runtime().config_manager
-    if not _config_manager:
-        return jsonify([])
-    backup_path = _config_manager.get("backup_path", "/backup")
+    backup_path, error = _configured_backup_path(current_runtime().config_manager)
+    if error:
+        return error
     return jsonify(list_backups(backup_path))
 
 
 @bp.route("/api/backup/<filename>", methods=["DELETE"])
-@require_auth
+@require_auth(session_only=True)
 def api_backup_delete(filename):
     """Delete a backup file."""
-    _config_manager = current_runtime().config_manager
-    if not _config_manager:
-        return jsonify({"error": "Not initialized"}), 500
-    backup_path = _config_manager.get("backup_path", "/backup")
+    backup_path, error = _configured_backup_path(current_runtime().config_manager)
+    if error:
+        return error
     safe_name = secure_filename(filename)
     if not safe_name or safe_name != filename:
         return jsonify({"error": "Invalid filename"}), 400
     fpath = os.path.join(backup_path, safe_name)
     real_fpath = os.path.realpath(fpath)
     real_backup = os.path.realpath(backup_path)
-    if not real_fpath.startswith(real_backup + os.sep):
+    if os.path.dirname(real_fpath) != real_backup:
         return jsonify({"error": "Invalid path"}), 400
-    if not os.path.exists(real_fpath):
+    if safe_name not in {backup["filename"] for backup in list_backups(backup_path)}:
         return jsonify({"error": "Not found"}), 404
     os.remove(real_fpath)
     audit_log.info("Backup deleted: ip=%s file=%s", _get_client_ip(), safe_name)
@@ -160,90 +153,82 @@ def api_backup_delete(filename):
 
 
 @bp.route("/api/restore/validate", methods=["POST"])
+@require_auth(session_only=True)
 def api_restore_validate():
-    """Validate a backup archive and return metadata.
-
-    No auth required during initial setup (not configured yet).
-    Auth required if already configured.
-    """
-    _config_manager = current_runtime().config_manager
-    if _config_manager and _config_manager.is_configured() and _auth_required():
-        return redirect(url_for("login"))
-    if not (_config_manager and _config_manager.is_configured()):
-        if _check_restore_rate_limit():
-            audit_log.warning("Restore rate limit exceeded: ip=%s", _get_client_ip())
-            return jsonify({"error": "Too many attempts"}), 429
-        _record_restore_attempt()
-    if "file" not in request.files:
-        return jsonify({"error": "No file provided"}), 400
-    f = request.files["file"]
-    if not f.filename:
-        return jsonify({"error": "No file selected"}), 400
-    data = f.read()
-    if len(data) > 500 * 1024 * 1024:  # 500 MB limit
-        return jsonify({"error": "File too large"}), 400
+    """Validate a backup archive and return metadata."""
+    data, error = _read_upload()
+    if error:
+        return error
     try:
         meta = validate_backup(data)
         return jsonify({"valid": True, "meta": meta})
     except ValueError as e:
-        return jsonify({"valid": False, "error": str(e)}), 400
+        log.warning("Backup validation failed: %s", e)
+        return jsonify({"valid": False, "error": "Invalid backup file"}), 400
 
 
 @bp.route("/api/restore", methods=["POST"])
+@require_auth(session_only=True)
 def api_restore():
-    """Restore a backup archive.
-
-    No auth required during initial setup (not configured yet).
-    Auth required if already configured.
-    """
-    _config_manager = current_runtime().config_manager
+    """Restore a backup archive."""
+    runtime = current_runtime()
+    _config_manager = runtime.config_manager
     if _config_manager is None:
         return jsonify({"error": "Not initialized"}), 500
-    if _config_manager.is_configured() and _auth_required():
-        return redirect(url_for("login"))
-    if not _config_manager.is_configured():
-        if _check_restore_rate_limit():
-            audit_log.warning("Restore rate limit exceeded: ip=%s", _get_client_ip())
-            return jsonify({"error": "Too many attempts"}), 429
-        _record_restore_attempt()
-    if "file" not in request.files:
-        return jsonify({"error": "No file provided"}), 400
-    f = request.files["file"]
-    if not f.filename:
-        return jsonify({"error": "No file selected"}), 400
-    data = f.read()
-    if len(data) > 500 * 1024 * 1024:
-        return jsonify({"error": "File too large"}), 400
+    data, error = _read_upload()
+    if error:
+        return error
+    stopped_collector = False
     try:
-        result = restore_backup(data, _config_manager.data_dir)
+        # No settings save may slip in between the restored config.json and the
+        # reload of its encryption key.
+        with _config_manager.locked():
+            collector = runtime.modem_collector
+            if hasattr(collector, "stop"):
+                collector.stop()
+                stopped_collector = True
+            restored = []
+            try:
+                result = restore_backup(data, _config_manager.data_dir, restored)
+                _config_manager.reload()
+            finally:
+                # Cached storages migrated the replaced databases (a running request may still use one).
+                runtime.derived_storage.drop_storages({
+                    os.path.join(_config_manager.data_dir, name) for name in restored
+                })
         audit_log.info(
             "Backup restored: ip=%s files=%s",
             _get_client_ip(), result["restored_files"],
         )
-        # Reload config so the app recognizes the restored state
-        _config_manager._load()
-        _on_config_changed = current_runtime().on_config_changed
-        if _on_config_changed:
-            _on_config_changed()
+        if runtime.on_config_changed:
+            stopped_collector = False
+            runtime.on_config_changed()
         return jsonify({
             "success": True,
             "restored_files": result["restored_files"],
             "configured": _config_manager.is_configured(),
         })
     except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:
-        log.error("Restore failed: %s", e)
-        return jsonify({"error": str(e)}), 500
+        log.warning("Restore rejected: %s", e)
+        return jsonify({"error": "Invalid or damaged backup file"}), 400
+    except Exception:
+        log.exception("Restore failed")
+        return jsonify({"error": "Restore failed. See the DOCSight log for details."}), 500
+    finally:
+        if stopped_collector and runtime.on_config_changed:
+            try:
+                runtime.on_config_changed()
+            except Exception:
+                log.exception("Failed to restart polling after restore error")
 
 
 @bp.route("/api/browse")
-@require_auth
+@require_auth(session_only=True)
 def api_browse():
     """Browse server-side directories for backup path selection."""
-    path = request.args.get("path", "/backup")
+    path = request.args.get("path") or "/backup"
     try:
-        result = browse_directory(path)
+        result = browse_directory(path, any_local_drive=desktop_mode_requested(os.environ))
         return jsonify(result)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

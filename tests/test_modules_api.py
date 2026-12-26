@@ -7,6 +7,7 @@ import pytest
 from app.module_loader import ModuleLoader
 from app.app_factory import create_app
 from app.config import ConfigManager
+from tests.conftest import OPEN_INSTANCE_ENVIRON
 
 FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 
@@ -27,7 +28,7 @@ def _create_module_app(config_manager, search_paths, *, disabled_ids=None):
     application = create_app(
         config_manager=config_manager,
         module_loader_factory=build,
-        environ={},
+        environ=dict(OPEN_INSTANCE_ENVIRON),
         testing=True,
     )
     return application, loader_box[0]
@@ -199,6 +200,13 @@ class TestBatchModuleSettings:
         assert "test.integration" in disabled
         assert "test.thresholds_vfkd" in disabled
         assert "test.thresholds_forum" not in disabled
+
+    @pytest.mark.parametrize("payload", [{}, {"modules": "all"}, [{"id": "test.integration", "enabled": False}]])
+    def test_batch_needs_a_modules_list(self, payload):
+        with self.app.test_client() as c:
+            resp = c.post("/api/modules/batch", json=payload)
+
+        assert (resp.status_code, resp.get_json()) == (400, {"success": False, "error": "Missing modules list"})
 
     def test_batch_rejects_no_active_threshold_profile(self):
         with self.app.test_client() as c:

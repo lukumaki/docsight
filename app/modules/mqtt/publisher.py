@@ -3,20 +3,59 @@
 import json
 import logging
 import re
+import ssl
 import time
 
 import paho.mqtt.client as mqtt
 
 log = logging.getLogger("docsis.mqtt")
 
+# Human-readable labels for the analyzer's summary health issues.
+_ISSUE_LABELS = {
+    "ds_power_critical": "DS power critical",
+    "ds_power_marginal": "DS power marginal",
+    "ds_power_tolerated": "DS power tolerated deviation",
+    "us_power_critical_low": "US power critically low",
+    "us_power_critical_high": "US power critically high",
+    "us_power_marginal_low": "US power below ideal",
+    "us_power_marginal_high": "US power elevated",
+    "us_power_tolerated_low": "US power slightly low",
+    "us_power_tolerated_high": "US power slightly high",
+    "snr_critical": "SNR critical",
+    "snr_marginal": "SNR marginal",
+    "snr_tolerated": "SNR tolerated deviation",
+    "us_modulation_critical": "US modulation critically degraded",
+    "us_modulation_marginal": "US modulation degraded",
+    "us_modulation_tolerated": "US modulation slightly reduced",
+    "ds_modulation_critical": "DS modulation critically degraded",
+    "ds_modulation_marginal": "DS modulation degraded",
+    "ds_modulation_tolerated": "DS modulation slightly reduced",
+    "uncorr_errors_high": "High uncorrectable errors",
+    "uncorr_errors_critical": "Uncorrectable error rate critical",
+}
+
 _MQTT_UNSAFE_RE = re.compile(r"[#+\x00]")
 
 
-def _sanitize_topic(topic):
-    """Remove MQTT wildcard characters and normalize slashes."""
-    topic = _MQTT_UNSAFE_RE.sub("", topic)
+def _sanitize_topic(topic, default):
+    """Remove MQTT wildcard characters and normalize slashes; ``default`` when nothing is left."""
+    topic = _MQTT_UNSAFE_RE.sub("", topic or "")
     topic = re.sub(r"/+", "/", topic).strip("/")
-    return topic[:200]
+    return topic[:200].strip("/") or default
+
+
+def create_client(client_id, port, user=None, password=None, tls_insecure=False):
+    """An MQTT client with credentials, using TLS on the secure port 8883."""
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
+    if port == 8883:
+        # Insecure mode skips the certificate check entirely, so self-signed brokers work.
+        client.tls_set(cert_reqs=ssl.CERT_NONE if tls_insecure else None)
+        if tls_insecure:
+            client.tls_insecure_set(True)
+            log.warning("MQTT TLS certificate verification disabled (insecure mode)")
+    if user:
+        client.username_pw_set(user, password)
+    return client
 
 
 class MQTTPublisher:
@@ -25,34 +64,49 @@ class MQTTPublisher:
                  tls_insecure=False, web_port=8765, public_url=""):
         self.host = host
         self.port = port
-        self.topic_prefix = _sanitize_topic(topic_prefix)
-        self.ha_prefix = _sanitize_topic(ha_prefix)
+        self.topic_prefix = _sanitize_topic(topic_prefix, "fritzbox/docsis")
+        self.ha_prefix = _sanitize_topic(ha_prefix, "homeassistant")
         self.public_url = public_url.rstrip("/") if public_url else f"http://docsight:{web_port}"
 
-        self.client = mqtt.Client(
-            mqtt.CallbackAPIVersion.VERSION2,
-            client_id="docsight",
-        )
-        # Enable TLS if using secure port (8883)
-        if port == 8883:
-            self.client.tls_set()
-            if tls_insecure:
-                self.client.tls_insecure_set(True)
-                log.warning("MQTT TLS certificate verification disabled (insecure mode)")
-
-        if user:
-            self.client.username_pw_set(user, password)
-
+        self.client = create_client("docsight", port, user, password, tls_insecure)
         self.client.on_connect = self._on_connect
+        self.client.on_connect_fail = self._on_connect_fail
         self.client.on_disconnect = self._on_disconnect
+        # Reconnect attempts back off from 1 s up to 60 s while the broker is down.
+        self.client.reconnect_delay_set(min_delay=1, max_delay=60)
         self._connected = False
+        self._connection_count = 0
+        self._connect_fail_logged = False
+
+    @property
+    def is_connected(self):
+        return self._connected
+
+    @property
+    def connection_count(self):
+        """Number of successful connections, so callers can tell when to send discovery again."""
+        return self._connection_count
 
     def _on_connect(self, client, _userdata, _flags, rc, _properties=None):
         if rc == 0:
             log.info("MQTT connected to %s:%d", self.host, self.port)
+            # Birth message on every connection: after a reconnect the broker
+            # still holds the "offline" will from the lost connection.
+            client.publish(self._status_topic, "online", retain=True)
             self._connected = True
+            self._connect_fail_logged = False
+            self._connection_count += 1
         else:
             log.error("MQTT connect failed: rc=%s", rc)
+
+    def _on_connect_fail(self, _client, _userdata):
+        # paho retries in the background; log once per outage, not every attempt.
+        if not self._connect_fail_logged:
+            log.warning(
+                "MQTT broker %s:%d not reachable, retrying in the background",
+                self.host, self.port,
+            )
+            self._connect_fail_logged = True
 
     def _on_disconnect(self, client, _userdata, _flags, rc, _properties=None):
         log.warning("MQTT disconnected (rc=%s)", rc)
@@ -63,24 +117,25 @@ class MQTTPublisher:
         return f"{self.topic_prefix}/status"
 
     def connect(self):
+        """Start connecting in the background.
+
+        Does not wait for the broker: when it is down at startup, the network
+        loop keeps retrying and connects once it is reachable.
+        """
         # LWT: broker publishes "offline" if we disconnect unexpectedly
         self.client.will_set(self._status_topic, "offline", retain=True)
-        self.client.connect(self.host, self.port, 60)
+        self.client.connect_async(self.host, self.port, 60)
         self.client.loop_start()
-        # Wait briefly for connection
-        for _ in range(20):
-            if self._connected:
-                break
-            time.sleep(0.25)
-        if not self._connected:
-            raise ConnectionError(f"Could not connect to MQTT broker {self.host}:{self.port}")
-        # Birth message
-        self.client.publish(self._status_topic, "online", retain=True)
 
     def disconnect(self):
-        self.client.publish(self._status_topic, "offline", retain=True)
-        self.client.loop_stop()
+        if self._connected:
+            info = self.client.publish(self._status_topic, "offline", retain=True)
+            try:
+                info.wait_for_publish(timeout=2)
+            except (RuntimeError, ValueError):
+                log.debug("MQTT offline status was not confirmed before disconnecting")
         self.client.disconnect()
+        self.client.loop_stop()
 
     def _build_device(self, device_info=None):
         """Build HA device object from device_info."""
@@ -292,24 +347,6 @@ class MQTTPublisher:
             )
 
         # Health details (human-readable summary of issues)
-        _ISSUE_LABELS = {
-            "ds_power_critical": "DS power critical",
-            "ds_power_marginal": "DS power marginal",
-            "ds_power_tolerated": "DS power tolerated deviation",
-            "us_power_critical_low": "US power critically low",
-            "us_power_critical_high": "US power critically high",
-            "us_power_marginal_low": "US power below ideal",
-            "us_power_marginal_high": "US power elevated",
-            "us_power_tolerated_low": "US power slightly low",
-            "us_power_tolerated_high": "US power slightly high",
-            "snr_critical": "SNR critical",
-            "snr_marginal": "SNR marginal",
-            "snr_tolerated": "SNR tolerated deviation",
-            "us_modulation_critical": "US modulation critically degraded",
-            "us_modulation_marginal": "US modulation degraded",
-            "uncorr_errors_high": "High uncorrectable errors",
-            "uncorr_errors_critical": "Uncorrectable error rate critical",
-        }
         details = ", ".join(_ISSUE_LABELS.get(i, i) for i in health_issues)
         self.client.publish(
             f"{self.topic_prefix}/health_details",

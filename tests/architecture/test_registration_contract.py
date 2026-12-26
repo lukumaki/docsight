@@ -16,7 +16,6 @@ from app.registration import (
     PlannedRule,
     RegistrationError,
     RegistrationPlan,
-    apply_plan,
     probe_blueprint,
     register_plan,
     validate_plan,
@@ -56,13 +55,8 @@ def _rule(rule: str, endpoint: str, source: str = "module:test") -> PlannedRule:
     ],
 )
 def test_rule_collisions_are_rejected_before_apply(rules, match):
-    app = Flask(__name__)
-    before = tuple(app.url_map.iter_rules())
-
     with pytest.raises(RegistrationError, match=match):
         validate_plan(RegistrationPlan(rules=rules))
-
-    assert tuple(app.url_map.iter_rules()) == before
 
 
 def test_duplicate_blueprint_names_are_rejected_before_apply():
@@ -80,12 +74,7 @@ def test_duplicate_blueprint_names_are_rejected_before_apply():
 
 
 def test_blueprint_probe_failure_does_not_mutate_target():
-    target = Flask(__name__)
-    before = (
-        tuple(target.url_map.iter_rules()),
-        dict(target.view_functions),
-        dict(target.blueprints),
-    )
+    """The probe registers on its own throwaway app, so a failure is reported before any target exists."""
     broken = Blueprint("broken", __name__)
 
     @broken.record
@@ -94,10 +83,6 @@ def test_blueprint_probe_failure_does_not_mutate_target():
 
     with pytest.raises(RegistrationError, match="failed preflight"):
         probe_blueprint(broken, source="module:broken")
-
-    assert tuple(target.url_map.iter_rules()) == before[0]
-    assert target.view_functions == before[1]
-    assert target.blueprints == before[2]
 
 
 def test_probe_preserves_record_once_for_real_registration():
@@ -110,7 +95,7 @@ def test_probe_preserves_record_once_for_real_registration():
 
     planned = probe_blueprint(blueprint, source="module:once")
     target = Flask("registration-target")
-    apply_plan(target, RegistrationPlan(blueprints=(planned,)))
+    register_plan(target, RegistrationPlan(blueprints=(planned,)))
 
     assert calls == ["registration.probe", "registration-target"]
 
@@ -211,7 +196,7 @@ def test_factory_calls_one_top_level_registrar():
         node.func.id
         for node in ast.walk(create_app)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-        and node.func.id in {"register_plan", "apply_plan", "apply_contributions"}
+        and node.func.id in {"register_plan", "apply_contributions"}
     ]
     assert calls == ["register_plan"]
 

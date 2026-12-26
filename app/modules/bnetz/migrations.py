@@ -1,46 +1,39 @@
 """BNetz storage schema migrations."""
 
-from app.storage.migrations import Migration, add_column_if_missing, table_columns, table_exists
+from app.storage.migrations import DEMO_FLAG, Migration, add_columns, schema_baseline, table_columns
 
 
-def _apply_baseline(conn):
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS bnetz_measurements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL,
+        timestamp TEXT NOT NULL, provider TEXT, tariff TEXT,
+        download_max_tariff REAL, download_normal_tariff REAL,
+        download_min_tariff REAL, upload_max_tariff REAL,
+        upload_normal_tariff REAL, upload_min_tariff REAL,
+        download_measured_avg REAL, upload_measured_avg REAL,
+        measurement_count INTEGER, verdict_download TEXT, verdict_upload TEXT,
+        measurements_json TEXT, pdf_blob BLOB, source TEXT DEFAULT 'upload',
+        is_demo INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+)
+
+
+def _demo_speeds_under_mbps(conn):
+    # Older demo campaigns stored each speed as "value"; the parsers and the table use "mbps".
+    if "measurements_json" not in table_columns(conn, "bnetz_measurements"):
+        return
     conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS bnetz_measurements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL,
-            timestamp TEXT NOT NULL, provider TEXT, tariff TEXT,
-            download_max_tariff REAL, download_normal_tariff REAL,
-            download_min_tariff REAL, upload_max_tariff REAL,
-            upload_normal_tariff REAL, upload_min_tariff REAL,
-            download_measured_avg REAL, upload_measured_avg REAL,
-            measurement_count INTEGER, verdict_download TEXT, verdict_upload TEXT,
-            measurements_json TEXT, pdf_blob BLOB, source TEXT DEFAULT 'upload',
-            is_demo INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
-
-
-def _baseline_applied(_conn):
-    # Replay idempotent schema declarations once to repair missing indexes.
-    return False
-
-
-def _columns_applied(conn):
-    columns = table_columns(conn, "bnetz_measurements")
-    return not columns or {"source", "is_demo"} <= columns
-
-
-def _apply_columns(conn):
-    add_column_if_missing(
-        conn, "bnetz_measurements", "source", "source TEXT DEFAULT 'upload'"
-    )
-    add_column_if_missing(
-        conn, "bnetz_measurements", "is_demo", "is_demo INTEGER NOT NULL DEFAULT 0"
+        "UPDATE bnetz_measurements SET measurements_json = replace(measurements_json, '\"value\": ', '\"mbps\": ') "
+        "WHERE is_demo = 1"
     )
 
 
 MIGRATIONS = (
-    Migration("bnetz-0001-baseline", _apply_baseline, _baseline_applied),
-    Migration("bnetz-0002-columns", _apply_columns, _columns_applied),
+    schema_baseline("bnetz-0001-baseline", _SCHEMA),
+    add_columns("bnetz-0002-columns", [
+        ("bnetz_measurements", "source TEXT DEFAULT 'upload'"), ("bnetz_measurements", DEMO_FLAG),
+    ]),
+    Migration("bnetz-0003-demo-speeds-mbps", _demo_speeds_under_mbps, lambda _conn: False),
 )

@@ -2,14 +2,14 @@
 
 import math
 
-from .docsis_utils import classify_channel_family, qam_rank
-
-
-def _to_float(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+from .docsis_utils import (
+    OFDMA_MIN_PLAUSIBLE_POWER_DBMV,
+    power_limits,
+    qam_rank,
+    snr_limits,
+    stored_or_classified_family,
+    to_float,
+)
 
 
 def _range_pct(value, minimum, maximum):
@@ -50,19 +50,17 @@ def _choose_threshold(section, preferred_keys):
     return {}
 
 
+def _qam_candidates(values):
+    text = " ".join(str(value) for value in values if value is not None).upper()
+    return [qam for qam in ("4096QAM", "1024QAM", "256QAM", "64QAM") if qam in text]
+
+
 def _channel_threshold_candidates(channels, *, snr=False):
     candidates = []
     for channel in channels or []:
-        text = " ".join(
-            str(channel.get(key, ""))
-            for key in ("modulation", "type", "docsis_version")
-            if channel.get(key) is not None
-        ).upper()
-        if snr and _snr_channel_family(channel) == "ofdm":
+        if snr and stored_or_classified_family("ds", channel) == "ofdm":
             candidates.append("ofdm")
-        for qam in ("4096QAM", "1024QAM", "256QAM", "64QAM"):
-            if qam in text:
-                candidates.append(qam)
+        candidates += _qam_candidates(channel.get(key) for key in ("modulation", "type", "docsis_version"))
     return candidates
 
 
@@ -73,25 +71,10 @@ def _family_modulation_threshold_candidates(family):
         if modulation.get(key):
             raw_values.append(modulation.get(key))
     raw_values.extend(modulation.get("distinct") or [])
-
-    candidates = []
-    text = " ".join(str(value) for value in raw_values if value is not None).upper()
-    for qam in ("4096QAM", "1024QAM", "256QAM", "64QAM"):
-        if qam in text:
-            candidates.append(qam)
-    return candidates
+    return _qam_candidates(raw_values)
 
 
-def _power_metric_health(value, threshold):
-    # A value the modem does not report is unknown, not good.
-    if value is None:
-        return "missing"
-    good = threshold.get("good") or [-4.0, 13.0]
-    warning = threshold.get("warning") or good
-    critical = threshold.get("critical") or [warning[0] - 2.0, warning[1] + 2.0]
-    crit_min, crit_max = float(critical[0]), float(critical[1])
-    warn_min, warn_max = float(warning[0]), float(warning[1])
-    good_min, good_max = float(good[0]), float(good[1])
+def _metric_health(value, crit_min, warn_min, good_min, good_max=math.inf, warn_max=math.inf, crit_max=math.inf):
     if value < crit_min or value > crit_max:
         return "crit"
     if value < warn_min or value > warn_max:
@@ -101,57 +84,79 @@ def _power_metric_health(value, threshold):
     return "good"
 
 
-def _snr_metric_health(value, threshold):
+def _power_metric_range(value, observed_min, observed_max, threshold, direction, *, rate_low=True):
+    """Build a power range rated like the analyzer.
+
+    Upstream low power is at most a warning. Without a rated low side (OFDMA)
+    the profile minimums only scale the bar, everything below the good maximum
+    is drawn as good, and only levels below P1.6min are a warning.
+    """
+    # A value the modem does not report is unknown, not good.
     if value is None:
-        return "missing"
-    crit_min = float(threshold.get("critical_min", 29.0))
-    warn_min = float(threshold.get("warning_min", threshold.get("good_min", 33.0)))
-    good_min = float(threshold.get("good_min", 33.0))
-    if value < crit_min:
-        return "crit"
-    if value < warn_min:
-        return "warn"
-    if value < good_min:
-        return "tolerated"
-    return "good"
-
-
-def _power_metric_range(value, observed_min, observed_max, threshold, unit):
-    good = threshold.get("good") or [-4.0, 13.0]
-    warning = threshold.get("warning") or good
-    critical = threshold.get("critical") or [warning[0] - 2.0, warning[1] + 2.0]
-    crit_min, crit_max = float(critical[0]), float(critical[1])
-    warn_min, warn_max = float(warning[0]), float(warning[1])
-    good_min, good_max = float(good[0]), float(good[1])
+        return {"health": "missing"}
+    limits = power_limits(threshold, direction)
+    # Like the analyzer, an outer band wins where a profile's bands overlap, so each
+    # band is drawn only inside the next outer one and may shrink to nothing.
+    # Low upstream power is never critical, so its critical minimum only marks the edge;
+    # without a rated low side (OFDMA) the minimums do not bound the bands at all.
+    crit_min, crit_max = limits["crit_min"], limits["crit_max"]
+    if direction != "ds":
+        crit_min = min(crit_min, limits["warn_min"])
+    warn_min = min(max(limits["warn_min"], crit_min), crit_max) if rate_low else -math.inf
+    warn_max = max(min(limits["warn_max"], crit_max), warn_min)
+    good_min = min(max(limits["good_min"], warn_min), warn_max) if rate_low else -math.inf
+    good_max = max(min(limits["good_max"], warn_max), good_min)
+    if not rate_low:
+        # The unrated low side is drawn as good, so the bar starts inside the good band.
+        crit_min = min(crit_min, good_max)
     padding = max((crit_max - crit_min) * 0.06, 0.5)
     minimum = crit_min - padding
     maximum = crit_max + padding
+    if rate_low:
+        low_bands = [
+            _range_band("crit" if direction == "ds" else "warn", minimum, crit_min, minimum, maximum),
+            _range_band("warn", crit_min, warn_min, minimum, maximum),
+            _range_band("tolerated", warn_min, good_min, minimum, maximum),
+            _range_band("good", good_min, good_max, minimum, maximum),
+        ]
+        rated_low = (limits["crit_min"] if direction == "ds" else -math.inf, limits["warn_min"], limits["good_min"])
+        # A good band without room has no range to show.
+        good_label = (
+            f"{_format_range_value(good_min)} - {_format_range_value(good_max)} dBmV"
+            if good_min < good_max
+            else _format_range_value(None)
+        )
+    else:
+        low_bands = [_range_band("good", minimum, good_max, minimum, maximum)]
+        rated_low = (-math.inf, OFDMA_MIN_PLAUSIBLE_POWER_DBMV, OFDMA_MIN_PLAUSIBLE_POWER_DBMV)
+        good_label = f"<= {_format_range_value(good_max)} dBmV"
     bands = [
-        _range_band("crit", minimum, crit_min, minimum, maximum),
-        _range_band("warn", crit_min, warn_min, minimum, maximum),
-        _range_band("tolerated", warn_min, good_min, minimum, maximum),
-        _range_band("good", good_min, good_max, minimum, maximum),
+        *low_bands,
         _range_band("tolerated", good_max, warn_max, minimum, maximum),
         _range_band("warn", warn_max, crit_max, minimum, maximum),
         _range_band("crit", crit_max, maximum, minimum, maximum),
     ]
     span_start, span_width = _range_span(observed_min, observed_max, minimum, maximum)
     return {
-        "health": _power_metric_health(value, threshold),
+        "health": _metric_health(value, *rated_low, limits["good_max"], limits["warn_max"], crit_max),
         "marker": _range_pct(value, minimum, maximum),
         "span_start": span_start,
         "span_width": span_width,
-        "low_label": f"{_format_range_value(crit_min)} {unit}",
-        "high_label": f"{_format_range_value(crit_max)} {unit}",
-        "good_label": f"{_format_range_value(good_min)} - {_format_range_value(good_max)} {unit}",
+        "low_label": f"{_format_range_value(crit_min)} dBmV",
+        "high_label": f"{_format_range_value(crit_max)} dBmV",
+        "good_label": good_label,
         "bands": [band for band in bands if band],
     }
 
 
 def _snr_metric_range(value, observed_min, observed_max, threshold):
-    crit_min = float(threshold.get("critical_min", 29.0))
-    warn_min = float(threshold.get("warning_min", threshold.get("good_min", 33.0)))
-    good_min = float(threshold.get("good_min", 33.0))
+    if value is None:
+        return {"health": "missing"}
+    limits = snr_limits(threshold)
+    # Like the analyzer, an outer band wins where a profile's bands overlap.
+    crit_min = limits["crit_min"]
+    warn_min = max(limits["warn_min"], crit_min)
+    good_min = max(limits["good_min"], warn_min)
     threshold_span = max(good_min - crit_min, 1.0)
     minimum = crit_min - max(threshold_span * 0.4, 1.0)
     maximum = max(
@@ -167,7 +172,7 @@ def _snr_metric_range(value, observed_min, observed_max, threshold):
     ]
     span_start, span_width = _range_span(observed_min, observed_max, minimum, maximum)
     return {
-        "health": _snr_metric_health(value, threshold),
+        "health": _metric_health(value, crit_min, warn_min, good_min),
         "marker": _range_pct(value, minimum, maximum),
         "span_start": span_start,
         "span_width": span_width,
@@ -228,27 +233,27 @@ def build_metric_ranges(analysis, thresholds):
 
     ranges = {
         "ds_power": _power_metric_range(
-            _to_float(summary.get("ds_power_avg")),
-            _to_float(summary.get("ds_power_min")),
-            _to_float(summary.get("ds_power_max")),
+            to_float(summary.get("ds_power_avg")),
+            to_float(summary.get("ds_power_min")),
+            to_float(summary.get("ds_power_max")),
             ds_power_threshold,
-            "dBmV",
+            "ds",
         ),
         "us_power": _power_metric_range(
-            _to_float(summary.get("us_power_avg")),
-            _to_float(summary.get("us_power_min")),
-            _to_float(summary.get("us_power_max")),
+            to_float(summary.get("us_power_avg")),
+            to_float(summary.get("us_power_min")),
+            to_float(summary.get("us_power_max")),
             us_power_threshold,
-            "dBmV",
+            "us",
         ),
         "snr": _snr_metric_range(
-            _to_float(snr_display.get("value")),
-            _to_float(snr_display.get("min")),
-            _to_float(snr_display.get("max")),
+            to_float(snr_display.get("value")),
+            to_float(snr_display.get("min")),
+            to_float(snr_display.get("max")),
             snr_threshold,
         ),
         "errors": _error_metric_range(
-            _to_float(summary.get("ds_uncorr_pct")),
+            to_float(summary.get("ds_uncorr_pct")),
             thresholds.get("errors", {}),
         ),
     }
@@ -261,20 +266,21 @@ def build_metric_ranges(analysis, thresholds):
         metric = (family or {}).get(metric_name) or {}
         if metric.get("available") is False:
             return None
-        value = _to_float(metric.get("avg"))
+        value = to_float(metric.get("avg"))
         if value is None:
             return None
-        minimum = _to_float(metric.get("min"))
-        maximum = _to_float(metric.get("max"))
+        minimum = to_float(metric.get("min"))
+        maximum = to_float(metric.get("max"))
         return value, minimum if minimum is not None else value, maximum if maximum is not None else value
 
-    def _add_family_range(range_key, family, metric_name, candidates, threshold_group="snr"):
+    def _add_family_range(range_key, family, metric_name, candidates, threshold_group="snr", *, rate_low=True):
         values = _family_metric_values(family, metric_name)
         if not values:
             return
         threshold = _choose_threshold(thresholds.get(threshold_group, {}), candidates)
         if metric_name == "power":
-            ranges[range_key] = _power_metric_range(*values, threshold, "dBmV")
+            direction = "us" if threshold_group == "upstream_power" else "ds"
+            ranges[range_key] = _power_metric_range(*values, threshold, direction, rate_low=rate_low)
         else:
             ranges[range_key] = _snr_metric_range(*values, threshold)
 
@@ -285,27 +291,18 @@ def build_metric_ranges(analysis, thresholds):
     _add_family_range("ds_sc_qam_snr", ds_families.get("sc_qam"), "snr", sc_qam_candidates)
     _add_family_range("ds_ofdm_mer", ds_families.get("ofdm"), "mer", ofdm_candidates)
     _add_family_range("us_sc_qam_power", us_families.get("sc_qam"), "power", ["sc_qam"], "upstream_power")
-    _add_family_range("us_ofdma_power", us_families.get("ofdma"), "power", ["ofdma"], "upstream_power")
+    # Low OFDMA power is not rated (see analyzer.resolve_us_power_thresholds).
+    _add_family_range("us_ofdma_power", us_families.get("ofdma"), "power", ["ofdma"], "upstream_power", rate_low=False)
     return ranges
-
-
-def _snr_channel_family(channel):
-    """Use normalized analyzer metadata, with shared classification for legacy data."""
-    family = channel.get("channel_family")
-    # Only normalized downstream values are authoritative; unknown or invalid
-    # metadata must take the same shared fallback path as legacy snapshots.
-    if family in ("sc_qam", "ofdm"):
-        return family
-    return classify_channel_family("ds", channel)
 
 
 def _snr_channel_items(analysis):
     items = []
     for channel in (analysis or {}).get("ds_channels", []):
-        snr = _to_float(channel.get("snr"))
+        snr = to_float(channel.get("snr"))
         if snr is None:
             continue
-        items.append({"channel": channel, "family": _snr_channel_family(channel), "snr": snr})
+        items.append({"channel": channel, "family": stored_or_classified_family("ds", channel), "snr": snr})
     return items
 
 
@@ -380,6 +377,8 @@ def build_home_modulation_context(analysis):
         values = []
         for channel in channels or []:
             raw_mod = channel.get("modulation")
+            if qam_rank(raw_mod) == 0:
+                raw_mod = channel.get("profile_modulation")
             rank = qam_rank(raw_mod)
             if raw_mod and rank > 0:
                 values.append({"value": str(raw_mod), "rank": rank})
@@ -398,13 +397,15 @@ def build_home_modulation_context(analysis):
         distinct = sorted({item["value"] for item in values}, key=lambda value: qam_rank(value))
         health = "good"
         issue = None
-        if direction == "us":
-            if "us_modulation_critical" in issues:
-                health = "crit"
-                issue = "us_modulation_critical"
-            elif "us_modulation_marginal" in issues or "us_modulation_warn" in issues:
-                health = "warn"
-                issue = "us_modulation_marginal"
+        if f"{direction}_modulation_critical" in issues:
+            health = "crit"
+            issue = f"{direction}_modulation_critical"
+        elif f"{direction}_modulation_marginal" in issues or f"{direction}_modulation_warn" in issues:
+            health = "warn"
+            issue = f"{direction}_modulation_marginal"
+        elif f"{direction}_modulation_tolerated" in issues:
+            health = "tolerated"
+            issue = f"{direction}_modulation_tolerated"
         return {
             "dir": direction,
             "health": health,
@@ -435,8 +436,8 @@ def build_capacity_context(analysis, booked_download=0, booked_upload=0):
             calculated = sum(1 for ch in channels if ch.get("theoretical_bitrate") is not None)
             total = len(channels)
         unsupported = max(0, int(coverage.get("unsupported", total - calculated) or 0))
-        capacity = _to_float(summary.get(summary_key))
-        tariff_value = _to_float(tariff)
+        capacity = to_float(summary.get(summary_key))
+        tariff_value = to_float(tariff)
         ratio = round(capacity / tariff_value, 2) if capacity is not None and tariff_value and tariff_value > 0 else None
 
         if capacity is None or calculated == 0:

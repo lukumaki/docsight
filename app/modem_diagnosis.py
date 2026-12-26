@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from .manifest_contract import ID_PATTERN, valid_driver_hints
+
 REACHABILITY_TIMEOUT_SECONDS = 3.0
 
 UNREACHABLE = "unreachable"
@@ -74,3 +76,50 @@ def classify_failure(exc: BaseException, stage: str) -> str:
     if stage == "login" and _AUTH_MESSAGE.search(messages):
         return AUTH
     return UNEXPECTED
+
+
+NO_CHANNELS_MESSAGE = (
+    "Modem reading failed: no DOCSIS channels found. "
+    "The modem may have lost sync or the channel data could not be read."
+)
+
+
+class NoDocsisChannelsError(RuntimeError):
+    """Raised when a DOCSIS modem returns neither downstream nor upstream channels."""
+
+    def __init__(self):
+        super().__init__(NO_CHANNELS_MESSAGE)
+
+
+class UnavailableDriverError(RuntimeError):
+    """Raised when polling uses a placeholder for an unavailable modem driver."""
+
+    def __init__(self, missing_driver: str | None = None):
+        super().__init__("Configured modem driver is unavailable; check Extensions and restart")
+        self.missing_driver = missing_driver
+
+
+_PUBLIC_MESSAGES = {
+    UNREACHABLE: "Modem not reachable",
+    AUTH: "Modem login failed",
+    UNEXPECTED: "Modem reading failed, see the DOCSight log",
+}
+
+
+def public_message(exc: BaseException) -> str:
+    """A fixed description of a failed modem poll that is safe to show.
+
+    The modem collector marks login failures with ``modem_stage = "login"``.
+    """
+    if isinstance(exc, NoDocsisChannelsError):
+        return NO_CHANNELS_MESSAGE
+    if isinstance(exc, UnavailableDriverError):
+        driver = exc.missing_driver
+        if valid_driver_hints(driver, {}) and ID_PATTERN.fullmatch(driver):
+            return f"Modem driver '{driver}' is not installed or unavailable. Check Extensions and restart DOCSight."
+        return "Configured modem driver is unavailable. Check Extensions and the DOCSight log."
+    stage = getattr(exc, "modem_stage", "read")
+    reason = classify_failure(exc, stage)
+    if stage == "login" and reason == UNEXPECTED:
+        return "Modem login failed, see the DOCSight log"
+    return _PUBLIC_MESSAGES[reason]

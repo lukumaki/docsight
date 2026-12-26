@@ -5,6 +5,8 @@ import sys
 import threading
 import types
 
+import pytest
+
 from app import main as app_main
 from app.server_lifecycle import ServerLifecycleController
 
@@ -14,7 +16,7 @@ class _Config:
         self.timezone = timezone
         self.history_days = history_days
         self.configured = configured
-        self.load_calls = 0
+        self.reload_calls = 0
 
     def get(self, key, default=None):
         if key == "timezone":
@@ -23,8 +25,8 @@ class _Config:
             return self.history_days
         return default
 
-    def _load(self):
-        self.load_calls += 1
+    def reload(self):
+        self.reload_calls += 1
 
     def is_configured(self):
         return self.configured
@@ -33,6 +35,10 @@ class _Config:
 class _Storage:
     def __init__(self):
         self.max_days = None
+        self.tz_name = None
+
+    def set_timezone(self, tz_name):
+        self.tz_name = tz_name
 
 
 def test_run_web_defaults_to_public_bind(monkeypatch):
@@ -69,7 +75,7 @@ def test_run_web_defaults_to_public_bind(monkeypatch):
     lifecycle.close()
 
     assert calls == [{"host": "0.0.0.0", "port": 8765, "threads": 4}]
-    assert server_calls == ["run", "close", ("shutdown", True, 1.0)]
+    assert server_calls == ["run", ("shutdown", True, 1.0), "close"]
 
 
 def test_run_web_honors_web_host_env(monkeypatch):
@@ -137,7 +143,7 @@ def test_server_lifecycle_concurrent_close_reaches_server_once():
 
 
 def test_apply_timezone_skips_missing_tzset(monkeypatch):
-    monkeypatch.delenv("TZ", raising=False)
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # differs from every target, so monkeypatch restores it
     monkeypatch.delattr(app_main.time, "tzset", raising=False)
 
     app_main._apply_timezone(_Config())
@@ -148,7 +154,7 @@ def test_apply_timezone_skips_missing_tzset(monkeypatch):
 def test_apply_timezone_calls_tzset_when_available(monkeypatch):
     calls = []
 
-    monkeypatch.delenv("TZ", raising=False)
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # differs from every target, so monkeypatch restores it
     monkeypatch.setattr(app_main.time, "tzset", lambda: calls.append("tzset"), raising=False)
 
     app_main._apply_timezone(_Config("UTC"))
@@ -162,7 +168,7 @@ def test_config_save_handler_stops_then_restarts_when_configured(monkeypatch):
     cfg = _Config(timezone="Europe/Berlin", history_days=30, configured=True)
     storage = _Storage()
 
-    monkeypatch.delenv("TZ", raising=False)
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # differs from every target, so monkeypatch restores it
     monkeypatch.delattr(app_main.time, "tzset", raising=False)
 
     app_main._handle_config_changed(
@@ -172,9 +178,10 @@ def test_config_save_handler_stops_then_restarts_when_configured(monkeypatch):
         lambda: lifecycle_calls.append("start"),
     )
 
-    assert cfg.load_calls == 1
+    assert cfg.reload_calls == 1
     assert os.environ["TZ"] == "Europe/Berlin"
     assert storage.max_days == 30
+    assert storage.tz_name == "Europe/Berlin"  # retention protects incident days in the saved timezone
     assert lifecycle_calls == ["stop", "start"]
 
 
@@ -193,3 +200,23 @@ def test_config_save_handler_stops_without_restart_when_unconfigured(monkeypatch
     )
 
     assert lifecycle_calls == ["stop"]
+
+
+def test_config_save_handler_restarts_configured_instance_when_reload_fails(monkeypatch):
+    lifecycle_calls = []
+    cfg = _Config(timezone="UTC", configured=True)
+
+    def fail_reload():
+        raise OSError("unreadable config key")
+
+    monkeypatch.setattr(cfg, "reload", fail_reload)
+
+    with pytest.raises(OSError, match="unreadable config key"):
+        app_main._handle_config_changed(
+            cfg,
+            _Storage(),
+            lambda: lifecycle_calls.append("stop"),
+            lambda: lifecycle_calls.append("start"),
+        )
+
+    assert lifecycle_calls == ["stop", "start"]

@@ -1,14 +1,19 @@
 """Report generation routes."""
 
-from app.runtime import current_runtime
+from app.runtime import core_derived_storage, current_runtime
 from app.web_locale import get_lang
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, make_response, request
 
 from app.aggregation import select_preferred_bnetz
-from app.tz import utc_cutoff, utc_now
+from app.modules.bnetz.storage import BnetzStorage
+from app.modules.connection_monitor.storage import ConnectionMonitorStorage
+from app.modules.journal.storage import JournalStorage
+from app.modules.speedtest.storage import SpeedtestStorage
+from app.tz import UTC_FMT, get_tz_name, parse_utc, to_local, utc_cutoff, utc_now
 from app.web_auth import require_auth
 
 from .report import generate_complaint_text, generate_report
@@ -84,8 +89,8 @@ def _get_report_window():
                 "window_too_large",
             )
         return (
-            start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            start.strftime(UTC_FMT),
+            end.strftime(UTC_FMT),
         ), None
 
     days_value = request.args.get("days")
@@ -113,11 +118,64 @@ def _get_comparison_data(storage):
     to_b = request.args.get("comparison_to_b")
     if not storage or not all([from_a, to_a, from_b, to_b]):
         return None
-    try:
-        from app.modules.comparison.routes import compare_periods
-        return compare_periods(storage, from_a, to_a, from_b, to_b)
-    except (ImportError, Exception):
+    from app.modules.comparison.routes import compare_periods
+    return compare_periods(storage, from_a, to_a, from_b, to_b)
+
+
+def _report_request_context():
+    """Configuration and customer details for the report, complaint and incident report routes."""
+    config_manager = current_runtime().config_manager
+    return {
+        "config": {key: config_manager.get(key, "") for key in ("isp_name", "modem_type")},
+        "customer_name": request.args.get("name", ""),
+        "customer_number": request.args.get("number", ""),
+        "customer_address": request.args.get("address", ""),
+    }
+
+
+def _selected_bnetz(start_ts, end_ts):
+    """The BNetzA measurement chosen in the complaint dialog, else the preferred one of the window if included."""
+    bnetz_id = request.args.get("bnetz_id", None, type=int)
+    wanted = bnetz_id or request.args.get("include_bnetz", "false") == "true"
+    if not wanted or not current_runtime().config_manager.is_bnetz_enabled():  # as the complaint dialog shows it
         return None
+    bnetz_storage = core_derived_storage(BnetzStorage)
+    if bnetz_id:
+        return bnetz_storage.get_bnetz_measurement(bnetz_id)
+    return select_preferred_bnetz(bnetz_storage.get_bnetz_in_range(start_ts, end_ts))
+
+
+def _enabled_module_ids():
+    loader = current_runtime().module_loader
+    return {module.id for module in loader.get_enabled_modules()} if loader else set()
+
+
+def connection_monitor_summaries(start_ts, end_ts, enabled=None):
+    """Connection Monitor summary per target for a report window, when the module is on and has data."""
+    if "docsight.connection_monitor" not in (_enabled_module_ids() if enabled is None else enabled):
+        return []
+    db_path = os.path.join(current_runtime().config_manager.data_dir, "connection_monitor.db")
+    if not os.path.exists(db_path):
+        return []
+    storage = current_runtime().derived_storage.get((ConnectionMonitorStorage, db_path), lambda: ConnectionMonitorStorage(db_path))
+    return storage.get_window_summaries(parse_utc(start_ts).timestamp(), parse_utc(end_ts).timestamp())
+
+
+def _report_evidence(start_ts, end_ts):
+    """Speedtests, BNetzA, Connection Monitor and journal entries of the report window, from enabled modules."""
+    enabled = _enabled_module_ids()
+    tz_name = get_tz_name(current_runtime().config_manager)
+    bnetz = _selected_bnetz(start_ts, end_ts)
+    return {
+        "speedtests": core_derived_storage(SpeedtestStorage).get_speedtest_in_range(start_ts, end_ts)
+        if "docsight.speedtest" in enabled else [],
+        "bnetz_list": [bnetz] if bnetz else [],
+        "cm_targets": connection_monitor_summaries(start_ts, end_ts, enabled),
+        # Journal days are local dates.
+        "entries": core_derived_storage(JournalStorage).get_entries_for_export(  # without attachments, see the case PDF
+            date_from=to_local(start_ts, tz_name)[:10], date_to=to_local(end_ts, tz_name)[:10], attachment_count=False)
+        if "docsight.journal" in enabled else [],
+    }
 
 
 @bp.route("/api/report")
@@ -125,7 +183,6 @@ def _get_comparison_data(storage):
 def api_report():
     """Generate a PDF incident report."""
     _storage = current_runtime().storage
-    _config_manager = current_runtime().config_manager
     window, error = _get_report_window()
     if error:
         return error
@@ -135,31 +192,19 @@ def api_report():
     if _storage:
         snapshots = _storage.get_range_data(start_ts, end_ts)
 
-    config = {}
-    if _config_manager:
-        config = {
-            "isp_name": _config_manager.get("isp_name", ""),
-            "modem_type": _config_manager.get("modem_type", ""),
-        }
-
     conn_info = (current_runtime().get_state().get("connection_info") or {})
     lang = request.args.get("lang", get_lang())
     comparison_data = _get_comparison_data(_storage)
-    customer_name = request.args.get("name", "")
-    customer_number = request.args.get("number", "")
-    customer_address = request.args.get("address", "")
 
     pdf_bytes = generate_report(
         snapshots,
-        config=config,
         connection_info=conn_info,
         lang=lang,
         comparison_data=comparison_data,
-        customer_name=customer_name,
-        customer_number=customer_number,
-        customer_address=customer_address,
         report_start=start_ts,
         report_end=end_ts,
+        **_report_request_context(),
+        **(_report_evidence(start_ts, end_ts) if _storage else {}),
     )
 
     response = make_response(pdf_bytes)
@@ -174,7 +219,6 @@ def api_report():
 def api_complaint():
     """Generate ISP complaint letter as text."""
     _storage = current_runtime().storage
-    _config_manager = current_runtime().config_manager
     window, error = _get_report_window()
     if error:
         return error
@@ -184,50 +228,17 @@ def api_complaint():
     if _storage:
         snapshots = _storage.get_range_data(start_ts, end_ts)
 
-    config = {}
-    if _config_manager:
-        config = {
-            "isp_name": _config_manager.get("isp_name", ""),
-            "modem_type": _config_manager.get("modem_type", ""),
-        }
-
     lang = request.args.get("lang", get_lang())
-    customer_name = request.args.get("name", "")
-    customer_number = request.args.get("number", "")
-    customer_address = request.args.get("address", "")
-
-    include_bnetz = request.args.get("include_bnetz", "false") == "true"
-    bnetz_id = request.args.get("bnetz_id", None, type=int)
-
-    bnetz_data = None
-    if _storage and (include_bnetz or bnetz_id):
-        try:
-            # BNetzA storage is in the bnetz module — try to get it
-            from app.modules.bnetz.storage import BnetzStorage
-            _bnetz_storage = BnetzStorage(_storage.db_path)
-            if bnetz_id:
-                all_bnetz = _bnetz_storage.get_bnetz_measurements(limit=100)
-                bnetz_data = next((m for m in all_bnetz if m["id"] == bnetz_id), None)
-            else:
-                in_range = _bnetz_storage.get_bnetz_in_range(start_ts, end_ts)
-                bnetz_data = select_preferred_bnetz(in_range)
-        except (ImportError, Exception):
-            pass  # BNetzA module not available
-
     comparison_data = _get_comparison_data(_storage)
 
     text = generate_complaint_text(
         snapshots,
-        config,
-        None,
-        lang,
-        customer_name,
-        customer_number,
-        customer_address,
-        bnetz_data=bnetz_data,
+        lang=lang,
+        bnetz_data=_selected_bnetz(start_ts, end_ts) if _storage else None,
         comparison_data=comparison_data,
         report_start=start_ts,
         report_end=end_ts,
+        **_report_request_context(),
     )
     return jsonify({
         "text": text,

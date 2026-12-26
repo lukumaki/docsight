@@ -2,36 +2,21 @@
 
 import csv
 import io
-import os
 import subprocess
 import time
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 import pytest
 
-from app.modules.connection_monitor.routes import bp
 from app.modules.connection_monitor.probe import ProbeEngine
-from app.modules.connection_monitor.storage import ConnectionMonitorStorage
-from app.app_factory import create_app
-from app.config import ConfigManager
 from app.runtime import get_runtime
+from tests.modules.connection_monitor.test_probe import icmp_helper_installed
 
 
 @pytest.fixture
-def app(tmp_path):
-    app = create_app(config_manager=ConfigManager(str(tmp_path / "config")), environ={}, testing=True)
-    app.register_blueprint(bp)
-
-    db_path = str(tmp_path / "test_cm.db")
-    storage = ConnectionMonitorStorage(db_path)
-
-    mock_probe = MagicMock()
-    mock_probe.capability_info.return_value = {"method": "tcp", "reason": "no ICMP permission"}
-
-    with patch("app.modules.connection_monitor.routes._get_cm_storage", return_value=storage), \
-         patch("app.modules.connection_monitor.routes._get_probe_engine", return_value=mock_probe), \
-         patch("app.modules.connection_monitor.routes._get_tz", return_value="UTC"):
-        yield app, storage
+def app(cm_app):
+    flask_app, storage, _ = cm_app
+    return flask_app, storage
 
 
 @pytest.fixture
@@ -58,7 +43,6 @@ class TestTargetsAPI:
 
     def test_create_target(self, client):
         c, _ = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/targets",
             json={"label": "Test", "host": "1.1.1.1"},
@@ -69,7 +53,6 @@ class TestTargetsAPI:
 
     def test_create_target_without_host_is_disabled(self, client):
         c, storage = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/targets",
             json={"label": "New target"},
@@ -80,7 +63,6 @@ class TestTargetsAPI:
 
     def test_create_target_with_host_is_enabled(self, client):
         c, storage = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/targets",
             json={"label": "Test", "host": "1.1.1.1"},
@@ -91,7 +73,6 @@ class TestTargetsAPI:
 
     def test_update_host_auto_enables_target(self, client):
         c, storage = client
-        _auth_session(c)
         # Create disabled target (no host)
         resp = c.post(
             "/api/connection-monitor/targets",
@@ -110,17 +91,84 @@ class TestTargetsAPI:
     def test_update_target(self, client):
         c, storage = client
         storage.create_target("Test", "1.1.1.1")
-        _auth_session(c)
         resp = c.put(
             "/api/connection-monitor/targets/1",
             json={"label": "Updated"},
         )
         assert resp.status_code == 200
 
+    def test_target_ports_are_stored_on_create_and_update(self, client):
+        c, storage = client
+        tid = c.post("/api/connection-monitor/targets", json={"label": "Web", "tcp_port": 80}).get_json()["id"]
+        assert c.put(f"/api/connection-monitor/targets/{tid}", json={"tcp_port": 8443}).status_code == 200
+        assert storage.get_target(tid)["tcp_port"] == 8443
+
+    @pytest.mark.parametrize("port", [0, 65536, "80", True, 1.5, None])
+    def test_target_port_must_be_a_whole_number_from_1_to_65535(self, client, port):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+
+        created = c.post("/api/connection-monitor/targets", json={"label": "New", "tcp_port": port})
+        updated = c.put(f"/api/connection-monitor/targets/{tid}", json={"tcp_port": port})
+
+        assert (created.status_code, updated.status_code) == (400, 400)
+        assert [target["tcp_port"] for target in storage.get_targets()] == [443]
+
+    def test_target_requests_need_a_json_object(self, client):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+
+        assert c.post("/api/connection-monitor/targets", json=[1]).status_code == 400
+        assert c.put(f"/api/connection-monitor/targets/{tid}", json=[1]).status_code == 400
+
+    def test_target_requests_reject_malformed_json(self, client):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+        body = {"data": "{not json", "content_type": "application/json"}
+
+        assert c.post("/api/connection-monitor/targets", **body).status_code == 400
+        assert c.put(f"/api/connection-monitor/targets/{tid}", **body).status_code == 400
+
+    @pytest.mark.parametrize("fields", [
+        {"host": 1234},
+        {"host": None},
+        {"host": ["1.1.1.1"]},
+        {"host": "--check"},
+        {"host": "-c1"},
+        {"host": "1.1.1.1 --check"},
+        {"host": "example.com\nother"},
+        {"host": "example\x00.com"},
+        {"host": "a" * 254},
+        {"label": None},
+        {"label": ""},
+        {"label": "   "},
+        {"label": "Router\n# Target: other"},
+        {"label": 5},
+    ])
+    def test_target_requests_reject_invalid_label_or_host(self, client, fields):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+
+        created = c.post("/api/connection-monitor/targets", json={"label": "New", **fields})
+        updated = c.put(f"/api/connection-monitor/targets/{tid}", json=fields)
+
+        assert (created.status_code, updated.status_code) == (400, 400)
+        assert [(t["label"], t["host"]) for t in storage.get_targets()] == [("Test", "1.1.1.1")]
+
+    def test_target_host_is_stored_stripped(self, client):
+        c, storage = client
+        tid = c.post("/api/connection-monitor/targets", json={"label": "New"}).get_json()["id"]
+
+        resp = c.put(f"/api/connection-monitor/targets/{tid}", json={"host": "  example.com\t"})
+
+        assert resp.status_code == 200
+        assert storage.get_target(tid)["host"] == "example.com"
+        assert storage.get_target(tid)["enabled"]
+        assert c.put(f"/api/connection-monitor/targets/{tid}", json={"host": "a" * 253}).status_code == 200
+
     def test_delete_target(self, client):
         c, storage = client
         storage.create_target("Test", "1.1.1.1")
-        _auth_session(c)
         resp = c.delete("/api/connection-monitor/targets/1")
         assert resp.status_code == 200
 
@@ -148,6 +196,29 @@ class TestSamplesAPI:
         resp = c.get(f"/api/connection-monitor/samples/{tid}?start={now - 100}")
         data = resp.get_json()
         assert len(data["samples"]) == 1
+
+    @pytest.mark.parametrize(("query", "limit"), [
+        ("limit=0", 50000), ("limit=-5", 50000), ("limit=10000000", 50000), ("limit=7", 7), ("", 10000),
+    ])
+    def test_limit_is_capped(self, client, query, limit):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+
+        with patch.object(storage, "iter_samples", return_value=iter(())) as iter_samples:
+            c.get(f"/api/connection-monitor/samples/{tid}?{query}&resolution=raw")
+
+        assert iter_samples.call_args.kwargs["limit"] == limit
+
+    @pytest.mark.parametrize("route", ["samples/{tid}", "outages/{tid}", "traces/{tid}", "stats"])
+    @pytest.mark.parametrize("query", ["start=nan&end=1", "start=0&end=inf", "start=-inf"])
+    def test_non_finite_range_is_rejected(self, client, route, query):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+
+        resp = c.get(f"/api/connection-monitor/{route.format(tid=tid)}?{query}&max_points=10")
+
+        assert resp.status_code == 400
+        assert resp.get_json() == {"error": "start and end must be finite numbers"}
 
 
 class TestSamplesResolution:
@@ -205,7 +276,7 @@ class TestSamplesResolution:
         c, storage = client
         tid = storage.create_target("Test", "1.1.1.1")
         now = time.time()
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -235,7 +306,7 @@ class TestSamplesResolution:
         storage.save_samples([
             {"target_id": tid, "timestamp": now - 3600, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
         ])
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -263,7 +334,7 @@ class TestSamplesResolution:
         tid = storage.create_target("Test", "1.1.1.1")
         now = time.time()
         end = now - 14 * 86400
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -316,7 +387,7 @@ class TestSamplesResolution:
         storage.save_samples([
             {"target_id": tid, "timestamp": now - 3600, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
         ])
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -354,7 +425,7 @@ class TestSamplesResolution:
         storage.save_samples([
             {"target_id": tid, "timestamp": now - 60, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
         ])
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -385,7 +456,7 @@ class TestSamplesResolution:
         storage.save_samples([
             {"target_id": tid, "timestamp": raw_ts, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
         ])
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -444,6 +515,63 @@ class TestSamplesResolution:
         assert sum(sample["sample_count"] for sample in data["samples"]) == 120
         assert {sample["bucket_seconds"] for sample in data["samples"]} == {12}
 
+    @pytest.mark.parametrize(
+        ("query", "max_buckets", "include_agg"),
+        [
+            ("start={start}&end={end}&limit=0&max_points=6", 6, False),
+            ("start={start}&end={end}&limit=0&resolution=raw&max_points=6", 6, False),
+            ("limit=0&max_points=6", 6, False),
+            ("start={old_start}&end={end}&limit=0&max_points=10", 10, True),
+        ],
+    )
+    def test_max_points_covers_full_range_past_raw_cap(
+        self, client, monkeypatch, query, max_buckets, include_agg
+    ):
+        """With max_points, raw rows past _MAX_SAMPLES must still be compressed up to end."""
+        c, storage = client
+        monkeypatch.setattr("app.modules.connection_monitor.routes._MAX_SAMPLES", 20)
+        tid = storage.create_target("Test", "1.1.1.1")
+        end = time.time()
+        start = end - 600
+        storage.save_samples([
+            {
+                "target_id": tid, "timestamp": start + i * 10,
+                "latency_ms": None if i % 15 == 0 else float(10 + (i % 7)),
+                "timeout": i % 15 == 0, "probe_method": "tcp",
+            }
+            for i in range(60)
+        ])
+        expected_count = 60
+        if include_agg:
+            with storage._write() as conn:
+                conn.execute(
+                    """INSERT INTO connection_samples_aggregated
+                       (target_id, bucket_start, bucket_seconds, avg_latency_ms,
+                        min_latency_ms, max_latency_ms, p95_latency_ms, packet_loss_pct, sample_count)
+                       VALUES (?, ?, 60, 15.0, 10.0, 20.0, 18.0, 0.0, 12)""",
+                    (tid, end - 8 * 86400),
+                )
+            expected_count += 12
+
+        qs = query.format(start=start, end=end, old_start=end - 9 * 86400)
+        resp = c.get(f"/api/connection-monitor/samples/{tid}?{qs}")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        samples = data["samples"]
+        assert 1 <= len(samples) <= max_buckets
+        assert sum(s["sample_count"] for s in samples) == expected_count
+        # Last bucket must reach the newest raw sample instead of stopping at _MAX_SAMPLES.
+        assert samples[-1]["timestamp"] + samples[-1]["bucket_seconds"] >= start + 590
+        if include_agg:
+            assert data["meta"]["tiers_used"] == ["raw", "1min"]
+            assert data["meta"]["mixed"] is True
+        else:
+            assert data["meta"]["tiers_used"] == ["raw"]
+
+        # Without max_points, _MAX_SAMPLES still caps raw responses.
+        uncapped_check = c.get(f"/api/connection-monitor/samples/{tid}?start={start}&end={end}&limit=0").get_json()
+        assert len(uncapped_check["samples"]) == 20
+
 
 class TestPinnedDaysAPI:
     def test_list_pinned_days_empty(self, client):
@@ -454,7 +582,6 @@ class TestPinnedDaysAPI:
 
     def test_pin_day(self, client):
         c, _ = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/pinned-days",
             json={"date": "2026-03-10"},
@@ -466,17 +593,39 @@ class TestPinnedDaysAPI:
         assert "utc_start" in days[0]
         assert "utc_end" in days[0]
 
-    def test_pin_day_via_timestamp(self, client):
+    @pytest.mark.parametrize("body", ["{not json", '{"timestamp": "nan"}', '{"timestamp": "inf"}', '{"timestamp": 1e300}', '{"timestamp": 253402300799}'])
+    def test_pin_day_rejects_unusable_input(self, client, body):
+        c, _ = client
+        with patch("app.modules.connection_monitor.routes._get_tz", return_value="Europe/Berlin"):
+            resp = c.post("/api/connection-monitor/pinned-days", data=body, content_type="application/json")
+        assert resp.status_code == 400
+        assert c.get("/api/connection-monitor/pinned-days").get_json() == []
+
+    @pytest.mark.parametrize(("zone", "pins", "listed"), [
+        ("Europe/Berlin", ["0001-01-01", "1969-12-31", "2026-03-10"], ["2026-03-10", "1969-12-31"]),
+        ("Pacific/Apia", ["2011-12-30", "2026-03-10"], ["2026-03-10"]),  # 2011-12-30 was skipped there
+    ])
+    def test_list_pinned_days_leaves_out_unusable_rows(self, client, zone, pins, listed):
+        c, storage = client
+        for day in pins:
+            storage.pin_day(day)
+        with patch("app.modules.connection_monitor.routes._get_tz", return_value=zone):
+            days = c.get("/api/connection-monitor/pinned-days").get_json()
+        assert [d["date"] for d in days] == listed
+        assert all(d["utc_start"] < d["utc_end"] for d in days)
+
+    @pytest.mark.parametrize("zone", ["UTC", ""])  # "" means no zone could be found: UTC
+    def test_pin_day_via_timestamp(self, client, zone):
         """POST with timestamp instead of date derives date server-side."""
         c, _ = client
-        _auth_session(c)
         from datetime import datetime, timezone
         # 2026-03-10 12:00:00 UTC
         ts = datetime(2026, 3, 10, 12, 0, 0, tzinfo=timezone.utc).timestamp()
-        resp = c.post(
-            "/api/connection-monitor/pinned-days",
-            json={"timestamp": ts},
-        )
+        with patch("app.modules.connection_monitor.routes._get_tz", return_value=zone):
+            resp = c.post(
+                "/api/connection-monitor/pinned-days",
+                json={"timestamp": ts},
+            )
         assert resp.status_code == 201
         days = c.get("/api/connection-monitor/pinned-days").get_json()
         assert len(days) == 1
@@ -484,7 +633,6 @@ class TestPinnedDaysAPI:
 
     def test_pin_day_with_label(self, client):
         c, _ = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/pinned-days",
             json={"date": "2026-03-10", "label": "Outage"},
@@ -493,36 +641,37 @@ class TestPinnedDaysAPI:
         days = c.get("/api/connection-monitor/pinned-days").get_json()
         assert days[0]["label"] == "Outage"
 
-    def test_pin_day_invalid_date(self, client):
+    @pytest.mark.parametrize("day", ["not-a-date", "2026-02-30", "0001-01-01", "1969-12-31", "1\u066969-12-31",
+                                     20260710, 0, False])
+    def test_pin_day_invalid_date(self, client, day):
+        """A given date is validated even when a usable timestamp is sent along."""
         c, _ = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/pinned-days",
-            json={"date": "not-a-date"},
+            json={"date": day, "timestamp": time.time() - 86400},
         )
         assert resp.status_code == 400
+        assert resp.get_json() == {"error": "invalid date"}
 
     def test_pin_day_future_date(self, client):
         c, _ = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/pinned-days",
             json={"date": "2099-01-01"},
         )
         assert resp.status_code == 400
 
-    def test_pin_day_missing_date_and_timestamp(self, client):
+    @pytest.mark.parametrize("body", [{}, ["2026-07-10"]])
+    def test_pin_day_missing_date_and_timestamp(self, client, body):
         c, _ = client
-        _auth_session(c)
         resp = c.post(
             "/api/connection-monitor/pinned-days",
-            json={},
+            json=body,
         )
         assert resp.status_code == 400
 
     def test_unpin_day(self, client):
         c, _ = client
-        _auth_session(c)
         c.post("/api/connection-monitor/pinned-days", json={"date": "2026-03-10"})
         resp = c.delete("/api/connection-monitor/pinned-days/2026-03-10")
         assert resp.status_code == 200
@@ -531,14 +680,12 @@ class TestPinnedDaysAPI:
 
     def test_unpin_nonexistent(self, client):
         c, _ = client
-        _auth_session(c)
         resp = c.delete("/api/connection-monitor/pinned-days/2026-01-01")
         assert resp.status_code == 404
 
     def test_pinned_day_older_than_7d_returns_raw(self, client):
         """Pinned day raw data should be served when resolution=raw, even beyond the 7d window."""
         c, storage = client
-        _auth_session(c)
         tid = storage.create_target("Test", "1.1.1.1")
         now = time.time()
         old_ts = now - 10 * 86400  # 10 days ago
@@ -563,7 +710,6 @@ class TestPinnedDaysAPI:
     def test_pinned_day_older_than_7d_export_returns_raw(self, client):
         """CSV export of a pinned day should return raw samples."""
         c, storage = client
-        _auth_session(c)
         tid = storage.create_target("Test", "1.1.1.1")
         now = time.time()
         old_ts = now - 10 * 86400
@@ -636,6 +782,7 @@ class TestSummaryAPI:
         assert slow["window_seconds"] == 180
         assert slow["sample_count"] == 1
         assert slow["avg_latency_ms"] == 12.0
+        assert (slow["latency_count"], slow["p95_latency_ms"]) == (1, 12.0)
 
     def test_demo_summary_uses_the_newest_seeded_samples(self, client):
         c, storage = client
@@ -657,16 +804,9 @@ class TestSummaryAPI:
         assert demo["avg_latency_ms"] == 12.0
         assert live["sample_count"] == 0
 
-    def test_get_range_stats(self, client):
-        c, storage = client
-        tid = storage.create_target("Test", "1.1.1.1")
-        now = time.time()
-        storage.save_samples([
-            {"target_id": tid, "timestamp": now - 40, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
-            {"target_id": tid, "timestamp": now - 30, "latency_ms": 20.0, "timeout": False, "probe_method": "tcp"},
-            {"target_id": tid, "timestamp": now - 20, "latency_ms": 30.0, "timeout": False, "probe_method": "tcp"},
-            {"target_id": tid, "timestamp": now - 10, "latency_ms": None, "timeout": True, "probe_method": "tcp"},
-        ])
+    def test_get_range_stats(self, client, range_samples):
+        c, _ = client
+        tid, now = range_samples
         resp = c.get(f"/api/connection-monitor/stats?start={now - 60}&end={now}")
         assert resp.status_code == 200
         data = resp.get_json()
@@ -691,6 +831,22 @@ class TestOutagesAPI:
         data = resp.get_json()
         assert len(data) >= 1
 
+    @pytest.mark.parametrize("threshold", [0, -3])
+    def test_non_positive_threshold_counts_single_timeouts(self, client, threshold):
+        c, storage = client
+        tid = storage.create_target("Test", "1.1.1.1")
+        now = time.time()
+        storage.save_samples([
+            {"target_id": tid, "timestamp": now - 2, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
+            {"target_id": tid, "timestamp": now - 1, "latency_ms": None, "timeout": True, "probe_method": "tcp"},
+            {"target_id": tid, "timestamp": now, "latency_ms": 10.0, "timeout": False, "probe_method": "tcp"},
+        ])
+
+        resp = c.get(f"/api/connection-monitor/outages/{tid}?threshold={threshold}")
+
+        assert resp.status_code == 200
+        assert len(resp.get_json()) == 1
+
 
 class TestExportAPI:
     def test_csv_export(self, client):
@@ -712,7 +868,7 @@ class TestExportAPI:
         c, storage = client
         tid = storage.create_target("Test", "1.1.1.1")
         now = time.time()
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute(
                 """INSERT INTO connection_samples_aggregated
                    (target_id, bucket_start, bucket_seconds,
@@ -761,15 +917,38 @@ class TestExportAPI:
             "2026-06-05 15:03:38.446 UTC 1.1.1.1 timeout - - icmp",
         ]
 
-    def test_pinglog_export_keeps_legacy_csv_filename_semantics(self, client):
+    def test_exports_use_safe_filenames(self, client):
         c, storage = client
         tid = storage.create_target("Mein Zähler", "192.0.2.1")
 
         csv_resp = c.get(f"/api/connection-monitor/export/{tid}")
         pinglog_resp = c.get(f"/api/connection-monitor/export/{tid}?format=pinglog")
 
-        assert "connection_monitor_Mein_Zähler.csv" in csv_resp.headers["Content-Disposition"]
-        assert "connection_monitor_Mein_Z_hler_raw_ping.log" in pinglog_resp.headers["Content-Disposition"]
+        assert csv_resp.headers["Content-Disposition"] == 'attachment; filename="connection_monitor_Mein_Z_hler.csv"'
+        assert pinglog_resp.headers["Content-Disposition"] == (
+            'attachment; filename="connection_monitor_Mein_Z_hler_raw_ping.log"'
+        )
+
+    def test_csv_export_label_cannot_inject_headers(self, client):
+        c, storage = client
+        tid = storage.create_target('evil"\r\nSet-Cookie: x=1', "192.0.2.1")
+
+        resp = c.get(f"/api/connection-monitor/export/{tid}")
+
+        assert resp.status_code == 200
+        assert "Set-Cookie" not in resp.headers
+        assert resp.headers["Content-Disposition"] == (
+            'attachment; filename="connection_monitor_evil_Set-Cookie_x_1.csv"'
+        )
+
+    @pytest.mark.parametrize("query", ["start=nan", "end=inf", "start=-inf&end=0"])
+    def test_export_rejects_non_finite_range(self, client, query):
+        c, storage = client
+        tid = storage.create_target("Test", "192.0.2.1")
+
+        resp = c.get(f"/api/connection-monitor/export/{tid}?{query}&format=pinglog")
+
+        assert resp.status_code == 400
 
     def test_export_rejects_unknown_format(self, client):
         c, storage = client
@@ -791,51 +970,7 @@ class TestCapabilityAPI:
 
 
 class TestAuthProtection:
-    """Verify all endpoints return 401 when auth is enabled but not provided."""
-
-    @pytest.fixture
-    def auth_client(self, app):
-        """Client with auth enforcement enabled via a mock config manager."""
-        flask_app, storage = app
-        mock_cfg = MagicMock()
-        mock_cfg.get.side_effect = lambda key, default=None: {
-            "admin_password": "hashed_pw",
-        }.get(key, default)
-        mock_cfg.data_dir = os.path.dirname(storage.db_path)
-        get_runtime(flask_app).config_manager = mock_cfg
-        with flask_app.app_context():
-            from app.web_auth import _init_auth_state
-            _init_auth_state()
-            yield flask_app.test_client(), storage
-
-    def test_targets_get_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/targets").status_code == 401
-
-    def test_targets_post_requires_auth(self, auth_client):
-        c, _ = auth_client
-        resp = c.post("/api/connection-monitor/targets", json={"label": "X", "host": "1.1.1.1"})
-        assert resp.status_code == 401
-
-    def test_samples_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/samples/1").status_code == 401
-
-    def test_summary_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/summary").status_code == 401
-
-    def test_outages_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/outages/1").status_code == 401
-
-    def test_export_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/export/1").status_code == 401
-
-    def test_capability_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/capability").status_code == 401
+    """Signed-in requests with auth enabled; the route auth coverage test checks the 401s."""
 
     def test_authenticated_capability_hides_probe_detection_details(
         self, auth_client
@@ -851,18 +986,9 @@ class TestAuthProtection:
             stderr=f"{helper_marker}: /private/helper/config\n",
         )
 
-        with patch(
-            "app.modules.connection_monitor.probe.os.path.isfile", return_value=True
-        ), patch(
-            "app.modules.connection_monitor.probe.os.access", return_value=True
-        ), patch(
-            "app.modules.connection_monitor.probe.subprocess.run",
-            return_value=helper_failure,
-        ), patch(
-            "app.modules.connection_monitor.probe.socket.socket",
-            side_effect=PermissionError(
-                f"{raw_marker}: permission denied for raw protocol"
-            ),
+        with icmp_helper_installed(
+            helper_failure,
+            PermissionError(f"{raw_marker}: permission denied for raw protocol"),
         ), patch(
             "app.modules.connection_monitor.routes._get_probe_engine",
             side_effect=lambda: ProbeEngine(method="auto"),
@@ -881,19 +1007,6 @@ class TestAuthProtection:
         assert helper_marker not in response_text
         assert raw_marker not in response_text
         assert "/private/" not in response_text
-
-    def test_pinned_days_get_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.get("/api/connection-monitor/pinned-days").status_code == 401
-
-    def test_pinned_days_post_requires_auth(self, auth_client):
-        c, _ = auth_client
-        resp = c.post("/api/connection-monitor/pinned-days", json={"date": "2026-03-10"})
-        assert resp.status_code == 401
-
-    def test_pinned_days_delete_requires_auth(self, auth_client):
-        c, _ = auth_client
-        assert c.delete("/api/connection-monitor/pinned-days/2026-03-10").status_code == 401
 
     def test_authenticated_request_passes(self, auth_client):
         c, _ = auth_client

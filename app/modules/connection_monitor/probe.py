@@ -5,6 +5,7 @@ import os
 import socket
 import struct
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 
@@ -15,6 +16,12 @@ ICMP_UNAVAILABLE_REASON = "ICMP probing is unavailable"
 ICMP_HELPER_PATH = os.environ.get(
     "DOCSIGHT_ICMP_HELPER", "/usr/local/bin/docsight-icmp-helper"
 )
+# family -> (protocol, echo request type, echo reply type).
+# IPv4 raw sockets deliver the IP header (its length is in the IHL field), IPv6 raw sockets do not.
+_RAW_ICMP = {
+    socket.AF_INET: (socket.IPPROTO_ICMP, 8, 0),
+    socket.AF_INET6: (socket.IPPROTO_ICMPV6, 128, 129),
+}
 
 
 @dataclass
@@ -24,6 +31,11 @@ class ProbeResult:
     latency_ms: float | None  # None on timeout
     timeout: bool
     method: str  # "icmp" or "tcp"
+
+
+def timeout_result(method: str) -> ProbeResult:
+    """A probe that got no answer."""
+    return ProbeResult(latency_ms=None, timeout=True, method=method)
 
 
 def _resolve_all(
@@ -46,6 +58,19 @@ def _resolve_all(
     ]
 
 
+def helper_usable(path: str) -> bool:
+    """Whether a network helper is installed and can open its raw sockets (`--check`)."""
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return False
+    try:
+        proc = subprocess.run(
+            [path, "--check"], capture_output=True, text=True, timeout=PROBE_TIMEOUT_S + 1, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 class ProbeEngine:
     """Probes targets via ICMP or TCP with auto-detection."""
 
@@ -62,6 +87,7 @@ class ProbeEngine:
         else:
             raise ValueError(f"Unknown probe method: {method}")
         self._seq = 0
+        self._seq_lock = threading.Lock()
 
     def _detect_method(self) -> str:
         """Try the ICMP helper and raw socket before falling back to TCP."""
@@ -75,7 +101,7 @@ class ProbeEngine:
                 pass
             logger.info("ICMP raw socket available - using ICMP probing")
             return "icmp"
-        except (PermissionError, OSError):
+        except OSError:
             self._fallback_reason = ICMP_UNAVAILABLE_REASON
             logger.warning("ICMP probing is unavailable - falling back to TCP")
             return "tcp"
@@ -101,7 +127,7 @@ class ProbeEngine:
         """Measure TCP handshake latency, iterating over resolved addresses."""
         addresses = _resolve_all(host, port, socket.SOCK_STREAM)
         if not addresses:
-            return ProbeResult(latency_ms=None, timeout=True, method="tcp")
+            return timeout_result("tcp")
         for family, sockaddr in addresses:
             try:
                 sock = socket.socket(family, socket.SOCK_STREAM)
@@ -118,11 +144,11 @@ class ProbeEngine:
                         timeout=False,
                         method="tcp",
                     )
-            except (socket.timeout, OSError):
+            except OSError:
                 pass
             finally:
                 sock.close()
-        return ProbeResult(latency_ms=None, timeout=True, method="tcp")
+        return timeout_result("tcp")
 
     def _icmp_probe(self, host: str) -> ProbeResult:
         """Send ICMP/ICMPv6 echo request and measure round-trip time.
@@ -138,119 +164,55 @@ class ProbeEngine:
 
         addresses = _resolve_all(host, None, socket.SOCK_RAW)
         if not addresses:
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
+            return timeout_result("icmp")
 
         for family, sockaddr in addresses:
-            if family == socket.AF_INET6:
-                result = self._icmp_raw_v6(sockaddr)
-            else:
-                result = self._icmp_raw_v4(sockaddr)
+            result = self._icmp_raw(family, sockaddr)
             if not result.timeout:
                 return result
-        return ProbeResult(latency_ms=None, timeout=True, method="icmp")
+        return timeout_result("icmp")
 
-    def _icmp_raw_v4(self, sockaddr: tuple) -> ProbeResult:
-        """Raw-socket ICMPv4 echo. Requires CAP_NET_RAW or root."""
+    def _icmp_raw(self, family: int, sockaddr: tuple) -> ProbeResult:
+        """Raw-socket ICMP/ICMPv6 echo. Requires CAP_NET_RAW or root."""
+        proto, request, reply = _RAW_ICMP[family]
+        with self._seq_lock:
+            self._seq = seq = (self._seq + 1) & 0xFFFF
         try:
-            sock = socket.socket(
-                socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP
-            )
+            sock = socket.socket(family, socket.SOCK_RAW, proto)
+            with sock:
+                sock.settimeout(PROBE_TIMEOUT_S)
+                ident = os.getpid() & 0xFFFF
+                packet = self._build_icmp_packet(seq=seq, ident=ident, type_=request)
+                start = time.monotonic()
+                sock.sendto(packet, (sockaddr[0], 0) if family == socket.AF_INET else sockaddr)
+                while (remaining := PROBE_TIMEOUT_S - (time.monotonic() - start)) > 0:
+                    sock.settimeout(remaining)
+                    data, _ = sock.recvfrom(1024)
+                    if family == socket.AF_INET:
+                        offset = (data[0] & 0x0F) * 4 if data else 0
+                        if offset < 20 or len(data) < offset + 8:
+                            continue
+                    else:
+                        offset = 0
+                        if len(data) < 8:
+                            continue
+                    icmp_type, _, _, pkt_id, pkt_seq = struct.unpack(
+                        "!BBHHH", data[offset:offset + 8]
+                    )
+                    if icmp_type == reply and pkt_id == ident and pkt_seq == seq:
+                        elapsed = (time.monotonic() - start) * 1000
+                        return ProbeResult(
+                            latency_ms=round(elapsed, 2),
+                            timeout=False,
+                            method="icmp",
+                        )
         except OSError:
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
-        sock.settimeout(PROBE_TIMEOUT_S)
-        try:
-            self._seq = (self._seq + 1) & 0xFFFF
-            ident = os.getpid() & 0xFFFF
-            packet = self._build_icmp_packet(
-                seq=self._seq, ident=ident, type_=8
-            )
-            start = time.monotonic()
-            sock.sendto(packet, (sockaddr[0], 0))
-            while True:
-                remaining = PROBE_TIMEOUT_S - (time.monotonic() - start)
-                if remaining <= 0:
-                    return ProbeResult(
-                        latency_ms=None, timeout=True, method="icmp"
-                    )
-                sock.settimeout(remaining)
-                data, _ = sock.recvfrom(1024)
-                # Skip IP header (20 bytes), check ICMP type=0 (echo reply)
-                icmp_header = data[20:28]
-                icmp_type, _, _, pkt_id, pkt_seq = struct.unpack(
-                    "!BBHHH", icmp_header
-                )
-                if icmp_type == 0 and pkt_id == ident and pkt_seq == self._seq:
-                    elapsed = (time.monotonic() - start) * 1000
-                    return ProbeResult(
-                        latency_ms=round(elapsed, 2),
-                        timeout=False,
-                        method="icmp",
-                    )
-        except (socket.timeout, OSError):
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
-        finally:
-            sock.close()
-
-    def _icmp_raw_v6(self, sockaddr: tuple) -> ProbeResult:
-        """Raw-socket ICMPv6 echo. The kernel computes the ICMPv6 checksum."""
-        try:
-            sock = socket.socket(
-                socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6
-            )
-        except OSError:
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
-        sock.settimeout(PROBE_TIMEOUT_S)
-        try:
-            self._seq = (self._seq + 1) & 0xFFFF
-            ident = os.getpid() & 0xFFFF
-            # ICMPv6 echo request: type=128, code=0. Kernel fills checksum.
-            packet = self._build_icmp_packet(
-                seq=self._seq, ident=ident, type_=128
-            )
-            start = time.monotonic()
-            sock.sendto(packet, sockaddr)
-            while True:
-                remaining = PROBE_TIMEOUT_S - (time.monotonic() - start)
-                if remaining <= 0:
-                    return ProbeResult(
-                        latency_ms=None, timeout=True, method="icmp"
-                    )
-                sock.settimeout(remaining)
-                data, _ = sock.recvfrom(1024)
-                # IPv6 raw sockets deliver only the ICMPv6 payload, no IP header
-                if len(data) < 8:
-                    continue
-                icmp_type, _, _, pkt_id, pkt_seq = struct.unpack(
-                    "!BBHHH", data[:8]
-                )
-                # echo reply type=129
-                if icmp_type == 129 and pkt_id == ident and pkt_seq == self._seq:
-                    elapsed = (time.monotonic() - start) * 1000
-                    return ProbeResult(
-                        latency_ms=round(elapsed, 2),
-                        timeout=False,
-                        method="icmp",
-                    )
-        except (socket.timeout, OSError):
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
-        finally:
-            sock.close()
+            pass
+        return timeout_result("icmp")
 
     def _helper_check(self) -> bool:
         """Return whether the configured helper is usable."""
-        if not self._helper_available:
-            return False
-        try:
-            proc = subprocess.run(
-                [self._helper_path, "--check"],
-                capture_output=True,
-                text=True,
-                timeout=PROBE_TIMEOUT_S + 1,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return proc.returncode == 0
+        return self._helper_available and helper_usable(self._helper_path)
 
     def _icmp_probe_with_helper(self, host: str) -> ProbeResult | None:
         """Run a single ICMP probe via the dedicated helper when present."""
@@ -280,7 +242,7 @@ class ProbeEngine:
                 logger.debug("ICMP helper returned invalid latency")
                 return None
         if proc.returncode == 1:
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
+            return timeout_result("icmp")
 
         logger.debug("ICMP helper probe failed")
         return None

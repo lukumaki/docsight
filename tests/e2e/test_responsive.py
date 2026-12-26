@@ -366,60 +366,36 @@ class TestMobileLayout:
 
     def test_mobile_chart_tabs_help_and_close_targets_are_comfortable(self, mobile_page):
         """Chart controls, tabs, help hints, and modal close buttons should meet mobile hit targets."""
+        measure = """
+            (groups) => Object.fromEntries(Object.entries(groups).map(([group, selector]) => [
+                group,
+                Array.from(document.querySelectorAll(selector)).map((el) => {
+                    const rect = el.getBoundingClientRect();
+                    const style = getComputedStyle(el);
+                    return {
+                        width: rect.width,
+                        height: rect.height,
+                        left: rect.left,
+                        right: rect.right,
+                        viewportWidth: window.innerWidth,
+                        opacity: Number(style.opacity),
+                        visibility: style.visibility,
+                        pointerEvents: style.pointerEvents,
+                    };
+                }).filter((rect) => rect.width > 0 && rect.height > 0)
+            ]))
+            """
+        kpi_hints = mobile_page.evaluate(measure, {"kpi": "#view-dashboard .home-kpi-label .glossary-hint"})
         mobile_page.evaluate("switchView('trends')")
-        mobile_page.wait_for_selector("#view-trends.active .chart-expand-btn", state="attached")
-        mobile_page.evaluate(
-            """
-            () => document.querySelectorAll(
-                '#view-trends.active .chart-card, #view-trends.active .chart-card canvas, #view-trends.active .chart-expand-btn'
-            ).forEach((el) => { el.style.display = el.matches('.chart-expand-btn') ? 'inline-flex' : 'block'; })
-            """
-        )
-
-        mobile_page.evaluate(
-            """
-            () => {
-                const fixture = document.createElement('div');
-                fixture.id = '__touch-target-fixture';
-                fixture.style.position = 'fixed';
-                fixture.style.left = '8px';
-                fixture.style.top = '80px';
-                fixture.style.zIndex = '9999';
-                fixture.innerHTML = '<button class="chart-expand-btn" type="button" aria-label="Expand chart">⛶</button><span class="glossary-hint" tabindex="0" aria-label="Help"><i>?</i></span>';
-                document.body.appendChild(fixture);
-            }
-            """
-        )
-
-        trends_targets = mobile_page.evaluate(
-            """
-            () => {
-                const viewportWidth = window.innerWidth;
-                const groups = {
-                    expand: '#__touch-target-fixture .chart-expand-btn',
-                    tabs: '#view-trends.active #trend-tabs .segmented-option',
-                    glossary: '#__touch-target-fixture .glossary-hint'
-                };
-                return Object.fromEntries(Object.entries(groups).map(([group, selector]) => [
-                    group,
-                    Array.from(document.querySelectorAll(selector)).map((el) => {
-                        const rect = el.getBoundingClientRect();
-                        const style = getComputedStyle(el);
-                        return {
-                            width: rect.width,
-                            height: rect.height,
-                            left: rect.left,
-                            right: rect.right,
-                            viewportWidth,
-                            opacity: Number(style.opacity),
-                            visibility: style.visibility,
-                            pointerEvents: style.pointerEvents,
-                        };
-                    }).filter((rect) => rect.width > 0 && rect.height > 0)
-                ]));
-            }
-            """
-        )
+        mobile_page.wait_for_selector("#view-trends.active .chart-expand-btn")
+        trends_targets = mobile_page.evaluate(measure, {
+            "expand": "#view-trends.active .chart-expand-btn",
+            "tabs": "#view-trends.active #trend-tabs .segmented-option",
+        })
+        # The trend charts carry no help hints; the channel view's icon hints are the product placement.
+        mobile_page.evaluate("switchView('channels')")
+        mobile_page.wait_for_selector("#view-channels.active .glossary-hint")
+        trends_targets.update(mobile_page.evaluate(measure, {"glossary": "#view-channels.active .glossary-hint"}), **kpi_hints)
 
         mobile_page.evaluate("switchView('speedtest')")
         mobile_page.wait_for_selector("#view-speedtest.active #speedtest-tabs .segmented-option")
@@ -461,6 +437,7 @@ class TestMobileLayout:
         assert trends_targets["expand"], "expected visible trend chart expand buttons"
         assert trends_targets["tabs"], "expected visible trend tabs"
         assert trends_targets["glossary"], "expected visible trend glossary hints"
+        assert trends_targets["kpi"], "expected visible Home KPI help hints"
         assert speedtest_tabs, "expected visible speedtest tabs"
         assert correlation_controls, "expected visible correlation tabs/export controls"
         assert modal_close_rect, "expected visible modal close button"
@@ -469,6 +446,7 @@ class TestMobileLayout:
             trends_targets["expand"]
             + trends_targets["tabs"]
             + trends_targets["glossary"]
+            + trends_targets["kpi"]
             + speedtest_tabs
             + correlation_controls
             + [modal_close_rect]
@@ -546,6 +524,8 @@ def test_bnetz_table_aligns_actions_and_names_each_verdict_on_desktop(demo_page)
                 cellPadding: parseFloat(getComputedStyle(firstCell).paddingLeft),
                 unnamedActions: [...document.querySelectorAll('#bnetz-tbody .bnetz-action-btn:not(.bnetz-action-placeholder)')]
                     .filter((el) => !el.getAttribute('aria-label')).length,
+                detailSpeeds: [...document.querySelectorAll('#bnetz-tbody .bnetz-detail-table td.dt-num:not(.bnetz-detail-nr)')]
+                    .map((td) => parseFloat(td.textContent)),
             };
         }
         """
@@ -554,6 +534,23 @@ def test_bnetz_table_aligns_actions_and_names_each_verdict_on_desktop(demo_page)
     assert all(geometry["verdictTexts"])
     assert geometry["cellPadding"] >= 12
     assert geometry["unnamedActions"] == 0
+    assert len(geometry["detailSpeeds"]) == 90 and min(geometry["detailSpeeds"]) > 0
+
+
+def test_bnetz_table_shows_an_unmeasured_direction_as_missing(demo_page):
+    row = {"date": "2026-05-02", "provider": "Example ISP", "download_max_tariff": 1000, "download_measured_avg": 400.4,
+           "upload_max_tariff": 50, "upload_measured_avg": 45.2, "verdict_download": "ok", "verdict_upload": "ok",
+           "verdict": "ok"}
+    demo_page.route("**/api/bnetz/measurements", lambda route: route.fulfill(
+        json=[row, {**row, "download_measured_avg": None}, {**row, "upload_measured_avg": None}]))
+    demo_page.goto(demo_page.url.split("#", 1)[0].split("?", 1)[0] + "?lang=en#bnetz", wait_until="networkidle")
+    rows = demo_page.locator("#bnetz-tbody tr[data-bnetz-idx]")
+    expect(rows).to_have_count(3)
+
+    measured = rows.evaluate_all(
+        "rows => rows.map((row) => [...row.querySelectorAll('td.dt-num:not(.bnetz-secondary-cell)')].map((td) => td.textContent))"
+    )
+    assert measured == [["400 Mbit/s (40%)", "45 Mbit/s (90%)"], ["-", "45 Mbit/s (90%)"], ["400 Mbit/s (40%)", "-"]]
 
 
 def test_top_bar_fits_narrow_desktops_in_every_language(page, live_server):

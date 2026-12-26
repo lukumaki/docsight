@@ -72,7 +72,7 @@ function init() {
         if (!found.length) {
             var none = document.createElement('p');
             none.className = 'settings-search-empty';
-            none.textContent = T.settings_search_none || 'No setting matches';
+            none.textContent = T.settings_search_none;
             results.appendChild(none);
         }
         found.forEach(function(entry) {
@@ -93,6 +93,8 @@ function init() {
     }
     input.addEventListener('input', render);
     input.addEventListener('keydown', function(event) {
+        // While an input method composes text, Enter and the arrows belong to it.
+        if (event.isComposing) return;
         if (event.key === 'Escape') {
             input.value = '';
             render();

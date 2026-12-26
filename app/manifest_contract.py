@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 # Direct execution otherwise places ``app/`` first on sys.path, where
 # ``app/types.py`` would shadow the standard-library ``types`` module.
-if __package__ in (None, ""):
+if (
+    __package__ in (None, "")
+    and sys.path
+    and os.path.realpath(sys.path[0]) == os.path.dirname(os.path.realpath(__file__))
+):
     sys.path.pop(0)
 
 import argparse
@@ -57,6 +62,7 @@ OPTIONAL_FIELDS = frozenset(
         "configPrivate",
         "menu",
         "hints",
+        "trustedTypes",
     }
 )
 ALLOWED_FIELDS = REQUIRED_FIELDS | OPTIONAL_FIELDS
@@ -96,7 +102,7 @@ def valid_driver_hints(module_id: object, hints: object) -> bool:
                 ipaddress.ip_address(host)
             elif not re.fullmatch(r"[A-Za-z0-9_.-]+", host):
                 return False
-        except (ValueError, UnicodeError):
+        except ValueError:
             return False
     return True
 
@@ -135,6 +141,9 @@ def validate_manifest_contract(
     if unsupported:
         errors.append(f"Unsupported manifest fields: {', '.join(unsupported)}")
 
+    if not isinstance(raw.get("trustedTypes", False), bool):
+        errors.append("'trustedTypes' must be true or false")
+
     for field in ("name", "description", "version", "author", "minAppVersion"):
         if field in raw and (
             not isinstance(raw[field], str) or not raw[field].strip()
@@ -151,7 +160,7 @@ def validate_manifest_contract(
         )
 
     module_type = raw.get("type")
-    if "type" in raw and module_type not in VALID_TYPES:
+    if "type" in raw and (not isinstance(module_type, str) or module_type not in VALID_TYPES):
         errors.append(
             f"Invalid type '{module_type}': must be one of {sorted(VALID_TYPES)}"
         )

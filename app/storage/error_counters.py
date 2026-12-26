@@ -5,19 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable, MutableMapping
 from typing import Any
 
+from ..error_counters import to_counter
+
 UINT32_COUNTER_SIZE = 2**32
 _UINT32_WRAP_PREVIOUS_MIN = int(UINT32_COUNTER_SIZE * 0.75)
 _UINT32_WRAP_CURRENT_MAX = int(UINT32_COUNTER_SIZE * 0.25)
 _UINT32_WRAP_AGGREGATE_DROP_MIN = _UINT32_WRAP_PREVIOUS_MIN
-
-
-def _coerce_counter(value: Any) -> int | None:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _looks_like_uint32_wrap(
@@ -44,6 +37,12 @@ def _looks_like_uint32_wrap(
     # removing those periods; a wrap-like drop leaves that remainder near uint32.
     drop_mod = (previous_raw - current_raw) % UINT32_COUNTER_SIZE
     return drop_mod >= _UINT32_WRAP_AGGREGATE_DROP_MIN
+
+
+def _wrap_offset(offset: int, raw: int, previous_unwrapped: int) -> int:
+    """Add the fewest whole uint32 periods (at least one) that lift ``raw`` above the previous value."""
+    periods = max(1, (previous_unwrapped - raw - offset) // UINT32_COUNTER_SIZE + 1)
+    return offset + periods * UINT32_COUNTER_SIZE
 
 
 def unwrap_uint32_counter_series(
@@ -75,8 +74,9 @@ def unwrap_uint32_counter_series(
         for key, key_state in state.items():
             if key not in row:
                 continue
-            raw = _coerce_counter(row.get(key))
+            raw = to_counter(row.get(key))
             if raw is None:
+                row[key] = None
                 continue
 
             previous_raw = key_state["previous_raw"]
@@ -87,9 +87,7 @@ def unwrap_uint32_counter_series(
                     raw,
                     allow_aggregate_wrap=allow_aggregate_wrap,
                 ):
-                    key_state["offset"] += UINT32_COUNTER_SIZE
-                    while raw + key_state["offset"] <= previous_unwrapped:
-                        key_state["offset"] += UINT32_COUNTER_SIZE
+                    key_state["offset"] = _wrap_offset(key_state["offset"], raw, previous_unwrapped)
                 elif raw < previous_raw:
                     key_state["offset"] = 0
 

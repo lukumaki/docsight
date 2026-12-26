@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import logging
+import threading
 import time
-from datetime import datetime, timezone
 
 from .base import Collector, CollectorResult
 from ..analyzer import (
@@ -12,10 +13,19 @@ from ..analyzer import (
     apply_cumulative_error_baseline,
     apply_spike_suppression,
 )
+from ..drivers.generic import GenericDriver
 from ..gaming_index import compute_gaming_index
+from ..modem_diagnosis import NoDocsisChannelsError
+from ..storage import sqlite
 from ..types import ConnectionInfo, DeviceInfo
+from ..tz import utc_now
 
 log = logging.getLogger("docsis.collector.modem")
+
+
+class _CollectorStopped(Exception):
+    """Internal abort signal raised when an in-flight collect observes stop()."""
+
 
 def format_uptime(seconds: int) -> str:
     """Format uptime seconds into a human-readable string: Xd Yh Zm."""
@@ -31,15 +41,22 @@ def format_uptime(seconds: int) -> str:
     return f"{days}d {hours}h {minutes}m"
 
 
-class ModemCollector(Collector):
-    """Collects DOCSIS data from a modem driver, runs analysis, detects events,
-    publishes to MQTT, and stores snapshots."""
+def ensure_docsis_channels(driver, analysis) -> None:
+    """Reject empty channel reads from DOCSIS drivers; GenericDriver is exempt."""
+    if isinstance(driver, GenericDriver):
+        return
+    if not analysis.get("ds_channels") and not analysis.get("us_channels"):
+        raise NoDocsisChannelsError()
 
-    name = "modem"
 
-    def __init__(self, driver, analyzer_fn, event_detector, storage, mqtt_pub, web, poll_interval, notifier=None, smart_capture=None):
+class AnalysisCollector(Collector):
+    """Analyzes DOCSIS data, publishes it to MQTT, stores it and detects events."""
+
+    _log = log
+    _events_message = "Detected %d event(s)"
+
+    def __init__(self, analyzer_fn, event_detector, storage, mqtt_pub, web, poll_interval, notifier=None, smart_capture=None):
         super().__init__(poll_interval)
-        self._driver = driver
         self._analyzer = analyzer_fn
         self._event_detector = event_detector
         self._storage = storage
@@ -47,13 +64,110 @@ class ModemCollector(Collector):
         self._web = web
         self._notifier = notifier
         self._smart_capture = smart_capture
+        # Connection count of the publisher when discovery was last sent.
+        self._discovery_connection = None
+        self._stopped: threading.Event | None = None
+        self._publish_lock: threading.RLock | None = None
+
+    def _check_stopped(self) -> None:
+        if self._stopped is not None and self._stopped.is_set():
+            raise _CollectorStopped()
+
+    def _publish(self, fn, *args, db_write: bool = False, **kwargs):
+        if self._publish_lock is None:
+            return fn(*args, **kwargs)
+        # Acquire database_write_lock before _publish_lock so stop() never waits on a blocked DB lock.
+        db_lock = sqlite.database_write_lock(self._storage.db_path) if db_write else nullcontext()
+        with db_lock, self._publish_lock:
+            self._check_stopped()
+            return fn(*args, **kwargs)
+
+    def _process(self, data, *, is_demo=False) -> CollectorResult:
+        previous_analysis = self._storage.get_latest_snapshot()
+        last_spike_ts = self._storage.get_latest_spike_timestamp()
+        analysis = self._analyzer(data)
+        if not is_demo:
+            ensure_docsis_channels(self._driver, analysis)
+        apply_cumulative_error_baseline(
+            analysis,
+            previous_analysis,
+            recent_spike_active=_recent_spike_active(last_spike_ts),
+        )
+        apply_spike_suppression(analysis, last_spike_ts)
+
+        # MQTT publishing
+        # Skipped while the broker is unreachable; discovery is sent again
+        # after every (re)connect, so a restarted broker gets its sensors back.
+        if self._mqtt_pub and self._mqtt_pub.is_connected:
+            connection = self._mqtt_pub.connection_count
+            if self._discovery_connection != connection:
+                self._check_stopped()
+                self._mqtt_pub.publish_discovery(self._device_info)
+                self._check_stopped()
+                self._mqtt_pub.publish_channel_discovery(
+                    analysis["ds_channels"], analysis["us_channels"], self._device_info
+                )
+                self._discovery_connection = connection
+                time.sleep(1)
+            speedtest = self._web.get_state().get("speedtest_latest")
+            gi = compute_gaming_index(speedtest)
+            self._check_stopped()
+            self._mqtt_pub.publish_data(analysis, gaming_index=gi)
+
+        # Web state + persistent storage; demo snapshots keep no raw modem data.
+        self._publish(self._web.update_state, analysis=analysis)
+        snapshot_id = self._publish(
+            self._storage.save_snapshot, analysis, is_demo=is_demo, raw_data=None if is_demo else data, db_write=True
+        )
+
+        # Event detection
+        events = self._event_detector.check(analysis, snapshot_id=snapshot_id)
+        if events:
+            self._publish(self._storage.save_events_with_ids, events, is_demo=is_demo, db_write=True)
+            self._log.info(self._events_message, len(events))
+            if self._notifier:
+                self._check_stopped()
+                self._notifier.dispatch(events)
+            if self._smart_capture:
+                self._check_stopped()
+                self._smart_capture.evaluate(events)
+
+        self._check_stopped()
+        return CollectorResult(source=self.name, data=analysis)
+
+
+class ModemCollector(AnalysisCollector):
+    """Collects DOCSIS data from a modem driver and runs the analysis pipeline."""
+
+    name = "modem"
+
+    def __init__(self, driver, analyzer_fn, event_detector, storage, mqtt_pub, web, poll_interval, notifier=None, smart_capture=None):
+        super().__init__(analyzer_fn, event_detector, storage, mqtt_pub, web, poll_interval, notifier, smart_capture)
+        self._driver = driver
         self._device_info: DeviceInfo | None = None
         self._connection_info: ConnectionInfo | None = None
-        self._discovery_published = False
+        self._stopped = threading.Event()
+        self._publish_lock = threading.RLock()
         self._event_detector.seed(self._storage.get_latest_snapshot())
 
+    def stop(self) -> None:
+        """Stop this collector and wait only for an already started web/storage write."""
+        self._stopped.set()
+        with self._publish_lock:
+            pass
+
     def collect(self) -> CollectorResult:
-        self._driver.login()
+        try:
+            return self._collect()
+        except _CollectorStopped:
+            return CollectorResult(source=self.name, success=False, error="Collector stopped")
+
+    def _collect(self) -> CollectorResult:
+        try:
+            self._driver.login()
+        except Exception as exc:
+            exc.modem_stage = "login"  # lets the poll error tell login and reading failures apart
+            raise
 
         first_fetch = self._device_info is None
         self._device_info = self._driver.get_device_info()
@@ -64,7 +178,7 @@ class ModemCollector(Collector):
                 self._device_info.get("sw_version", "?"),
                 self._device_info.get("docsis_status", "?"),
             )
-        self._web.update_state(device_info=self._device_info)
+        self._publish(self._web.update_state, device_info=self._device_info)
 
         # Device state tracking (reboots, sw updates, IP changes)
         if self._device_info:
@@ -75,8 +189,7 @@ class ModemCollector(Collector):
             reboot_reason = self._device_info.get("reboot_reason")
 
             old_state = self._storage.get_device_state()
-            now = datetime.now(timezone.utc)
-            now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            now_iso = utc_now()
 
             events_to_log = []
 
@@ -158,64 +271,29 @@ class ModemCollector(Collector):
                 })
 
             if events_to_log:
-                self._storage.save_events(events_to_log)
+                self._publish(self._storage.save_events, events_to_log, db_write=True)
                 if self._notifier:
+                    self._check_stopped()
                     self._notifier.dispatch(events_to_log)
 
             # Update the state database to hold the current 'last known' values.
-            self._storage.update_device_state(
+            self._publish(
+                self._storage.update_device_state,
                 uptime if uptime is not None else old_uptime,
                 sw_version if sw_version is not None else old_sw,
                 ipv4 if ipv4 is not None else old_ipv4,
                 ipv6 if ipv6 is not None else old_ipv6,
-                now_iso
+                now_iso,
+                db_write=True,
             )
 
         if self._connection_info is None:
-            self._connection_info = self._driver.get_connection_info()
+            self._connection_info = self._driver.get_connection_info() or None
             if self._connection_info:
-                ds = self._connection_info.get("max_downstream_kbps", 0) // 1000
-                us = self._connection_info.get("max_upstream_kbps", 0) // 1000
+                ds = (self._connection_info.get("max_downstream_kbps") or 0) // 1000
+                us = (self._connection_info.get("max_upstream_kbps") or 0) // 1000
                 conn_type = self._connection_info.get("connection_type", "")
                 log.info("Connection: %d/%d Mbit/s (%s)", ds, us, conn_type)
-                self._web.update_state(connection_info=self._connection_info)
+                self._publish(self._web.update_state, connection_info=self._connection_info)
 
-        data = self._driver.get_docsis_data()
-        previous_analysis = self._storage.get_latest_snapshot()
-        last_spike_ts = self._storage.get_latest_spike_timestamp()
-        analysis = self._analyzer(data)  # Call injected analyzer function
-        apply_cumulative_error_baseline(
-            analysis,
-            previous_analysis,
-            recent_spike_active=_recent_spike_active(last_spike_ts),
-        )
-        apply_spike_suppression(analysis, last_spike_ts)
-
-        # MQTT publishing
-        if self._mqtt_pub:
-            if not self._discovery_published:
-                self._mqtt_pub.publish_discovery(self._device_info)
-                self._mqtt_pub.publish_channel_discovery(
-                    analysis["ds_channels"], analysis["us_channels"], self._device_info
-                )
-                self._discovery_published = True
-                time.sleep(1)
-            speedtest = self._web.get_state().get("speedtest_latest")
-            gi = compute_gaming_index(speedtest)
-            self._mqtt_pub.publish_data(analysis, gaming_index=gi)
-
-        # Web state + persistent storage
-        self._web.update_state(analysis=analysis)
-        snapshot_id = self._storage.save_snapshot(analysis, raw_data=data)
-
-        # Event detection
-        events = self._event_detector.check(analysis, snapshot_id=snapshot_id)
-        if events:
-            self._storage.save_events_with_ids(events)
-            log.info("Detected %d event(s)", len(events))
-            if self._notifier:
-                self._notifier.dispatch(events)
-            if self._smart_capture:
-                self._smart_capture.evaluate(events)
-
-        return CollectorResult(source=self.name, data=analysis)
+        return self._process(self._driver.get_docsis_data())

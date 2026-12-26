@@ -38,6 +38,10 @@ function cacheFor(name) {
           headers: {'Content-Type': 'text/html'}
         });
       }
+      const url = typeof key === 'string' ? key : key.url;
+      if (name === context.STATIC_CACHE && (input.cachedStatic || []).includes(url)) {
+        return new Response('cached', {status: 200});
+      }
       return null;
     },
     put: async function(key) {
@@ -59,7 +63,6 @@ const clients = {
   matchAll: async function() { return clientObjects; },
   openWindow: async function(target) { operations.openedWindows.push(target); return target; }
 };
-const origin = new URL(input.scope).origin;
 const context = {
   URL: URL,
   Headers: Headers,
@@ -68,6 +71,11 @@ const context = {
   Object: Object,
   encodeURIComponent: encodeURIComponent,
   parseInt: parseInt,
+  // The worker is served at <scope>sw.js, so its imports below the scope map to app/.
+  importScripts: function(url) {
+    const file = require('path').join(process.argv[1], '../..', url.slice(input.scope.length));
+    vm.runInContext(fs.readFileSync(file, 'utf8'), context);
+  },
   clients: clients,
   caches: {
     open: async function(name) {
@@ -82,14 +90,20 @@ const context = {
     fetchCount += 1;
     operations.fetched.push(typeof target === 'string' ? target : target.url);
     if (input.failFetch) throw new Error('offline');
-    return new Response('<html><head></head><body>DOCSight</body></html>', {
+    const response = new Response('<html><head></head><body>DOCSight</body></html>', {
       status: 200,
       headers: {'Content-Type': 'text/html'}
     });
+    // A login redirect the browser followed: the final page answers with status 200.
+    if (input.redirectToLogin) {
+      Object.defineProperty(response, 'redirected', {value: true});
+      Object.defineProperty(response, 'url', {value: new URL('login', input.scope).href});
+    }
+    return response;
   }
 };
 context.self = {
-  location: {origin: origin},
+  location: new URL('sw.js', input.scope),
   registration: {
     scope: input.scope,
     showNotification: async function(title, options) {
@@ -115,6 +129,7 @@ async function probeFetch(probe) {
   const beforeFetch = fetchCount;
   const beforeOpened = operations.opened.length;
   let responsePromise = null;
+  const pending = [];
   const event = {
     request: {
       method: probe.method,
@@ -122,11 +137,13 @@ async function probeFetch(probe) {
       mode: probe.mode || 'cors',
       headers: {get: function(name) { return name.toLowerCase() === 'accept' ? (probe.accept || '') : null; }}
     },
-    respondWith: function(value) { responsePromise = Promise.resolve(value); }
+    respondWith: function(value) { responsePromise = Promise.resolve(value); },
+    waitUntil: function(value) { pending.push(Promise.resolve(value)); }
   };
   listeners.fetch(event);
   let response = null;
   if (responsePromise) response = await responsePromise;
+  await Promise.all(pending);
   const result = {
     responded: responsePromise !== null,
     fetches: fetchCount - beforeFetch,
@@ -135,7 +152,10 @@ async function probeFetch(probe) {
   if (input.inspectResponses) {
     result.status = response ? response.status : null;
     result.offlineHeader = response ? response.headers.get('X-DOCSight-Offline-Shell') : null;
-    result.offlineMarked = response ? (await response.text()).includes('name="docsight-offline-shell"') : false;
+    result.offlineMarked = response ? (await response.clone().text()).includes('name="docsight-offline-shell"') : false;
+  }
+  if (input.inspectBodies) {
+    result.body = response ? await response.text() : '';
   }
   return result;
 }
@@ -154,7 +174,11 @@ async function probeFetch(probe) {
   for (const probe of (input.fetches || [])) fetches.push(await probeFetch(probe));
 
   for (const payload of (input.pushPayloads || [])) {
-    const push = await waitedEvent({data: {json: function() { return payload; }, text: function() { return ''; }}});
+    // A string stands for a push message that is not JSON.
+    const push = await waitedEvent({data: {
+      json: function() { if (typeof payload === 'string') throw new SyntaxError('not JSON'); return payload; },
+      text: function() { return typeof payload === 'string' ? payload : ''; }
+    }});
     listeners.push(push.event);
     await push.wait();
   }
@@ -267,9 +291,69 @@ def test_service_worker_derives_mounted_install_urls_from_registration_scope(
     assert result["shellUrls"] == shell_urls
     assert result["criticalStaticUrls"] == critical_urls
     assert result["operations"]["added"] == [
-        {"cache": result["shellCache"], "urls": shell_urls},
         {"cache": result["staticCache"], "urls": critical_urls},
     ]
+    shell_puts = [put["key"] for put in result["operations"]["puts"] if put["cache"] == result["shellCache"]]
+    assert shell_puts == shell_urls
+
+
+@pytest.mark.parametrize("mount", ["", "/docsight"])
+def test_install_and_runtime_never_cache_a_login_redirect_as_the_shell(mount):
+    origin = "https://example.test"
+    result = _run_service_worker(
+        f"{origin}{mount}/",
+        redirectToLogin=True,
+        fetches=[{"method": "GET", "url": f"{origin}{mount}/", "mode": "navigate"}],
+    )
+
+    assert [put for put in result["operations"]["puts"] if put["cache"] == result["shellCache"]] == []
+    assert result["fetches"] == [{"responded": True, "fetches": 1, "openedCaches": []}]
+    assert result["shellCache"] in result["operations"]["deleted"]
+
+
+@pytest.mark.parametrize("page", ["/settings", "/login", "/setup", "/deep-link"])
+def test_pages_other_than_the_dashboard_are_never_cached(page):
+    result = _run_service_worker(
+        "https://example.test/docsight/",
+        fetches=[{"method": "GET", "url": f"https://example.test/docsight{page}", "mode": "navigate"}],
+    )
+
+    shell_puts = [put["key"] for put in result["operations"]["puts"] if put["cache"] == result["shellCache"]]
+    assert shell_puts == result["shellUrls"], "only the install puts the dashboard shell"
+    assert result["fetches"] == [{"responded": True, "fetches": 1, "openedCaches": []}]
+    # Reaching the login page (logout, expired session) drops the signed-in shell.
+    assert result["operations"]["deleted"] == ([result["shellCache"]] if page == "/login" else [])
+
+
+def test_a_logout_request_drops_the_shell_without_answering_it():
+    result = _run_service_worker(
+        "https://example.test/docsight/",
+        fetches=[{"method": "POST", "url": "https://example.test/docsight/logout"}],
+    )
+
+    assert result["operations"]["deleted"] == [result["shellCache"]]
+    assert result["fetches"] == [{"responded": False, "fetches": 0, "openedCaches": []}]
+
+
+def test_the_dashboard_is_cached_under_the_mount_root():
+    result = _run_service_worker(
+        "https://example.test/docsight/",
+        fetches=[{"method": "GET", "url": "https://example.test/docsight/?source=pwa", "mode": "navigate"}],
+    )
+
+    assert result["operations"]["puts"][-1] == {"cache": result["shellCache"], "key": "/docsight/"}
+
+
+def test_logout_tells_the_browser_to_drop_cached_pages(auth_config, route_app):
+    from app.runtime import current_runtime
+
+    current_runtime().config_manager = auth_config
+    current_runtime().storage = None
+    with route_app.test_client() as client:
+        response = client.post("/logout")
+
+    assert response.status_code == 302
+    assert response.headers["Clear-Site-Data"] == '"cache"'
 
 
 @pytest.mark.parametrize(
@@ -288,7 +372,7 @@ def test_service_worker_classifies_requests_identically_at_root_and_prefix(
         {"method": "GET", "url": f"{origin}{mount}/health"},
         {"method": "GET", "url": f"{origin}{mount}/static/app.js"},
         {"method": "GET", "url": f"{origin}{mount}/modules/example/main.js"},
-        {"method": "GET", "url": f"{origin}{mount}/deep-link", "mode": "navigate"},
+        {"method": "GET", "url": f"{origin}{mount}/", "mode": "navigate"},
         {"method": "GET", "url": "https://outside.test/docsight/", "mode": "navigate"},
         {"method": "POST", "url": f"{origin}{mount}/api/poll"},
         {"method": "DELETE", "url": f"{origin}{mount}/static/app.js"},
@@ -346,7 +430,7 @@ def test_install_precaches_the_scripts_and_styles_the_cached_shell_loads(mount):
         f'<link rel="manifest" href="{mount}/static/manifest.json">'
         '<script src="https://cdn.example.org/lib.js"></script></head><body>'
         f'<script src="{mount}/static/js/dashboard.js?v=1.2"></script>'
-        f'<script src="{mount}/modules/docsight.journal/static/main.js?v=1.2&amp;x=1"></script>'
+        f'<script src="{mount}/modules/docsight.journal/static/main.js?v=1.2&amp;m=maint&#39;s&#34;build"></script>'
         f'<script src="{mount}/static/js/dashboard.js?v=1.2"></script>'
         f'<script src="{mount}/api/report.js"></script>'
         '<script src="/elsewhere/static/js/outside.js"></script>'
@@ -355,7 +439,8 @@ def test_install_precaches_the_scripts_and_styles_the_cached_shell_loads(mount):
     expected = [
         f"{origin}{mount}/static/css/main.css?v=1.2",
         f"{origin}{mount}/static/js/dashboard.js?v=1.2",
-        f"{origin}{mount}/modules/docsight.journal/static/main.js?v=1.2&x=1",
+        # Jinja escapes quotes in a module version; the browser requests the decoded URL.
+        f"{origin}{mount}/modules/docsight.journal/static/main.js?v=1.2&m=maint%27s%22build",
     ]
     result = _run_service_worker(f"{origin}{mount}/", cachedShellHtml=shell)
 
@@ -372,10 +457,9 @@ def test_install_survives_shell_assets_that_cannot_be_fetched():
     )
 
     assert result["operations"]["added"] == [
-        {"cache": result["shellCache"], "urls": result["shellUrls"]},
         {"cache": result["staticCache"], "urls": result["criticalStaticUrls"]},
     ]
-    assert [put for put in result["operations"]["puts"] if put["cache"] == result["staticCache"]] == []
+    assert result["operations"]["puts"] == []
 
 
 def test_offline_shell_uses_the_mounted_fallback_and_explicit_marker():
@@ -405,13 +489,60 @@ def test_offline_shell_uses_the_mounted_fallback_and_explicit_marker():
     ]
 
 
+@pytest.mark.parametrize("offline", [False, True])
+def test_dashboard_fragment_is_never_cached_and_reports_offline(offline):
+    result = _run_service_worker(
+        "https://example.test/docsight/",
+        failFetch=offline,
+        cachedShell=True,
+        inspectResponses=True,
+        fetches=[{"method": "GET", "url": "https://example.test/docsight/?fragment=dashboard", "accept": "*/*"}],
+    )
+
+    assert result["fetches"] == [
+        {
+            "responded": True,
+            "fetches": 1,
+            "openedCaches": [],
+            "status": 503 if offline else 200,
+            "offlineHeader": "true" if offline else None,
+            "offlineMarked": False,
+        }
+    ]
+    shell_puts = [put["key"] for put in result["operations"]["puts"] if put["cache"] == result["shellCache"]]
+    assert shell_puts == ([] if offline else result["shellUrls"]), "only the install puts the dashboard shell"
+
+
+MODULE_FILE = "https://example.test/docsight/modules/community.wan/static/"
+NETWORK_BODY = "<html><head></head><body>DOCSight</body></html>"
+
+
+@pytest.mark.parametrize(("cached", "requested", "offline", "body"), [
+    ("https://example.test/docsight/static/js/app.js?v=1", None, False, "cached"),
+    (MODULE_FILE + "main.js?v=1&m=3.3.4", None, False, "cached"),
+    (MODULE_FILE + "main.js?v=1&m=3.3.4", MODULE_FILE + "main.js?v=1&m=3.3.5", False, "network"),  # module update
+    (MODULE_FILE + "js/helper.mjs", None, False, "network"),  # an import without the module version
+    (MODULE_FILE + "main.js?v=1&m=", None, False, "network"),  # an empty version is no version
+    (MODULE_FILE + "js/helper.mjs", None, True, "cached"),  # offline, the cached copy answers
+])
+def test_a_module_update_replaces_cached_module_files(cached, requested, offline, body):
+    result = _run_service_worker(
+        "https://example.test/docsight/", cachedStatic=[cached], failFetch=offline,
+        inspectBodies=True, fetches=[{"method": "GET", "url": requested or cached}],
+    )
+    assert result["fetches"][0]["body"] == ("cached" if body == "cached" else NETWORK_BODY)
+    fetched = requested or cached
+    stored = {"cache": result["staticCache"], "key": fetched} in result["operations"]["puts"]
+    assert stored is (body == "network")  # a fresh copy replaces the cached one for offline use
+
+
 @pytest.mark.parametrize("failure", ["open", "put"])
 @pytest.mark.parametrize(
     "probe",
     [
         {
             "method": "GET",
-            "url": "https://example.test/docsight/dashboard",
+            "url": "https://example.test/docsight/",
             "mode": "navigate",
         },
         {
@@ -532,6 +663,18 @@ def test_root_push_urls_remain_root_relative():
     assert options["data"]["url"] == "/?source=pwa#events"
 
 
+def test_push_message_that_is_not_json_becomes_the_notification_body():
+    result = _run_service_worker("https://example.test/", pushPayloads=["Modem offline", ""])
+
+    notifications = result["operations"]["notifications"]
+    assert [item["title"] for item in notifications] == ["DOCSight notification"] * 2
+    assert [item["options"]["body"] for item in notifications] == [
+        "Modem offline",
+        "Open DOCSight for the latest signal status.",
+    ]
+    assert [item["options"]["data"]["url"] for item in notifications] == ["/?source=pwa#events"] * 2
+
+
 def test_notification_click_does_not_focus_an_out_of_mount_client():
     fallback = "/docsight/?source=pwa#events"
     result = _run_service_worker(
@@ -554,6 +697,7 @@ def test_index_template_exposes_honest_offline_state_and_scoped_pwa_lifecycle():
 
     assert 'id="offline-status-banner"' in template
     assert "updateOfflineStatus" in dashboard
+    assert "T.offline_last_known_unavailable" in dashboard and "Last-known shell" not in dashboard
     assert "enable-sw-test" in contracts
     offline_text = json.loads((ROOT / "app/i18n/en.json").read_text(encoding="utf-8"))["offline_banner_text"]
     assert "{{ t.offline_banner_text }}" in template
@@ -567,4 +711,4 @@ def test_index_template_exposes_honest_offline_state_and_scoped_pwa_lifecycle():
     assert "navigator.onLine && window.__DOCSIGHT_OFFLINE_SHELL__ !== true" in dashboard
     assert "registration.scope === docsightServiceWorkerScope" in registration
     assert "key.indexOf(docsightCacheNamespace) === 0" in registration
-    assert "register(docsightUrl('/sw.js'), { scope: docsightUrl('/') })" in registration
+    assert "register(docsightScriptURL(docsightUrl('/sw.js')), { scope: docsightUrl('/'), updateViaCache: 'none' })" in registration

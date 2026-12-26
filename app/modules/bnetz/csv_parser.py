@@ -9,6 +9,8 @@ import io
 import logging
 import re
 
+from .parser import _convert_date
+
 log = logging.getLogger("docsis.bnetz_csv_parser")
 
 
@@ -30,20 +32,6 @@ def _parse_de_float(s):
         return float(s)
     except ValueError:
         return None
-
-
-def _convert_date(date_str):
-    """Convert DD.MM.YYYY to YYYY-MM-DD, pass through YYYY-MM-DD as-is."""
-    if not date_str:
-        return None
-    date_str = date_str.strip()
-    m = re.match(r"(\d{2})\.(\d{2})\.(\d{4})", date_str)
-    if m:
-        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
-    # Already ISO format
-    if re.match(r"\d{4}-\d{2}-\d{2}", date_str):
-        return date_str
-    return date_str
 
 
 def parse_bnetz_csv(csv_content):
@@ -81,15 +69,13 @@ def parse_bnetz_csv(csv_content):
         rows = list(reader)
         header = rows[0]
 
-    # Normalize header names (lowercase, strip whitespace)
-    header_lower = [h.strip().lower() for h in header]
+    # Normalize header names (lowercase, single spaces)
+    header_lower = [" ".join(h.split()).lower() for h in header]
 
     # Find relevant column indices
     date_col = _find_col(header_lower, ["datum", "date", "messdatum", "messzeitpunkt"])
     time_col = _find_col(header_lower, ["uhrzeit", "time"],
                          exclude={date_col} if date_col is not None else None)
-    dl_col = _find_col(header_lower, ["download", "download (mbit/s)", "dl", "download_mbps"])
-    ul_col = _find_col(header_lower, ["upload", "upload (mbit/s)", "ul", "upload_mbps"])
 
     # Desktop App / Sidecar: tariff and provider columns
     dl_max_col = _find_col(header_lower, ["download soll maximal (mbit/s)"])
@@ -98,6 +84,10 @@ def parse_bnetz_csv(csv_content):
     ul_max_col = _find_col(header_lower, ["upload soll maximal (mbit/s)"])
     ul_norm_col = _find_col(header_lower, ["upload soll normalerweise (mbit/s)"])
     ul_min_col = _find_col(header_lower, ["upload soll minimal (mbit/s)"])
+    # A missing measurement column must not fall back to a tariff (SOLL) column.
+    tariff_cols = {i for i, h in enumerate(header_lower) if "soll" in re.findall(r"[a-z0-9]+", h)}
+    dl_col = _find_col(header_lower, ["download", "download (mbit/s)", "dl", "download_mbps"], exclude=tariff_cols)
+    ul_col = _find_col(header_lower, ["upload", "upload (mbit/s)", "ul", "upload_mbps"], exclude=tariff_cols)
     provider_col = _find_col(header_lower, ["anbieter", "provider"])
     tariff_col = _find_col(header_lower, ["tarif", "tariff"])
 
@@ -194,9 +184,9 @@ def parse_bnetz_csv(csv_content):
     }
 
     log.info(
-        "Parsed BNetzA CSV: %d DL + %d UL measurements, DL avg=%.1f, UL avg=%.1f",
+        "Parsed BNetzA CSV: %d DL + %d UL measurements, DL avg=%s, UL avg=%s",
         len(dl_measurements), len(ul_measurements),
-        dl_avg or 0, ul_avg or 0,
+        *("n/a" if avg is None else avg for avg in (dl_avg, ul_avg)),
     )
 
     return result
@@ -215,11 +205,11 @@ def _find_col(header, candidates, exclude=None):
                 continue
             if candidate == h:
                 return i
-    # Second pass: substring match
+    # Second pass: substring match; two-letter aliases ("dl", "ul") only as whole words
     for candidate in candidates:
         for i, h in enumerate(header):
             if exclude and i in exclude:
                 continue
-            if candidate in h:
+            if candidate in (re.findall(r"[a-z0-9]+", h) if len(candidate) <= 2 else h):
                 return i
     return None

@@ -1,4 +1,16 @@
-var CACHE_VERSION = 'v109';
+var CACHE_VERSION = 'v123';
+/* The worker has its own Trusted Types context, so the shared URL checks are imported
+   through a worker-side 'docsight' policy with the same-origin rule of trusted-html.js. */
+function sameOriginScriptURL(url) {
+  var parsed = new URL(url, self.location.href);
+  if (parsed.origin !== self.location.origin) throw new TypeError('Scripts must come from DOCSight: ' + url);
+  return parsed.href;
+}
+var SCRIPT_POLICY = self.trustedTypes
+  ? self.trustedTypes.createPolicy('docsight', { createScriptURL: sameOriginScriptURL })
+  : { createScriptURL: sameOriginScriptURL };
+importScripts(SCRIPT_POLICY.createScriptURL('static/js/url-safety.js'));
+var URL_SAFETY = self.DOCSightUrlSafety;
 var REGISTRATION_SCOPE = new URL(self.registration.scope);
 
 if (REGISTRATION_SCOPE.origin !== self.location.origin || REGISTRATION_SCOPE.pathname.slice(-1) !== '/') {
@@ -63,9 +75,10 @@ function isShellRequest(request, url) {
     logicalPathname(url) === '/';
 }
 
-function shellCacheKey(url) {
-  if (logicalPathname(url) === '/') return MOUNT_ROOT;
-  return url.pathname + url.search;
+/* Only the dashboard itself is kept as the shell: a redirect (e.g. to the login
+   page) never is, and neither is any other page such as /settings or /setup. */
+function isCacheableShell(res) {
+  return res.ok && !res.redirected;
 }
 
 function markOfflineShell(response) {
@@ -91,28 +104,61 @@ function handleApiRequest(request) {
   return fetch(request);
 }
 
+function dropShell() {
+  return caches.delete(SHELL_CACHE).catch(function() {});
+}
+
 function handleShellRequest(request, url) {
-  var key = shellCacheKey(url);
+  // Logout and an expired session end on the login page: the signed-in dashboard is not kept, not even offline.
+  if (logicalPathname(url) === '/login') return dropShell().then(function() { return fetch(request); });
   return fetch(request)
     .then(function(res) {
-      if (!res.ok) return res;
+      if (res.redirected && logicalPathname(new URL(res.url)) === '/login') return dropShell().then(function() { return res; });
+      if (!isCacheableShell(res) || logicalPathname(url) !== '/') return res;
       return caches.open(SHELL_CACHE).then(function(cache) {
-        return cache.put(key, res.clone()).then(function() {
-          if (logicalPathname(url) === '/' && key !== MOUNT_ROOT) {
-            return cache.put(MOUNT_ROOT, res.clone());
-          }
-          return undefined;
-        }).then(function() { return res; });
+        return cache.put(MOUNT_ROOT, res.clone()).then(function() { return res; });
       }).catch(function() { return res; });
     }, function() {
       return caches.open(SHELL_CACHE)
-        .then(function(cache) {
-          return cache.match(key).then(function(match) {
-            return match || cache.match(MOUNT_ROOT);
-          });
-        })
+        .then(function(cache) { return cache.match(MOUNT_ROOT); })
         .then(markOfflineShell);
     });
+}
+
+/* The dashboard refresh fragment is never a page to fall back to; offline it only
+   reports that the cached shell is showing. */
+function handleFragmentRequest(request) {
+  return fetch(request).catch(function() {
+    return new Response('', { status: 503, headers: OFFLINE_SHELL_HEADERS });
+  });
+}
+
+/* Template URLs of module files carry the module version (m). A module's own imports do not,
+   so a cached copy could outlive a module update: they come from the network, and from the
+   cache only offline. */
+function isUnversionedModuleAsset(url) {
+  return logicalPathname(url).indexOf('/modules/') === 0 && !url.searchParams.get('m');
+}
+
+function handleNetworkFirstStatic(event) {
+  var request = event.request;
+  return fetch(request).then(function(res) {
+    // The page gets the response at once; the worker keeps the copy for offline use afterwards.
+    if (res.ok) {
+      var copy = res.clone();
+      event.waitUntil(caches.open(STATIC_CACHE)
+        .then(function(cache) { return cache.put(request.url, copy); })
+        .catch(function() { return undefined; }));
+    }
+    return res;
+  }, function(error) {
+    return caches.open(STATIC_CACHE)
+      .then(function(cache) { return cache.match(request); })
+      .then(function(cached) {
+        if (cached) return cached;
+        throw error;
+      });
+  });
 }
 
 function handleStaticRequest(request) {
@@ -146,7 +192,8 @@ function shellAssetUrls(html) {
   while ((match = pattern.exec(html))) {
     var url;
     try {
-      url = new URL(match[1].replace(/&amp;/g, '&'), REGISTRATION_SCOPE);
+      // Undo the HTML escaping Jinja applies to attribute values (a module version may hold a quote).
+      url = new URL(match[1].replace(/&#39;/g, "'").replace(/&#34;/g, '"').replace(/&amp;/g, '&'), REGISTRATION_SCOPE);
     } catch (error) {
       continue;
     }
@@ -179,7 +226,13 @@ self.addEventListener('install', function(event) {
   event.waitUntil(
     Promise.all([
       caches.open(SHELL_CACHE)
-        .then(function(cache) { return cache.addAll(SHELL_URLS); })
+        .then(function(cache) {
+          return Promise.all(SHELL_URLS.map(function(url) {
+            return fetch(url).then(function(res) {
+              return isCacheableShell(res) ? cache.put(url, res) : undefined;
+            }).catch(function() { return undefined; });
+          }));
+        })
         .then(precacheShellAssets),
       caches.open(STATIC_CACHE).then(function(cache) { return cache.addAll(CRITICAL_STATIC_URLS); })
     ])
@@ -203,10 +256,10 @@ self.addEventListener('activate', function(event) {
 
 self.addEventListener('fetch', function(event) {
   var request = event.request;
-  if (request.method !== 'GET') return;
-
   var url = new URL(request.url);
   if (!isWithinMount(url)) return;
+  if (request.method === 'POST' && logicalPathname(url) === '/logout') event.waitUntil(dropShell());
+  if (request.method !== 'GET') return;
 
   if (isApiRequest(url)) {
     event.respondWith(handleApiRequest(request));
@@ -214,7 +267,12 @@ self.addEventListener('fetch', function(event) {
   }
 
   if (isStaticRequest(url)) {
-    event.respondWith(handleStaticRequest(request));
+    event.respondWith(isUnversionedModuleAsset(url) ? handleNetworkFirstStatic(event) : handleStaticRequest(request));
+    return;
+  }
+
+  if (url.searchParams.get('fragment') === 'dashboard') {
+    event.respondWith(handleFragmentRequest(request));
     return;
   }
 
@@ -223,63 +281,9 @@ self.addEventListener('fetch', function(event) {
   }
 });
 
-function hasControlCharacter(value) {
-  for (var i = 0; i < value.length; i += 1) {
-    var code = value.charCodeAt(i);
-    if (code < 32 || code === 127) return true;
-  }
-  return false;
-}
-
-function hasValidPercentEscapes(value) {
-  for (var i = 0; i < value.length; i += 1) {
-    if (value.charAt(i) !== '%') continue;
-    if (i + 2 >= value.length || !/^[0-9A-Fa-f]{2}$/.test(value.slice(i + 1, i + 3))) return false;
-    i += 2;
-  }
-  return true;
-}
-
-function hasDotSegment(pathname) {
-  var segments = pathname.split('/');
-  for (var i = 0; i < segments.length; i += 1) {
-    if (segments[i] === '.' || segments[i] === '..') return true;
-  }
-  return false;
-}
-
-function hasSafeEncodedPath(pathname) {
-  var candidate = pathname;
-  for (var depth = 0; depth < 16; depth += 1) {
-    if (hasDotSegment(candidate)) return false;
-    var next = '';
-    var decodedPercent = false;
-    for (var i = 0; i < candidate.length; i += 1) {
-      if (candidate.charAt(i) !== '%') {
-        next += candidate.charAt(i);
-        continue;
-      }
-      if (i + 2 >= candidate.length || !/^[0-9A-Fa-f]{2}$/.test(candidate.slice(i + 1, i + 3))) return false;
-      var encoded = candidate.slice(i + 1, i + 3);
-      var byte = parseInt(encoded, 16);
-      if (byte === 0x2e || byte === 0x2f || byte === 0x5c || byte < 0x20 || byte === 0x7f) return false;
-      if (byte === 0x25) {
-        next += '%';
-        decodedPercent = true;
-      } else {
-        next += '%' + encoded;
-      }
-      i += 2;
-    }
-    if (!decodedPercent) return true;
-    candidate = next;
-  }
-  return false;
-}
-
 function validatedNotificationTarget(targetUrl) {
   if (typeof targetUrl !== 'string' || !targetUrl || targetUrl.length > 4096) return null;
-  if (hasControlCharacter(targetUrl) || targetUrl.indexOf('\\') !== -1 || !hasValidPercentEscapes(targetUrl)) return null;
+  if (URL_SAFETY.hasControlCharacter(targetUrl) || targetUrl.indexOf('\\') !== -1 || !URL_SAFETY.hasValidPercentEscapes(targetUrl)) return null;
   if (targetUrl.indexOf('//') === 0) return null;
 
   var isAbsolute = targetUrl.charAt(0) !== '/';
@@ -300,13 +304,7 @@ function validatedNotificationTarget(targetUrl) {
     return null;
   }
 
-  var queryIndex = rawInternal.indexOf('?');
-  var fragmentIndex = rawInternal.indexOf('#');
-  var boundary = rawInternal.length;
-  if (queryIndex !== -1 && queryIndex < boundary) boundary = queryIndex;
-  if (fragmentIndex !== -1 && fragmentIndex < boundary) boundary = fragmentIndex;
-  var rawPathname = rawInternal.slice(0, boundary);
-  if (!rawPathname || rawPathname.charAt(0) !== '/' || !hasSafeEncodedPath(rawPathname)) return null;
+  if (!URL_SAFETY.hasSafeEncodedPath(URL_SAFETY.pathnameOf(rawInternal))) return null;
 
   try {
     parsed = new URL(rawInternal, self.location.origin);
@@ -340,11 +338,7 @@ self.addEventListener('push', function(event) {
   try {
     if (event.data) payload = Object.assign({}, fallback, event.data.json());
   } catch (error) {
-    try {
-      payload = Object.assign({}, fallback, { body: event.data ? event.data.text() : fallback.body });
-    } catch (ignore) {
-      payload = fallback;
-    }
+    payload = Object.assign({}, fallback, { body: event.data.text() });
   }
   event.waitUntil(self.registration.showNotification(payload.title || fallback.title, {
     body: payload.body || fallback.body,

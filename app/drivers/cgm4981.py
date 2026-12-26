@@ -25,11 +25,10 @@ Implementation notes
 - The three tables share row labels (e.g. "Channel ID" appears in all three).
   This driver parses them by HTML section to avoid label-collision issues.
 - OFDM / OFDMA upstream channel power thresholds differ from SC-QAM.
-  Cox provisions OFDMA upstream at lower per-channel power (~37 dBmV is normal).
-  Adjust the built-in analyzer threshold profile or install a community threshold
-  profile if DOCSight flags these as critical:
-      ``upstream_power.ofdma.critical: [35.0, 50.0]``
-      ``upstream_power.ofdma.good:     [37.0, 47.0]``
+  Cox provisions OFDMA upstream at lower per-channel power (~37 dBmV is normal,
+  consistent with power per 1.6 MHz). Low OFDMA upstream power is not rated,
+  so these values are not flagged; only levels above the profile's OFDMA
+  maximums or below 17 dBmV (DOCSIS 3.1 P1.6min) are.
 """
 
 from __future__ import annotations
@@ -40,18 +39,12 @@ import re
 import requests
 
 from .base import ModemDriver
+from .format_compat import unwrap
+from .utils import request_error_summary
 from ..types import ConnectionInfo, DeviceInfo, DocsisData
-from .formats.html_columnar import (
-    _float,
-    _modulation,
-    build_cgm4981_downstream,
-    build_cgm4981_upstream,
-    parse_cgm4981_columnar_html,
-)
+from .formats.html_columnar import parse_cgm4981_columnar_html
 
 log = logging.getLogger("docsis.driver.cgm4981")
-
-__all__ = ["CGM4981Driver", "_float", "_modulation"]
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -98,21 +91,18 @@ class CGM4981Driver(ModemDriver):
                 timeout=15,
             ).raise_for_status()
         except requests.RequestException as exc:
-            raise RuntimeError(f"CGM4981 login request failed: {exc}") from exc
+            raise RuntimeError(f"CGM4981 login request failed: {request_error_summary(exc)}") from exc
 
         if _SESSION_COOKIE not in self._session.cookies:
             raise RuntimeError(
                 "CGM4981 authentication failed: session cookie not received. "
                 "Check username and password."
             )
-        log.info(
-            "CGM4981 auth OK (DUKSID=%s…)",
-            str(self._session.cookies.get(_SESSION_COOKIE, ""))[:8],
-        )
+        log.info("CGM4981 auth OK")
 
     def get_docsis_data(self) -> DocsisData:
         """Return parsed downstream and upstream channel data."""
-        return parse_cgm4981_columnar_html(self._fetch_status_page()).value
+        return unwrap(parse_cgm4981_columnar_html(self._fetch_status_page()), log)
 
     def get_device_info(self) -> DeviceInfo:
         """Return model, firmware version, and uptime from the status page."""
@@ -145,8 +135,8 @@ class CGM4981Driver(ModemDriver):
                     + int(m.group(3)) * 60
                     + int(m.group(4))
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("CGM4981 device info unavailable: %s", e)
         return info
 
     def get_connection_info(self) -> ConnectionInfo:
@@ -162,8 +152,8 @@ class CGM4981Driver(ModemDriver):
             m = re.search(r"Internet:</span>\s*<span[^>]*>\s*(\w+)", html)
             if m:
                 info["status"] = m.group(1)
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("CGM4981 connection info unavailable: %s", e)
         return info
 
     def _fetch_status_page(self) -> str:
@@ -177,19 +167,17 @@ class CGM4981Driver(ModemDriver):
                 r.raise_for_status()
             except requests.RequestException as exc:
                 if attempt == 0:
-                    log.warning("CGM4981 status page fetch failed, retrying: %s", exc)
-                    self._session = requests.Session()
+                    log.warning("CGM4981 status page fetch failed, retrying: %s", request_error_summary(exc))
                     self.login()
                     continue
                 raise RuntimeError(
-                    f"CGM4981 status page retrieval failed: {exc}"
+                    f"CGM4981 status page retrieval failed: {request_error_summary(exc)}"
                 ) from exc
 
             if len(r.text) < _MIN_STATUS_PAGE_BYTES:
                 # Session expired — redirect to login page.
                 if attempt == 0:
                     log.warning("CGM4981 session expired, re-authenticating")
-                    self._session = requests.Session()
                     self.login()
                     continue
                 raise RuntimeError(
@@ -198,16 +186,3 @@ class CGM4981Driver(ModemDriver):
 
             self._status_html = r.text
             return self._status_html
-
-        raise RuntimeError("CGM4981 failed to fetch status page after 2 attempts")
-
-    @staticmethod
-    def _build_ds_channels(
-        ds_rows: dict[str, list[str]],
-        err_rows: dict[str, list[str]],
-    ) -> list[dict]:
-        return build_cgm4981_downstream(ds_rows, err_rows).value
-
-    @staticmethod
-    def _build_us_channels(us_rows: dict[str, list[str]]) -> list[dict]:
-        return build_cgm4981_upstream(us_rows).value

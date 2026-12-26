@@ -6,16 +6,32 @@ updates:
       interval: weekly
     commit-message:
       prefix: "chore(deps)"
+    # One PR per run for minor and patch bumps; majors stay separate for review.
+    groups:
+      pip-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
     labels:
       - dependencies
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
-    directory: "/"
+    # The composite action keeps its own pins outside the workflow files.
+    directories: ["/", "/.github/actions/browser-test-env"]
     schedule:
       interval: weekly
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
     labels:
       - ci
     open-pull-requests-limit: 5
@@ -26,6 +42,13 @@ updates:
       interval: weekly
     commit-message:
       prefix: "chore(docker)"
+    groups:
+      docker-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
     labels:
       - docker
     open-pull-requests-limit: 3

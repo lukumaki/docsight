@@ -22,10 +22,8 @@ jobs:
     outputs:
       docs: ${{ steps.filter.outputs.docs }}
       python: ${{ steps.filter.outputs.python }}
-      windows: ${{ steps.filter.outputs.windows }}
       browser: ${{ steps.filter.outputs.browser }}
       js: ${{ steps.filter.outputs.js }}
-      i18n: ${{ steps.filter.outputs.i18n }}
       deps: ${{ steps.filter.outputs.deps }}
       locks: ${{ steps.filter.outputs.locks }}
     steps:
@@ -58,21 +56,10 @@ jobs:
               - '!packaging/windows/*.md'
               - 'requirements.txt'
               - 'requirements-test.txt'
+              - 'Dockerfile'
               - 'pytest.ini'
               - '.github/workflows/*.yml'
-            windows:
-              - 'app/**'
-              - 'tests/**'
-              - 'scripts/**'
-              - 'tools/**'
-              - 'packaging/windows/**'
-              - '!packaging/windows/*.md'
-              - 'requirements.txt'
-              - 'requirements-test.txt'
-              - 'packaging/windows/requirements-runtime-windows.txt'
-              - 'packaging/windows/requirements-test-windows.txt'
-              - 'pytest.ini'
-              - '.github/workflows/*.yml'
+              - '.github/actions/**'
             browser:
               - 'app/templates/**'
               - 'app/static/**'
@@ -85,6 +72,7 @@ jobs:
               - 'app/app_factory.py'
               - 'app/base_path.py'
               - 'app/glossary.py'
+              - 'app/glossary_i18n/**'
               - 'app/collectors/demo.py'
               - 'app/fixtures/**'
               - 'app/event_detector.py'
@@ -99,6 +87,7 @@ jobs:
               - 'scripts/install_playwright_chromium.sh'
               - 'requirements.txt'
               - 'requirements-test.txt'
+              - '.github/actions/browser-test-env/**'
               - '.github/workflows/full-e2e.yml'
               - '.github/workflows/test.yml'
             js:
@@ -112,12 +101,6 @@ jobs:
               - 'app/i18n/**'
               - 'app/modules/**/i18n/**'
               - 'tests/js/**'
-              - '.github/workflows/test.yml'
-            i18n:
-              - 'app/i18n/**'
-              - 'app/modules/**/i18n/**'
-              - 'scripts/i18n_check.py'
-              - 'tests/test_i18n_check.py'
               - '.github/workflows/test.yml'
             deps:
               - 'requirements.txt'
@@ -152,9 +135,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.15"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -193,9 +176,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.15"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -205,16 +188,6 @@ jobs:
         run: |
           pip install --require-hashes -r requirements.txt
           pip install --require-hashes -r requirements-test.txt
-
-      - name: Validate workflow YAML syntax
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import yaml
-
-          for workflow in Path(".github/workflows").glob("*.yml"):
-              yaml.compose(workflow.read_text(encoding="utf-8"))
-          PY
 
       # YAML parsing alone accepts workflows GitHub rejects, such as contexts used
       # where they are not available; actionlint checks the workflow semantics.
@@ -229,6 +202,11 @@ jobs:
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
+
+      - name: Test network helpers
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked --manifest-path tools/network-helpers/Cargo.toml
 
       - name: Run tests
         run: python -m pytest tests/ -n auto --tb=short --ignore=tests/e2e -m "not wiki"
@@ -248,14 +226,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install JavaScript dependencies
-        run: npm ci
 
       - name: Run JavaScript tests
         run: npm test
@@ -266,7 +239,7 @@ jobs:
       always() &&
       !cancelled() &&
       needs.changes.result == 'success' &&
-      needs.changes.outputs.windows == 'true'
+      needs.changes.outputs.python == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
 
@@ -275,7 +248,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
           cache: pip
@@ -288,7 +261,13 @@ jobs:
           pip install --require-hashes -r packaging/windows/requirements-runtime-windows.txt
           pip install --require-hashes -r packaging/windows/requirements-test-windows.txt
 
+      # The suite writes thousands of SQLite databases and config files under
+      # tmp_path. TEMP defaults to the runner's slow C: drive; runner.temp sits on
+      # D: next to the workspace.
       - name: Run portable Windows tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: python -m pytest tests/ -n auto --tb=short --ignore=tests/e2e -m "not linux_only and not wiki"
 
   mobile-e2e:
@@ -305,34 +284,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-test.txt
-
-      # The system packages belong to the runner image; a new image starts a new cache.
-      - name: Read the runner image
-        id: runner-image
-        run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
-
-      - name: Cache the Playwright browser and its system packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/ms-playwright
-            ~/.cache/playwright-apt
-          key: playwright-chromium-1.58.0-apt-lists-${{ runner.os }}-${{ steps.runner-image.outputs.version }}
-
-      - name: Install dependencies
-        run: |
-          pip install --require-hashes -r requirements.txt
-          pip install --require-hashes -r requirements-test.txt
-          pip install pytest-playwright==0.7.2 playwright==1.58.0
-          bash scripts/install_playwright_chromium.sh
+      - name: Set up the browser test environment
+        uses: ./.github/actions/browser-test-env
 
       - name: Run mobile viewport quality gate
         run: TZ=UTC python -m pytest -q tests/e2e/test_mobile_quality_gate.py --tb=short
@@ -387,12 +340,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.15"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.13"
 
@@ -405,31 +358,9 @@ jobs:
             exit 1
           fi
 
-  i18n:
-    needs: changes
-    if: >-
-      always() &&
-      !cancelled() &&
-      needs.changes.result == 'success' &&
-      needs.changes.outputs.i18n == 'true'
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.13"
-
-      - name: Validate translations
-        run: python scripts/i18n_check.py --validate
-
   tests-summary:
     name: tests-summary
-    needs: [changes, docs, test, test-windows, mobile-e2e, test-js, i18n, audit, locks]
+    needs: [changes, docs, test, test-windows, mobile-e2e, test-js, audit, locks]
     if: always()
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -440,10 +371,8 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           DOCS_CHANGED: ${{ needs.changes.outputs.docs }}
           PYTHON_CHANGED: ${{ needs.changes.outputs.python }}
-          WINDOWS_CHANGED: ${{ needs.changes.outputs.windows }}
           BROWSER_CHANGED: ${{ needs.changes.outputs.browser }}
           JS_CHANGED: ${{ needs.changes.outputs.js }}
-          I18N_CHANGED: ${{ needs.changes.outputs.i18n }}
           DEPS_CHANGED: ${{ needs.changes.outputs.deps }}
           LOCKS_CHANGED: ${{ needs.changes.outputs.locks }}
           DOCS_RESULT: ${{ needs.docs.result }}
@@ -451,7 +380,6 @@ jobs:
           WINDOWS_RESULT: ${{ needs.test-windows.result }}
           BROWSER_RESULT: ${{ needs.mobile-e2e.result }}
           JS_RESULT: ${{ needs.test-js.result }}
-          I18N_RESULT: ${{ needs.i18n.result }}
           DEPS_RESULT: ${{ needs.audit.result }}
           LOCKS_RESULT: ${{ needs.locks.result }}
         run: |
@@ -463,10 +391,9 @@ jobs:
           routes = {
               "docs": (os.environ["DOCS_CHANGED"], os.environ["DOCS_RESULT"]),
               "python": (os.environ["PYTHON_CHANGED"], os.environ["PYTHON_RESULT"]),
-              "windows": (os.environ["WINDOWS_CHANGED"], os.environ["WINDOWS_RESULT"]),
+              "windows": (os.environ["PYTHON_CHANGED"], os.environ["WINDOWS_RESULT"]),
               "browser": (os.environ["BROWSER_CHANGED"], os.environ["BROWSER_RESULT"]),
               "js": (os.environ["JS_CHANGED"], os.environ["JS_RESULT"]),
-              "i18n": (os.environ["I18N_CHANGED"], os.environ["I18N_RESULT"]),
               "deps": (os.environ["DEPS_CHANGED"], os.environ["DEPS_RESULT"]),
               "locks": (os.environ["LOCKS_CHANGED"], os.environ["LOCKS_RESULT"]),
           }

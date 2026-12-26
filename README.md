@@ -47,10 +47,10 @@ docker run -d --name docsight-demo -p 8765:8765 -e DEMO_MODE=true ghcr.io/itsdnn
 Connect your own modem or router:
 
 ```bash
-docker run -d --name docsight --restart unless-stopped -p 8765:8765 -v docsight_data:/data ghcr.io/itsdnns/docsight:stable
+docker run -d --name docsight --restart unless-stopped --cap-add NET_RAW -p 8765:8765 -v docsight_data:/data -v docsight_backup:/backup ghcr.io/itsdnns/docsight:stable
 ```
 
-Open `http://localhost:8765` and follow the setup. It asks for your connection type, finds the modem on request and tests the connection. Configuration and history stay in the `docsight_data` volume. `stable` follows releases; `latest` follows the `main` branch.
+Open `http://localhost:8765`. DOCSight first asks you to set an admin password; this works within 15 minutes after DOCSight starts, so restart it if you open it later. The setup then asks for your connection type, finds the modem on request and tests the connection. Configuration and history stay in the `docsight_data` volume, and automatic backups are stored in `docsight_backup` (`/backup`). `stable` follows releases; `latest` follows the `main` branch.
 
 [Installation guide](https://github.com/itsDNNS/docsight/wiki/Installation) · [Docker Compose](docker-compose.yml) · [Windows quick start](https://github.com/itsDNNS/docsight/wiki/Windows-Quick-Start) · [Windows Desktop Preview](https://github.com/itsDNNS/docsight/wiki/Windows-Desktop-Preview) · [Running without Docker](https://github.com/itsDNNS/docsight/wiki/Running-without-Docker)
 
@@ -103,8 +103,8 @@ The code is [MIT-licensed](LICENSE). The DOCSight name and logo are covered by t
 
 This checkout is also being used for a user-specific investigation of the Hungarian ONE Compal CH7465ONE (`CH7465ONE-NCIP-6.15.20.5-3-SH`). This work is not an upstream firmware-support or compatibility claim. Its objective is to correlate the modem's internal Network Log with DOCSight monitoring of intermittent internet outages while preserving the standard CH7465 authentication path and avoiding simultaneous modem administration sessions.
 
-**Current status (2026-10-20):** Phases 1–4 are documented in [`docs/PROJECT_LOG.md`](docs/PROJECT_LOG.md). The approved read-only capture confirmed the Network Log request as `POST /xml/getter.xml` with `fun=13`, returning XML records with `prior`, `text`, `time`, and `t`. Timestamp timezone and `t` semantics remain unresolved. The architecture audit recommends a community driver override plus minimal upstream core support so retrieval can reuse the active authenticated driver session and persist events idempotently. No implementation changes have been made.
+**Current status (2026-10-20):** Phases 1–4 are documented in [`investigation/PROJECT_LOG.md`](investigation/PROJECT_LOG.md). The approved read-only capture confirmed the Network Log request as `POST /xml/getter.xml` with `fun=13`, returning XML records with `prior`, `text`, `time`, and `t`. Timestamp timezone and `t` semantics remain unresolved. The architecture audit recommends a community driver override plus minimal upstream core support so retrieval can reuse the active authenticated driver session and persist events idempotently. No implementation changes have been made.
 
 **Step 2 completed (2026-10-20):** Local Git remotes are configured with `origin` pointing to [lukumaki/docsight](https://github.com/lukumaki/docsight) and `upstream` pointing to [itsDNNS/docsight](https://github.com/itsDNNS/docsight). The current `main` branch tracks `upstream/main`. No fetch was performed, and no application implementation changes have been made. See the project log for the audit history and verification record.
 
-For ongoing findings and the distinction between verified facts, user-confirmed captures, proposals, and unresolved questions, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Follow [`AGENTS.md`](AGENTS.md) for project-specific safety and documentation rules.
+For ongoing findings and the distinction between verified facts, user-confirmed captures, proposals, and unresolved questions, see [`investigation/ARCHITECTURE.md`](investigation/ARCHITECTURE.md). Follow [`AGENTS.md`](AGENTS.md) for project-specific safety and documentation rules.

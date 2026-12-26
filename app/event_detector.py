@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
-import math
 import threading
+from collections import Counter
 
 from app.analyzer import _get_snr_thresholds as _snr_thresholds
 
-from .docsis_utils import channel_type_label as _shared_channel_type_label, qam_rank as _qam_rank
+from .channel_selector import channel_selector
+from .docsis_utils import CHANNEL_HEALTH_RANK, SUMMARY_HEALTH_RANK, channel_type_label, qam_rank as _qam_rank, to_float
+from .error_counters import aggregate_error_counters, to_counter
 from .types import AnalysisResult, EventDict
 from .tz import utc_now
 
@@ -54,22 +56,64 @@ def _normalize_channel_id(value):
     return ("float", f)
 
 
-def _coerce_float(value):
-    """Coerce a value to float; return None if not convertible or non-finite."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(f):
-        return None
-    return f
+def _rated_values(analysis):
+    """Count the power and SNR/MER readings the analyzer could rate."""
+    keys = {"ds_channels": ("power", "snr"), "us_channels": ("power",)}
+    return sum(ch.get(key) is not None for lane, names in keys.items() for ch in analysis.get(lane, []) for key in names)
 
 
-def _channel_type_label(direction: str, channel: dict, fallback: dict | None = None) -> str:
-    """Return a concise DOCSIS channel type label for event details."""
-    return _shared_channel_type_label(direction, channel, fallback)  # type: ignore[arg-type]
+_DIRECTIONS = (("DS", "downstream", "ds"), ("US", "upstream", "us"))
+
+
+def _channel_map(analysis, prefix):
+    """Map the ``<prefix>_channels`` of an analysis by normalized channel ID, skipping missing IDs."""
+    mapped = {}
+    for ch in analysis.get(f"{prefix}_channels", []):
+        key = _normalize_channel_id(ch.get("channel_id"))
+        if key is not None:
+            mapped[key] = ch
+    return mapped
+
+
+def _same_coverage(cur_analysis, prev_analysis, prefix, key, convert):
+    """Whether both snapshots report ``key`` on the same channel rows, counted per channel selector.
+
+    Summary totals and averages are only comparable over the same rows, so a poll whose coverage
+    changed raises no power or error delta.
+    """
+    prev, cur = (
+        Counter(channel_selector(ch) for ch in analysis.get(f"{prefix}_channels", []) if convert(ch.get(key)) is not None)
+        for analysis in (prev_analysis, cur_analysis)
+    )
+    return prev == cur
+
+
+def _ds_snr_pairs(cur_analysis, prev_analysis):
+    """Yield ``(cur_ch, prev_ch, prev_snr, cur_snr)`` for downstream channels with SNR in both snapshots."""
+    prev_channels = _channel_map(prev_analysis, "ds")
+    for cur_ch in cur_analysis.get("ds_channels", []):
+        prev_ch = prev_channels.get(_normalize_channel_id(cur_ch.get("channel_id")))
+        if not prev_ch:
+            continue
+        prev_snr = to_float(prev_ch.get("snr"))
+        cur_snr = to_float(cur_ch.get("snr"))
+        if prev_snr is not None and cur_snr is not None:
+            yield cur_ch, prev_ch, prev_snr, cur_snr
+
+
+def _snr_entry(cur_ch, prev_ch, prev_snr, cur_snr):
+    """Affected-channel fields shared by both SNR event variants."""
+    delta = round(cur_snr - prev_snr, 1)
+    return {
+        "channel": cur_ch.get("channel_id"),
+        "frequency": cur_ch.get("frequency") or prev_ch.get("frequency") or "",
+        "docsis_version": cur_ch.get("docsis_version") or prev_ch.get("docsis_version") or "",
+        "channel_type": channel_type_label("DS", cur_ch, prev_ch),
+        "modulation": cur_ch.get("modulation") or prev_ch.get("modulation") or "",
+        "prev": prev_snr,
+        "current": cur_snr,
+        "delta": 0.0 if delta == -0.0 else delta,
+    }
 
 
 class EventDetector:
@@ -81,6 +125,7 @@ class EventDetector:
         self._lock = threading.Lock()
         self._hysteresis = max(0, int(hysteresis or 0))
         self._confirmed_health = None
+        self._confirmed_rated = 0
         self._pending_health = None
         self._pending_count = 0
         self.seed(baseline)
@@ -91,11 +136,19 @@ class EventDetector:
             return
         if snapshot_id is None:
             snapshot_id = analysis.get("snapshot_id")
+        # Older releases stored totals with other counter rules; recount them from the stored channels.
+        counters = aggregate_error_counters(analysis.get("ds_channels", []))
+        analysis = {**analysis, "summary": {
+            **analysis.get("summary", {}),
+            "ds_correctable_errors": counters.raw_correctable,
+            "ds_uncorrectable_errors": counters.raw_uncorrectable,
+        }}
         with self._lock:
             self._prev = analysis
             self._prev_snapshot_id = snapshot_id
             if self._hysteresis >= 2:
                 self._confirmed_health = analysis.get("summary", {}).get("health", "good")
+                self._confirmed_rated = _rated_values(analysis)
             self._pending_health = None
             self._pending_count = 0
 
@@ -120,12 +173,18 @@ class EventDetector:
         Called after each poll. On first call (no previous), stores baseline
         and returns empty list.
         """
+        ts = utc_now()
+        events = []
         with self._lock:
             prev = self._prev
             prev_snapshot_id = self._prev_snapshot_id
             self._prev = analysis
             self._prev_snapshot_id = snapshot_id
-        ts = utc_now()
+            if prev is not None:
+                self._check_health(
+                    events, ts, analysis.get("summary", {}), prev.get("summary", {}),
+                    _rated_values(analysis), _rated_values(prev),
+                )
 
         if prev is None:
             # First poll: generate baseline event
@@ -140,29 +199,18 @@ class EventDetector:
             self._annotate_event_details(events, snapshot_id, prev_snapshot_id)
             return events
 
-        events = []
-        cur_s = analysis.get("summary", {})
-        prev_s = prev.get("summary", {})
-
-        # Health change
-        self._check_health(events, ts, cur_s, prev_s)
-        # Power change
-        self._check_power(events, ts, cur_s, prev_s)
-        # SNR change
+        self._check_power(events, ts, analysis, prev)
         self._check_snr(events, ts, analysis, prev)
-        # Channel count change
         self._check_channels(events, ts, analysis, prev)
-        # Modulation change
         self._check_modulation(events, ts, analysis, prev)
         # Restart detection (before errors — restart causes negative delta)
         self._check_restart(events, ts, analysis, prev)
-        # Error spike
-        self._check_errors(events, ts, cur_s, prev_s)
+        self._check_errors(events, ts, analysis, prev)
 
         self._annotate_event_details(events, snapshot_id, prev_snapshot_id)
         return events
 
-    def _check_health(self, events, ts, cur, prev):
+    def _check_health(self, events, ts, cur, prev, rated, prev_rated):
         cur_health = cur.get("health", "good")
 
         if self._hysteresis < 2:
@@ -170,17 +218,19 @@ class EventDetector:
             prev_health = prev.get("health", "good")
             if cur_health == prev_health:
                 return
-            self._emit_health_event(events, ts, prev_health, cur_health)
+            self._emit_health_event(events, ts, prev_health, cur_health, rated < prev_rated)
             return
 
         # Hysteresis mode: require N consecutive polls before confirming
         if self._confirmed_health is None:
             self._confirmed_health = prev.get("health", "good")
+            self._confirmed_rated = prev_rated
 
         confirmed = self._confirmed_health
 
         if cur_health == confirmed:
             # Back to confirmed state, reset pending
+            self._confirmed_rated = rated
             self._pending_health = None
             self._pending_count = 0
             return
@@ -194,20 +244,23 @@ class EventDetector:
 
         if self._pending_count >= self._hysteresis:
             # Transition confirmed
-            self._emit_health_event(events, ts, confirmed, cur_health)
+            self._emit_health_event(events, ts, confirmed, cur_health, rated < self._confirmed_rated)
             self._confirmed_health = cur_health
+            self._confirmed_rated = rated
             self._pending_health = None
             self._pending_count = 0
 
     @staticmethod
-    def _emit_health_event(events, ts, prev_health, cur_health):
-        health_order = {"good": 0, "tolerated": 1, "marginal": 2, "critical": 3}
-        cur_level = health_order.get(cur_health, 0)
-        prev_level = health_order.get(prev_health, 0)
+    def _emit_health_event(events, ts, prev_health, cur_health, readings_lost=False):
+        cur_level = SUMMARY_HEALTH_RANK.get(cur_health, 0)
+        prev_level = SUMMARY_HEALTH_RANK.get(prev_health, 0)
 
         if cur_level > prev_level:
             severity = "critical" if cur_health == "critical" else "warning"
             message = f"Health changed from {prev_health} to {cur_health}"
+        elif readings_lost:
+            # Fewer rated readings than the state being left: an improvement is not a confirmed recovery.
+            return
         else:
             severity = "info"
             message = f"Health recovered from {prev_health} to {cur_health}"
@@ -220,47 +273,34 @@ class EventDetector:
             "details": {"prev": prev_health, "current": cur_health},
         })
 
-    def _check_power(self, events, ts, cur, prev):
-        # Downstream power avg shift
-        ds_cur = _coerce_float(cur.get("ds_power_avg"))
-        ds_prev = _coerce_float(prev.get("ds_power_avg"))
-        if ds_cur is not None and ds_prev is not None and abs(ds_cur - ds_prev) > POWER_SHIFT_THRESHOLD:
-            events.append({
-                "timestamp": ts,
-                "severity": "warning",
-                "event_type": "power_change",
-                "message": f"DS power avg shifted from {ds_prev} to {ds_cur} dBmV",
-                "details": {
-                    "direction": "downstream",
-                    "prev": ds_prev,
-                    "current": ds_cur,
-                    "threshold_delta": POWER_SHIFT_THRESHOLD,
-                },
-            })
-
-        # Upstream power avg shift
-        us_cur = _coerce_float(cur.get("us_power_avg"))
-        us_prev = _coerce_float(prev.get("us_power_avg"))
-        if us_cur is not None and us_prev is not None and abs(us_cur - us_prev) > POWER_SHIFT_THRESHOLD:
-            events.append({
-                "timestamp": ts,
-                "severity": "warning",
-                "event_type": "power_change",
-                "message": f"US power avg shifted from {us_prev} to {us_cur} dBmV",
-                "details": {
-                    "direction": "upstream",
-                    "prev": us_prev,
-                    "current": us_cur,
-                    "threshold_delta": POWER_SHIFT_THRESHOLD,
-                },
-            })
+    def _check_power(self, events, ts, cur_analysis, prev_analysis):
+        cur = cur_analysis.get("summary", {})
+        prev = prev_analysis.get("summary", {})
+        for label, direction, prefix in _DIRECTIONS:
+            if not _same_coverage(cur_analysis, prev_analysis, prefix, "power", to_float):
+                continue
+            power_cur = to_float(cur.get(f"{prefix}_power_avg"))
+            power_prev = to_float(prev.get(f"{prefix}_power_avg"))
+            if power_cur is not None and power_prev is not None and abs(power_cur - power_prev) > POWER_SHIFT_THRESHOLD:
+                events.append({
+                    "timestamp": ts,
+                    "severity": "warning",
+                    "event_type": "power_change",
+                    "message": f"{label} power avg shifted from {power_prev} to {power_cur} dBmV",
+                    "details": {
+                        "direction": direction,
+                        "prev": power_prev,
+                        "current": power_cur,
+                        "threshold_delta": POWER_SHIFT_THRESHOLD,
+                    },
+                })
 
     def _check_snr(self, events, ts, cur_analysis, prev_analysis):
         cur = cur_analysis.get("summary", {})
         prev = prev_analysis.get("summary", {})
-        snr_cur = _coerce_float(cur.get("ds_snr_min"))
-        snr_prev = _coerce_float(prev.get("ds_snr_min"))
-        if snr_cur is None or snr_prev is None or snr_cur == snr_prev:
+        snr_cur = to_float(cur.get("ds_snr_min"))
+        snr_prev = to_float(prev.get("ds_snr_min"))
+        if snr_cur is None or snr_prev is None:
             return
 
         health_affected = self._snr_affected_channels_by_health(cur_analysis, prev_analysis)
@@ -269,7 +309,7 @@ class EventDetector:
                 return
             worst = max(
                 health_affected,
-                key=lambda channel: {"good": 0, "tolerated": 1, "warning": 2, "critical": 3}.get(channel.get("current_health"), 0),
+                key=lambda channel: CHANNEL_HEALTH_RANK.get(channel.get("current_health"), 0),
             )
             current_health = worst.get("current_health", "warning")
             severity = "critical" if current_health == "critical" else "warning"
@@ -285,6 +325,8 @@ class EventDetector:
                     "affected_channels": health_affected,
                 },
             })
+            return
+        if snr_cur == snr_prev:
             return
 
         st = _snr_thresholds()
@@ -332,27 +374,10 @@ class EventDetector:
     @staticmethod
     def _snr_affected_channels_by_health(cur_analysis, prev_analysis):
         """Return analyzer health degradations, or ``None`` for legacy data."""
-        health_rank = {"missing": -1, "good": 0, "tolerated": 1, "warning": 2, "critical": 3}
         analyzer_families = {"sc_qam", "ofdm"}
-        prev_channels = {}
-        for ch in prev_analysis.get("ds_channels", []):
-            key = _normalize_channel_id(ch.get("channel_id"))
-            if key is not None:
-                prev_channels[key] = ch
-
         affected = []
         found_comparable = False
-        for cur_ch in cur_analysis.get("ds_channels", []):
-            key = _normalize_channel_id(cur_ch.get("channel_id"))
-            if key is None:
-                continue
-            prev_ch = prev_channels.get(key)
-            if not prev_ch:
-                continue
-            prev_snr = _coerce_float(prev_ch.get("snr"))
-            cur_snr = _coerce_float(cur_ch.get("snr"))
-            if prev_snr is None or cur_snr is None:
-                continue
+        for cur_ch, prev_ch, prev_snr, cur_snr in _ds_snr_pairs(cur_analysis, prev_analysis):
             found_comparable = True
             prev_health = prev_ch.get("snr_health")
             cur_health = cur_ch.get("snr_health")
@@ -362,25 +387,17 @@ class EventDetector:
                 cur_health = "good"
             if not prev_health or not cur_health:
                 return None
-            if health_rank.get(cur_health, 0) <= health_rank.get(prev_health, 0):
+            if CHANNEL_HEALTH_RANK.get(cur_health, 0) <= CHANNEL_HEALTH_RANK.get(prev_health, 0):
                 continue
-            if health_rank.get(cur_health, 0) <= health_rank.get("good", 0):
+            if CHANNEL_HEALTH_RANK.get(cur_health, 0) <= CHANNEL_HEALTH_RANK["good"]:
                 continue
-            delta = round(cur_snr - prev_snr, 1)
             affected.append({
-                "channel": cur_ch.get("channel_id"),
-                "frequency": cur_ch.get("frequency") or prev_ch.get("frequency") or "",
-                "docsis_version": cur_ch.get("docsis_version") or prev_ch.get("docsis_version") or "",
-                "channel_type": _channel_type_label("DS", cur_ch, prev_ch),
-                "modulation": cur_ch.get("modulation") or prev_ch.get("modulation") or "",
-                "prev": prev_snr,
-                "current": cur_snr,
-                "delta": 0.0 if delta == -0.0 else delta,
+                **_snr_entry(cur_ch, prev_ch, prev_snr, cur_snr),
                 "prev_health": prev_health,
                 "current_health": cur_health,
                 "threshold": cur_health,
             })
-        affected.sort(key=lambda ch: ({"critical": 0, "warning": 1, "tolerated": 2}.get(ch.get("current_health"), 3), ch.get("current") is None, ch.get("current") or 0, str(ch.get("channel"))))
+        affected.sort(key=lambda ch: (-CHANNEL_HEALTH_RANK.get(ch.get("current_health"), 0), ch.get("current") is None, ch.get("current") or 0, str(ch.get("channel"))))
         return affected if found_comparable else None
 
     @staticmethod
@@ -391,50 +408,18 @@ class EventDetector:
         to most severe. Each returned channel is tagged with the most severe
         label it crossed.
         """
-        prev_channels = {}
-        for ch in prev_analysis.get("ds_channels", []):
-            key = _normalize_channel_id(ch.get("channel_id"))
-            if key is None:
-                continue
-            prev_channels[key] = ch
-
         affected = []
-        for cur_ch in cur_analysis.get("ds_channels", []):
-            ch_id = cur_ch.get("channel_id")
-            key = _normalize_channel_id(ch_id)
-            if key is None:
-                continue
-            prev_ch = prev_channels.get(key)
-            if not prev_ch:
-                continue
-
-            prev_snr = _coerce_float(prev_ch.get("snr"))
-            cur_snr = _coerce_float(cur_ch.get("snr"))
-            if prev_snr is None or cur_snr is None:
-                continue
-
+        for cur_ch, prev_ch, prev_snr, cur_snr in _ds_snr_pairs(cur_analysis, prev_analysis):
             crossed = None
             for label, value in thresholds:
-                t = _coerce_float(value)
+                t = to_float(value)
                 if t is None:
                     continue
                 if cur_snr < t <= prev_snr:
                     crossed = label  # ordered least → most severe; last wins
             if crossed is None:
                 continue
-
-            delta = round(cur_snr - prev_snr, 1)
-            affected.append({
-                "channel": ch_id,
-                "frequency": cur_ch.get("frequency") or prev_ch.get("frequency") or "",
-                "docsis_version": cur_ch.get("docsis_version") or prev_ch.get("docsis_version") or "",
-                "channel_type": _channel_type_label("DS", cur_ch, prev_ch),
-                "modulation": cur_ch.get("modulation") or prev_ch.get("modulation") or "",
-                "prev": prev_snr,
-                "current": cur_snr,
-                "delta": 0.0 if delta == -0.0 else delta,
-                "threshold": crossed,
-            })
+            affected.append({**_snr_entry(cur_ch, prev_ch, prev_snr, cur_snr), "threshold": crossed})
 
         affected.sort(key=lambda ch: (ch["current"], str(ch["channel"])))
         return affected
@@ -442,82 +427,68 @@ class EventDetector:
     def _check_channels(self, events, ts, cur_analysis, prev_analysis):
         cur = cur_analysis.get("summary", {})
         prev = prev_analysis.get("summary", {})
-        ds_cur = cur.get("ds_total", 0)
-        ds_prev = prev.get("ds_total", 0)
-        us_cur = cur.get("us_total", 0)
-        us_prev = prev.get("us_total", 0)
 
-        def channel_map(analysis, source):
-            mapped = {}
-            for ch in analysis.get(source, []):
-                key = _normalize_channel_id(ch.get("channel_id"))
-                if key is not None:
-                    mapped[key] = ch
-            return mapped
-
-        def channel_detail(ch, direction):
+        def channel_detail(ch, label):
             detail = {
                 "channel": ch.get("channel_id"),
                 "frequency": ch.get("frequency") or "",
                 "docsis_version": ch.get("docsis_version") or "",
-                "channel_type": _channel_type_label(direction, ch),
+                "channel_type": channel_type_label(label, ch),
                 "modulation": ch.get("modulation") or "",
             }
             return {k: v for k, v in detail.items() if v not in (None, "")}
 
-        def changed_channels(direction, source):
-            cur_map = channel_map(cur_analysis, source)
-            prev_map = channel_map(prev_analysis, source)
-            lost = [channel_detail(prev_map[key], direction) for key in set(prev_map) - set(cur_map)]
-            added = [channel_detail(cur_map[key], direction) for key in set(cur_map) - set(prev_map)]
+        for label, direction, prefix in _DIRECTIONS:
+            count_cur = cur.get(f"{prefix}_total", 0)
+            count_prev = prev.get(f"{prefix}_total", 0)
+            cur_map = _channel_map(cur_analysis, prefix)
+            prev_map = _channel_map(prev_analysis, prefix)
+            lost = [channel_detail(prev_map[key], label) for key in set(prev_map) - set(cur_map)]
+            added = [channel_detail(cur_map[key], label) for key in set(cur_map) - set(prev_map)]
+            if count_cur == count_prev and not lost and not added:
+                continue
             lost.sort(key=lambda ch: str(ch.get("channel", "")))
             added.sort(key=lambda ch: str(ch.get("channel", "")))
-            return lost, added
-
-        if ds_cur != ds_prev:
-            lost, added = changed_channels("DS", "ds_channels")
-            is_loss = ds_cur < ds_prev
-            details = {"direction": "downstream", "prev": ds_prev, "current": ds_cur, "change": "loss" if is_loss else "gain"}
+            if count_cur == count_prev:
+                change = "swap"
+                message = f"{label} channels changed ({len(lost)} lost, {len(added)} added, {count_cur} total)"
+            else:
+                change = "loss" if count_cur < count_prev else "gain"
+                message = f"{label} channel count changed from {count_prev} to {count_cur}"
+            details = {"direction": direction, "prev": count_prev, "current": count_cur, "change": change}
             if lost:
                 details["lost_channels"] = lost
             if added:
                 details["added_channels"] = added
             events.append({
                 "timestamp": ts,
-                "severity": "warning" if is_loss else "info",
+                "severity": "warning" if change == "loss" or (change == "swap" and lost) else "info",
                 "event_type": "channel_change",
-                "message": f"DS channel count changed from {ds_prev} to {ds_cur}",
-                "details": details,
-            })
-        if us_cur != us_prev:
-            lost, added = changed_channels("US", "us_channels")
-            is_loss = us_cur < us_prev
-            details = {"direction": "upstream", "prev": us_prev, "current": us_cur, "change": "loss" if is_loss else "gain"}
-            if lost:
-                details["lost_channels"] = lost
-            if added:
-                details["added_channels"] = added
-            events.append({
-                "timestamp": ts,
-                "severity": "warning" if is_loss else "info",
-                "event_type": "channel_change",
-                "message": f"US channel count changed from {us_prev} to {us_cur}",
+                "message": message,
                 "details": details,
             })
 
     def _check_modulation(self, events, ts, cur_analysis, prev_analysis):
-        def channel_map(analysis, direction):
-            source = "ds_channels" if direction == "DS" else "us_channels"
-            mapped = {}
-            for ch in analysis.get(source, []):
-                key = _normalize_channel_id(ch.get("channel_id"))
-                if key is not None:
-                    mapped[key] = ch
-            return mapped
+        def effective_modulation(ch):
+            return ch.get("profile_modulation") or ch.get("modulation", "")
+
+        def routine_profile_change(cur_ch, prev_ch):
+            """OFDM/OFDMA profiles adapt all the time; only a change of their rated health is an event.
+
+            A profile on one side only cannot be ranked against the channel type on the other.
+            """
+            profiles = (cur_ch.get("profile_modulation"), prev_ch.get("profile_modulation"))
+            if not any(profiles):
+                return False
+            if not all(profiles):
+                return True
+            prev_health = prev_ch.get("modulation_health")
+            cur_health = cur_ch.get("modulation_health")
+            return not prev_health or not cur_health or prev_health == cur_health
 
         def change_entry(direction, cur_ch, prev_ch):
-            cur_mod = cur_ch.get("modulation", "")
-            prev_mod = prev_ch.get("modulation", "")
+            cur_mod = effective_modulation(cur_ch)
+            prev_mod = effective_modulation(prev_ch)
             cur_rank = _qam_rank(cur_mod)
             prev_rank = _qam_rank(prev_mod)
             docsis_version = cur_ch.get("docsis_version") or prev_ch.get("docsis_version") or ""
@@ -538,7 +509,7 @@ class EventDetector:
                 entry["prev_modulation_health"] = prev_health
             if cur_health:
                 entry["current_modulation_health"] = cur_health
-            channel_type = _channel_type_label(direction, cur_ch, prev_ch)
+            channel_type = channel_type_label(direction, cur_ch, prev_ch)
             if channel_type:
                 entry["channel_type"] = channel_type
             frequency = cur_ch.get("frequency") or prev_ch.get("frequency") or ""
@@ -546,40 +517,35 @@ class EventDetector:
                 entry["frequency"] = frequency
             return entry
 
-        cur_ds = channel_map(cur_analysis, "DS")
-        prev_ds = channel_map(prev_analysis, "DS")
-        cur_us = channel_map(cur_analysis, "US")
-        prev_us = channel_map(prev_analysis, "US")
-
         downgrades = []
         upgrades = []
-        for key in set(cur_ds) & set(prev_ds):
-            if cur_ds[key].get("modulation", "") != prev_ds[key].get("modulation", ""):
-                entry = change_entry("DS", cur_ds[key], prev_ds[key])
-                if entry["current_rank"] < entry["prev_rank"]:
-                    downgrades.append(entry)
-                else:
-                    upgrades.append(entry)
-        for key in set(cur_us) & set(prev_us):
-            if cur_us[key].get("modulation", "") != prev_us[key].get("modulation", ""):
-                entry = change_entry("US", cur_us[key], prev_us[key])
-                if entry["current_rank"] < entry["prev_rank"]:
-                    downgrades.append(entry)
-                else:
-                    upgrades.append(entry)
+        for label, _, prefix in _DIRECTIONS:
+            cur_map = _channel_map(cur_analysis, prefix)
+            prev_map = _channel_map(prev_analysis, prefix)
+            for key, cur_ch in cur_map.items():
+                prev_ch = prev_map.get(key)
+                if (
+                    prev_ch is not None
+                    and effective_modulation(cur_ch) != effective_modulation(prev_ch)
+                    and not routine_profile_change(cur_ch, prev_ch)
+                ):
+                    entry = change_entry(label, cur_ch, prev_ch)
+                    if entry["current_rank"] < entry["prev_rank"]:
+                        downgrades.append(entry)
+                    elif entry["current_rank"] > entry["prev_rank"]:
+                        upgrades.append(entry)
 
         if downgrades:
-            health_rank = {"good": 0, "tolerated": 1, "warning": 2, "critical": 3}
             max_drop = max(d["rank_drop"] for d in downgrades)
             current_health_ranks = [
-                health_rank.get(d.get("current_modulation_health"), 0)
+                CHANNEL_HEALTH_RANK.get(d.get("current_modulation_health"), 0)
                 for d in downgrades
                 if d.get("current_modulation_health")
             ]
             max_current_health = max(current_health_ranks, default=0)
             severity = (
                 "critical"
-                if max_current_health >= health_rank["critical"] or (not current_health_ranks and max_drop >= QAM_CRITICAL_DROP)
+                if max_current_health >= CHANNEL_HEALTH_RANK["critical"] or (not current_health_ranks and max_drop >= QAM_CRITICAL_DROP)
                 else "warning"
             )
             events.append({
@@ -602,8 +568,12 @@ class EventDetector:
                 "details": {"changes": upgrades, "direction": "upgrade"},
             })
 
-    def _check_errors(self, events, ts, cur, prev):
+    def _check_errors(self, events, ts, cur_analysis, prev_analysis):
+        cur = cur_analysis.get("summary", {})
+        prev = prev_analysis.get("summary", {})
         if cur.get("errors_supported") is False or prev.get("errors_supported") is False:
+            return
+        if not _same_coverage(cur_analysis, prev_analysis, "ds", "uncorrectable_errors", to_counter):
             return
         uncorr_cur = cur.get("ds_uncorrectable_errors", 0)
         uncorr_prev = prev.get("ds_uncorrectable_errors", 0)
@@ -637,8 +607,8 @@ class EventDetector:
 
     def _check_restart(self, events, ts, cur, prev):
         """Detect modem restart via per-channel error counter reset."""
-        prev_channels = {ch["channel_id"]: ch for ch in prev.get("ds_channels", [])}
-        cur_channels = {ch["channel_id"]: ch for ch in cur.get("ds_channels", [])}
+        prev_channels = _channel_map(prev, "ds")
+        cur_channels = _channel_map(cur, "ds")
 
         overlap_ids = set(prev_channels.keys()) & set(cur_channels.keys())
 
@@ -659,10 +629,10 @@ class EventDetector:
         for ch_id in overlap_ids:
             p = prev_channels[ch_id]
             c = cur_channels[ch_id]
-            p_corr = p.get("correctable_errors")
-            p_uncorr = p.get("uncorrectable_errors")
-            c_corr = c.get("correctable_errors")
-            c_uncorr = c.get("uncorrectable_errors")
+            # Older snapshots may store a driver's counters as text.
+            p_corr, p_uncorr, c_corr, c_uncorr = (
+                to_counter(ch.get(key)) for ch in (p, c) for key in ("correctable_errors", "uncorrectable_errors")
+            )
 
             # Evaluate each counter family independently.
             # A channel is valid if at least one counter pair is comparable.

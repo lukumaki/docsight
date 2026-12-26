@@ -11,19 +11,18 @@ from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
-from flask import abort, send_file, url_for
+from flask import abort, current_app, request, send_file, url_for
 
 from .builtin_modules import BUILTIN_PYTHON_CONTRIBUTIONS
 from .module_registry import ManifestError, ModuleInfo
 from .path_safety import safe_manifest_ref, safe_manifest_subpath
 from .theme_catalog import canonical_theme_data
+from .web_auth import require_auth
 from .registration import (
     ModuleContribution,
     PlannedRule,
     RegistrationError,
     RegistrationPlan,
-    apply_module_i18n,
-    apply_plan,
     probe_blueprint,
 )
 
@@ -32,13 +31,36 @@ log = logging.getLogger("docsis.modules")
 
 _PROTECTED_ROUTES = {
     "/", "/login", "/logout", "/setup", "/settings", "/health", "/sw.js",
+    "/password-setup", "/desktop-runtime", "/glossary", "/static/manifest.json",
+    "/metrics", "/api/modules", "/api/themes",
 }
 _PROTECTED_API_PREFIXES = (
     "/api/config", "/api/data", "/api/tokens", "/api/demo",
     "/api/poll", "/api/status", "/api/history", "/api/events", "/api/trends",
     "/api/export", "/api/correlation", "/api/modules/", "/api/themes/",
+    "/api/doctor", "/api/notices", "/api/notifications", "/api/smart-capture",
+    "/api/setup", "/api/snapshots", "/api/collectors", "/api/connection",
+    "/api/channels", "/api/device", "/api/thresholds", "/api/gaming-score",
+    "/api/channel-history", "/api/channel-status", "/api/channel-compare",
+    "/api/fritzbox", "/api/test-modem", "/api/test-fritz", "/api/test-mqtt",
+    "/api/test-speedtest",
 )
 REQUIRED_THRESHOLD_SECTIONS = {"downstream_power", "upstream_power", "snr"}
+_PAIR = "a [min, max] pair of finite numbers, min <= max"
+_NUMBER = "a finite number"
+_POWER_ENTRY = dict.fromkeys(("good", "warning", "critical"), _PAIR)
+# Values the threshold readers use; "*" matches every modulation or channel
+# type entry. Every value may be omitted, the analyzer then uses its defaults.
+_THRESHOLD_SCHEMA = {
+    "downstream_power": {"*": _POWER_ENTRY},
+    "upstream_power": {"*": _POWER_ENTRY},
+    "snr": {"*": dict.fromkeys(("good_min", "warning_min", "critical_min"), _NUMBER)},
+    "errors": {
+        "spike_expiry_hours": _NUMBER,
+        "uncorrectable_pct": dict.fromkeys(("warning", "critical", "min_codewords"), _NUMBER),
+    },
+    "upstream_modulation": dict.fromkeys(("critical_max_qam", "warning_max_qam"), _NUMBER),
+}
 REQUIRED_THEME_SECTIONS = {"dark", "light"}
 
 
@@ -60,11 +82,6 @@ def resolve_module_i18n(i18n_dir: str) -> dict[str, dict[str, Any]]:
             raise ManifestError("Module translation catalog must be an object")
         catalogs[fname[:-5]] = data
     return catalogs
-
-
-def merge_module_i18n(module_id: str, i18n_dir: str) -> None:
-    """Compatibility adapter that resolves then applies one i18n contribution."""
-    apply_module_i18n(module_id, resolve_module_i18n(i18n_dir))
 
 
 def _load_symbol(spec: str, module_id: str):
@@ -104,6 +121,13 @@ def attach_builtin_python_contributions(mod: ModuleInfo) -> None:
         setattr(mod, attr_name, symbol)
 
 
+def _require_auth_unless_declared():
+    """Community routes without their own require_auth still need a sign-in."""
+    if not hasattr(current_app.view_functions.get(request.endpoint), "docsight_token_access"):
+        return require_auth(lambda: None)()
+    return None
+
+
 def resolve_module_routes(
     module_id: str,
     module_path: str,
@@ -132,12 +156,19 @@ def resolve_module_routes(
             sys.modules[mod_name] = mod
             spec.loader.exec_module(mod)
         except Exception as exc:
+            sys.modules.pop(mod_name, None)
             raise ManifestError("Routes contribution import failed") from exc
     blueprint = getattr(mod, "bp", None) or getattr(mod, "blueprint", None)
     if blueprint is None:
         raise ManifestError("Routes contribution does not export a Blueprint")
     planned = probe_blueprint(blueprint, source=f"module:{module_id}")
     if not builtin:
+        if planned.request_hooks:
+            raise RegistrationError(
+                f"Module {module_id} registers request hooks that would bypass sign-in: "
+                + ", ".join(planned.request_hooks)
+            )
+        blueprint.before_request(_require_auth_unless_declared)
         blocked = []
         for rule in planned.rules:
             path = rule.rule
@@ -165,24 +196,6 @@ def resolve_module_routes(
     return RegistrationPlan(blueprints=(planned,))
 
 
-def load_module_routes(
-    app,
-    module_id: str,
-    module_path: str,
-    routes_file: str,
-    *,
-    builtin: bool = False,
-) -> None:
-    """Compatibility adapter for registering one independently tested module."""
-    try:
-        plan = resolve_module_routes(module_id, module_path, routes_file, builtin=builtin)
-        apply_plan(app, plan)
-    except RegistrationError:
-        raise
-    except (ManifestError, OSError):
-        log.warning("Module '%s': routes contribution skipped", module_id)
-
-
 def _load_module_class(module_id: str, module_path: str, spec: str, kind: str):
     """Load a contributed class from a module-owned Python file."""
     if ":" not in spec:
@@ -194,7 +207,7 @@ def _load_module_class(module_id: str, module_path: str, spec: str, kind: str):
         log.warning("Module '%s': %s contribution file not found", module_id, kind)
         return None
     dir_name = os.path.basename(module_path)
-    mod_name = f"app.modules.{dir_name}.{kind}"
+    mod_name = f"community_modules.{dir_name}.{kind}"
     package_name = None
     if kind == "driver":
         # A fresh, real package preserves sibling imports without reusing classes
@@ -214,6 +227,7 @@ def _load_module_class(module_id: str, module_path: str, spec: str, kind: str):
         sys.modules[mod_name] = mod
         im_spec.loader.exec_module(mod)
     except Exception:
+        sys.modules.pop(mod_name, None)
         if package_name:
             for name in list(sys.modules):
                 if name == package_name or name.startswith(package_name + "."):
@@ -272,7 +286,8 @@ def plan_module_static(
     module_id: str, module_path: str, static_subdir: str
 ) -> RegistrationPlan:
     """Resolve a safe module-static mount without target mutation."""
-    static_dir = safe_manifest_subpath(module_path, static_subdir.rstrip("/"))
+    # The module root itself is never served: it holds the module's source code.
+    static_dir = safe_manifest_subpath(module_path, static_subdir.rstrip("/"), allow_equal=False)
     if not os.path.isdir(static_dir):
         return RegistrationPlan()
     static_root = os.path.realpath(static_dir)
@@ -296,11 +311,6 @@ def plan_module_static(
     ),))
 
 
-def setup_module_static(app, module_id: str, module_path: str, static_subdir: str) -> None:
-    """Compatibility adapter for mounting one independently tested module."""
-    apply_plan(app, plan_module_static(module_id, module_path, static_subdir))
-
-
 def setup_module_templates(
     module_id: str, module_path: str, contributes: dict[str, str]
 ) -> dict[str, str]:
@@ -319,17 +329,48 @@ def setup_module_templates(
     return resolved
 
 
+def _finite_number(value: object) -> bool:
+    # Compared without float conversion, so huge integers fail instead of overflowing.
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and abs(value) <= sys.float_info.max
+    )
+
+
+def _check_threshold(value: object, schema: object, path: str) -> None:
+    if isinstance(schema, dict):
+        if not isinstance(value, dict):
+            raise ManifestError(f"Threshold '{path}' must be an object")
+        for key, item in value.items():
+            nested = schema.get(key, schema.get("*"))
+            if nested is not None and not key.startswith("_"):
+                _check_threshold(item, nested, f"{path}.{key}")
+        return
+    if schema == _NUMBER:
+        valid = _finite_number(value)
+    else:
+        valid = (
+            isinstance(value, (list, tuple)) and len(value) == 2
+            and all(map(_finite_number, value)) and value[0] <= value[1]
+        )
+    if not valid:
+        raise ManifestError(f"Threshold '{path}' must be {schema}")
+
+
 def validate_thresholds(data: dict[str, object]) -> None:
     """Validate a threshold contribution."""
-    missing = REQUIRED_THRESHOLD_SECTIONS - set(data.keys())
+    if not isinstance(data, dict):
+        raise ManifestError("Threshold contribution must be an object")
+    missing = REQUIRED_THRESHOLD_SECTIONS - data.keys()
     if missing:
         raise ManifestError(f"Missing required threshold sections: {', '.join(sorted(missing))}")
+    for section, schema in _THRESHOLD_SCHEMA.items():
+        if section in data:
+            _check_threshold(data[section], schema, section)
     for section in REQUIRED_THRESHOLD_SECTIONS:
-        block = data[section]
-        if not isinstance(block, dict):
-            raise ManifestError(f"Threshold section '{section}' must be a dict")
-        if "_default" not in block:
-            raise ManifestError(f"Threshold section '{section}' missing '_default' key")
+        default = data[section].get("_default")
+        if not isinstance(default, str) or default.startswith("_"):
+            raise ManifestError(f"Threshold '{section}._default' must be an entry name without a leading '_'")
 
 
 def validate_theme(data: dict[str, object]) -> None:
@@ -367,7 +408,7 @@ def _read_json_contribution(
             data = json.load(handle)
         validator(data)
         return data
-    except (json.JSONDecodeError, OSError, ManifestError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError, ManifestError) as exc:
         raise ManifestError(f"{kind} contribution is invalid") from exc
 
 
@@ -390,7 +431,7 @@ def resolve_module_contribution(
         collector_class, publisher_class = mod.collector_class, mod.publisher_class
     static_subdir = contributes.get("static", "static/").rstrip("/")
     static_dir = _redacted_resolution(
-        "static", lambda: safe_manifest_subpath(mod.path, static_subdir)
+        "static", lambda: safe_manifest_subpath(mod.path, static_subdir, allow_equal=False)
     )
     if "i18n" in contributes:
         i18n_dir = _redacted_resolution(
@@ -454,8 +495,6 @@ def resolve_module_contribution(
             thresholds_data = _read_json_contribution(
                 mod.path, contributes["thresholds"], "thresholds", validate_thresholds
             )
-        else:
-            validate_thresholds(thresholds_data)
     else:
         thresholds_data = None
     if "theme" in contributes:
@@ -464,8 +503,6 @@ def resolve_module_contribution(
             theme_data = canonical_theme_data(_read_json_contribution(
                 mod.path, contributes["theme"], "theme", validate_theme
             ))
-        else:
-            validate_theme(theme_data)
     else:
         theme_data = None
     template_dir = os.path.join(mod.path, "templates")

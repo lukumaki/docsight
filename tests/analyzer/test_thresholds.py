@@ -1,7 +1,6 @@
 """Tests for analyzer threshold configuration and OFDMA handling."""
 
 import pytest
-from unittest.mock import patch
 from app import analyzer
 
 _TEST_THRESHOLDS = {
@@ -22,16 +21,13 @@ _TEST_THRESHOLDS = {
     "upstream_modulation": {"critical_max_qam": 4, "warning_max_qam": 16},
     "errors": {"uncorrectable_pct": {"warning": 1.0, "critical": 3.0}},
 }
-from app.analyzer import analyze, _parse_float, _parse_qam_order, _resolve_modulation, _channel_bitrate_mbps, _metric_healths
+from app.analyzer import analyze
 from tests.analyzer.factories import (
     make_data as _make_data,
     make_ds30 as _make_ds30,
     make_ds31 as _make_ds31,
-    make_us30 as _make_us30,
 )
 
-
-# -- parse_float --
 
 class TestSetThresholds:
     """Test dynamic threshold loading."""
@@ -118,7 +114,7 @@ class TestSetThresholds:
     def test_fallback_when_empty(self):
         analyzer._thresholds = {}
         t = analyzer._get_ds_power_thresholds("256QAM")
-        assert t["good_min"] == -4.0  # fallback value (Vodafone pNTP spec v1.06)
+        assert t["good_min"] == -4.0  # fallback uses the VFKD profile values
 
 
 class TestOFDMAUpstream:
@@ -133,29 +129,36 @@ class TestOFDMAUpstream:
         analyzer._thresholds = self._orig
         analyzer._threshold_profile = self._orig_profile
 
+    @staticmethod
+    def _analyzed(ch, lane="us31"):
+        return analyze(_make_data(**{lane: [{"channelID": 5, **ch}]}))["us_channels"][0]
+
     def test_ofdma_channel_threshold_classifications(self):
         cases = [
             {"label": "good", "power": "45.0", "expected": "good"},
-            {"label": "tolerated", "power": "40.5", "expected": "tolerated"},
-            {"label": "critical low", "power": "37.0", "expected": "critical"},
+            {"label": "low side not rated", "power": "40.5", "expected": "good"},
+            {"label": "below critical minimum, not rated", "power": "37.0", "expected": "good"},
+            {"label": "below P1.6min, implausible", "power": "16.0", "expected": "warning"},
+            {"label": "tolerated high", "power": "47.5", "expected": "tolerated"},
+            {"label": "warning high", "power": "49.0", "expected": "warning"},
+            {"label": "critical high", "power": "51.0", "expected": "critical"},
         ]
 
         for case in cases:
             ch = {"powerLevel": case["power"], "modulation": "OFDMA", "type": "OFDMA"}
-            health, detail = analyzer._assess_us_channel(ch)
-            assert health == case["expected"], case["label"]
+            assert self._analyzed(ch)["health"] == case["expected"], case["label"]
 
     def test_sc_qam_still_uses_sc_qam_thresholds(self):
-        ch = {"powerLevel": "42.0", "modulation": "64QAM", "type": "ATDMA"}
-        health, detail = analyzer._assess_us_channel(ch)
-        assert health == "good"
+        # 49 dBmV is tolerated on the SC-QAM scale but a warning on the OFDMA scale.
+        ch = {"powerLevel": "49.0", "modulation": "64QAM", "type": "ATDMA"}
+        assert self._analyzed(ch, "us30")["health"] == "tolerated"
 
     def test_analyze_preserves_ofdma_profile_modulation(self):
         data = _make_data(
             us31=[{
                 "channelID": 5,
                 "frequency": "18.000 - 44.000",
-                "powerLevel": "40.0",
+                "powerLevel": "47.5",
                 "modulation": "OFDMA",
                 "profile_modulation": "128QAM",
                 "type": "OFDMA",
@@ -191,6 +194,26 @@ class TestOFDMAUpstream:
         assert result["summary"]["health"] == "marginal"
         assert "us_modulation_marginal" in result["summary"]["health_issues"]
 
+    def test_tolerated_ofdma_profile_modulation_reaches_the_summary(self):
+        """A channel rated tolerated must not leave the overall health at good."""
+        data = _make_data(
+            us31=[{
+                "channelID": 5,
+                "frequency": "18.000 - 44.000",
+                "powerLevel": "45.0",
+                "modulation": "OFDMA",
+                "profile_modulation": "128QAM",
+                "type": "OFDMA",
+                "multiplex": "OFDMA",
+            }]
+        )
+
+        result = analyze(data)
+        channel = result["us_channels"][0]
+        assert channel["health"] == "tolerated"
+        assert result["summary"]["health"] == "tolerated"
+        assert result["summary"]["health_issues"] == ["us_modulation_tolerated"]
+
     @pytest.mark.parametrize(
         ("profile_modulation", "expected_health"),
         [
@@ -209,7 +232,8 @@ class TestOFDMAUpstream:
             "multiplex": "OFDMA",
         }
 
-        health, detail = analyzer._assess_us_channel(ch, "3.1")
+        channel = self._analyzed(ch)
+        health, detail = channel["health"], channel["health_detail"]
 
         assert health == expected_health
         if expected_health == "good":

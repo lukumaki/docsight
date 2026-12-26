@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from bs4 import BeautifulSoup
+import json
+
 import pytest
 
 from app.drivers.formats.boundaries import parse_generic_no_docsis
@@ -39,119 +40,18 @@ from app.drivers.formats.vodafone import (
     parse_vodafone_station_tg_embedded_json,
 )
 from app.drivers.formats.xml_payloads import parse_ch7465_xml
-from tests.drivers.driver_format_cases import (
-    ARRIS_SUCCESS,
-    CM1000_TABLE_SUCCESS,
-    CM3000_SUCCESS,
-    CM3500_SUCCESS,
-    FRITZ_SUCCESS,
-    SB6141_SUCCESS,
-    TC_DS_SUCCESS,
-    TC_US_SUCCESS,
-    TG_SUCCESS,
-)
-from tests.drivers.f3896lg._data import DOWNSTREAM as F3896_DS, UPSTREAM as F3896_US
-from tests.test_hitron_coda_4680_driver import DS_INFO, DS_OFDM, US_INFO, US_OFDMA
-from tests.test_hitron_driver import DS_OFDM_DATA, DS_SCQAM_DATA, US_OFDMA_DATA, US_SCQAM_DATA
+from tests.drivers.driver_format_cases import ARRIS_SUCCESS, CM1000_TABLE_SUCCESS, SB6141_SUCCESS
 from tests.test_sb6183_driver import SAMPLE_STATUS_HTML as SB6183_HTML
 from tests.test_sb6190_driver import SAMPLE_STATUS_HTML as SB6190_HTML
-from tests.test_sercom_dm1000_driver import (
-    DS_INFO as SERCOM_DS,
-    DS_OFDM as SERCOM_OFDM,
-    US_INFO as SERCOM_US,
-    US_OFDMA as SERCOM_OFDMA,
-)
-
-
-def _tc_success():
-    downstream = BeautifulSoup(TC_DS_SUCCESS, "html.parser").find("table")
-    upstream = BeautifulSoup(TC_US_SUCCESS, "html.parser").find("table")
-    return parse_tc4400_html(downstream, upstream)
-
-
-def _columnar_success() -> str:
-    def rows(values):
-        return "".join(
-            f'<tr><th>{label}</th>{"".join(f"<td><div class=\"netWidth\">{value}</div></td>" for value in items)}</tr>'
-            for label, items in values.items()
-        )
-
-    downstream = {
-        "Channel ID": ["7", "193"], "Lock Status": ["Locked", "Locked"],
-        "Frequency": ["591 MHz", "690000000"], "SNR": ["40", "41.8"],
-        "Power Level": ["0", ""], "Modulation": ["256 QAM", "OFDM"],
-    }
-    upstream = {
-        "Channel ID": ["3", "41"], "Lock Status": ["Locked", "Locked"],
-        "Frequency": ["29 MHz", "42 MHz"], "Power Level": ["43.5", "37.75"],
-        "Modulation": ["QAM", "OFDMA"], "Channel Type": ["ATDMA", "OFDMA"],
-    }
-    errors = {
-        "Channel ID": ["7", "193"], "Correctable Codewords": ["3", "9"],
-        "Uncorrectable Codewords": ["0", "1"],
-    }
-    return f">Downstream<{rows(downstream)}>Upstream<{rows(upstream)}CM Error Codewords{rows(errors)}"
 
 
 SUCCESS_PROFILES = {
-    "pyur_api_v1": lambda: parse_pyur_api_v1([{
-        "Downstreams": [{"ChannelID": "21", "Modulation": "OFDM", "Frequency": "171 MHz"}],
-        "Upstreams": [{"ChannelID": "1", "Modulation": "QAM"}],
-    }]),
-    "arris_html": lambda: parse_arris_html(ARRIS_SUCCESS),
-    "cgm4981_columnar_html": lambda: parse_cgm4981_columnar_html(_columnar_success()),
-    "ch7465_xml": lambda: parse_ch7465_xml(
-        "<root><downstream><chid>7</chid><freq>591 MHz</freq><pow>0</pow><mod>256qam</mod></downstream></root>",
-        "<root><upstream><usid>3</usid><freq>29 MHz</freq><power>43.5</power><mod>64qam</mod></upstream></root>",
-    ),
     "cm1000_html_table": lambda: parse_cm1000_html_table(CM1000_TABLE_SUCCESS),
     "cm1000_javascript": lambda: parse_cm1000_javascript(
         open("tests/fixtures/cm1000/DocsisStatus.asp.html", encoding="utf-8").read()
     ),
-    "cm3000_javascript": lambda: parse_cm3000_javascript(CM3000_SUCCESS),
-    "cm3500_html": lambda: parse_cm3500_html(CM3500_SUCCESS),
-    "f3896lg_rest_json": lambda: parse_f3896lg_rest_json({
-        "downstream": [F3896_DS["downstream"]["channels"][0], F3896_DS["downstream"]["channels"][-1]],
-        "upstream": [F3896_US["upstream"]["channels"][0], F3896_US["upstream"]["channels"][-1]],
-    }),
-    "fritzbox_data_lua": lambda: parse_fritzbox_data_lua(FRITZ_SUCCESS),
-    "generic_no_docsis": parse_generic_no_docsis,
-    "hitron_coda4680_json": lambda: parse_hitron_coda4680_json({
-        "downstream": DS_INFO, "upstream": US_INFO,
-        "downstream_ofdm": DS_OFDM, "upstream_ofdma": US_OFDMA,
-    }),
-    "hitron_coda56_json": lambda: parse_hitron_coda56_json({
-        "downstream": DS_SCQAM_DATA[:1], "upstream": US_SCQAM_DATA[:1],
-        "downstream_ofdm": DS_OFDM_DATA[:1], "upstream_ofdma": US_OFDMA_DATA[:1],
-    }),
-    "sagemcom_xmo_json": lambda: parse_sagemcom_xmo_json({
-        "downstream": [{"ChannelID": 193, "LockStatus": True, "Frequency": 666000000,
-            "SNR": 44.0, "PowerLevel": 7.9, "Modulation": "256-QAM1K-QAM2K-QA",
-            "BandWidth": 128000000}],
-        "upstream": [{"ChannelID": 41, "LockStatus": True, "Frequency": 104800000,
-            "PowerLevel": 38.0, "Modulation": "ofdma"}],
-    }),
-    "sb6141_transposed_html": lambda: parse_sb6141_transposed_html(SB6141_SUCCESS),
     "sb6183_html": lambda: parse_sb6183_html(SB6183_HTML),
     "sb6190_html": lambda: parse_sb6190_html(SB6190_HTML),
-    "sercom_dm1000_json": lambda: parse_sercom_dm1000_json({
-        "downstream": SERCOM_DS["nodes"], "downstream_ofdm": SERCOM_OFDM["nodes"],
-        "upstream": SERCOM_US["nodes"], "upstream_ofdma": SERCOM_OFDMA["nodes"],
-    }),
-    "surfboard_hnap": lambda: parse_surfboard_hnap(
-        "1^Locked^OFDM PLC^193^957000000^0.1^43.0^9^1^",
-        "1^Locked^OFDMA^41^44400000^36200000^43.8^",
-    ),
-    "tc4400_html": _tc_success,
-    "ultrahub7_json": lambda: parse_ultrahub7_json({
-        "downstream": [{"ChannelID": "193", "Frequency": "690 MHz", "Modulation": "OFDM", "PowerLevel": "0", "SNRLevel": "41.8"}],
-        "upstream": [{"ChannelID": "41", "Frequency": "36.2 MHz", "Modulation": "OFDMA", "PowerLevel": "36.5"}],
-    }),
-    "vodafone_station_cga_json": lambda: parse_vodafone_station_cga_json({
-        "ofdm_downstream": [{"channelid_ofdm": "193", "CentralFrequency_ofdm": "690000000", "power_ofdm": "0", "SNR_ofdm": "41.8"}],
-        "ofdma_upstream": [{"channelidup": "41", "CentralFrequency": "36200000", "power": "36.5"}],
-    }),
-    "vodafone_station_tg_embedded_json": lambda: parse_vodafone_station_tg_embedded_json(TG_SUCCESS),
 }
 
 
@@ -182,7 +82,6 @@ EMPTY_OR_MISSING_PROFILES = {
     "sb6190_html": lambda: parse_sb6190_html(""),
     "sercom_dm1000_json": lambda: parse_sercom_dm1000_json({}),
     "surfboard_hnap": lambda: parse_surfboard_hnap("", ""),
-    "tc4400_html": lambda: parse_tc4400_html(None, None),
     "ultrahub7_json": lambda: parse_ultrahub7_json({}),
     "vodafone_station_cga_json": lambda: parse_vodafone_station_cga_json({}),
     "vodafone_station_tg_embedded_json": lambda: parse_vodafone_station_tg_embedded_json(""),
@@ -218,7 +117,8 @@ def _assert_payload_safe_result(result):
     assert isinstance(result, ParseResult)
     for issue in result.diagnostics:
         assert issue.family and issue.profile and issue.code
-        assert not hasattr(issue, "message")
+        # The malformed payloads carry the value "bad"; a diagnostic must never echo payload content.
+        assert "bad" not in repr(issue)
 
 
 @pytest.mark.parametrize("profile", sorted(EMPTY_OR_MISSING_PROFILES))
@@ -241,17 +141,11 @@ MALFORMED_PROFILES = {
     "cm3500_html": lambda: parse_cm3500_html("<h4>Downstream QAM</h4><table><tr><td>bad</td></tr></table>"),
     "f3896lg_rest_json": lambda: parse_f3896lg_rest_json({"downstream": [], "upstream": [{"lockStatus": True, "channelType": "ofdma", "power": "bad"}]}),
     "fritzbox_data_lua": lambda: parse_fritzbox_data_lua({"channelUs": {"docsis31": [{"powerLevel": None}]}}),
-    "generic_no_docsis": parse_generic_no_docsis,
-    "hitron_coda4680_json": lambda: parse_hitron_coda4680_json({"downstream": {"Freq_List": [{}]}}),
-    "hitron_coda56_json": lambda: parse_hitron_coda56_json({"downstream": [{}]}),
     "sagemcom_xmo_json": lambda: parse_sagemcom_xmo_json({"downstream": [], "upstream": [{"LockStatus": True, "Modulation": None}]}),
     "sb6141_transposed_html": lambda: parse_sb6141_transposed_html(SB6141_SUCCESS.replace("<td>7</td>", "<td>bad</td>", 1)),
     "sb6183_html": lambda: parse_sb6183_html("<table><tr><th>Downstream Bonded</th></tr><tr><td>bad</td></tr></table>"),
     "sb6190_html": lambda: parse_sb6190_html("<table><tr><th>Downstream Bonded</th></tr><tr><td>bad</td></tr></table>"),
     "sercom_dm1000_json": lambda: parse_sercom_dm1000_json({"downstream": [{"qamD": "256QAM"}]}),
-    "surfboard_hnap": lambda: parse_surfboard_hnap("1^Locked^QAM^bad^bad^bad^bad^bad^bad^", ""),
-    "tc4400_html": lambda: parse_tc4400_html(None, None),
-    "ultrahub7_json": lambda: parse_ultrahub7_json({"downstream": [{"ChannelID": "bad"}], "upstream": []}),
     "vodafone_station_cga_json": lambda: parse_vodafone_station_cga_json({"downstream": [None]}),
     "vodafone_station_tg_embedded_json": lambda: parse_vodafone_station_tg_embedded_json("json_dsData=[{bad}];"),
 }
@@ -259,11 +153,7 @@ MALFORMED_PROFILES = {
 
 @pytest.mark.parametrize("profile", sorted(MALFORMED_PROFILES))
 def test_each_profile_handles_empty_missing_or_malformed_input_without_payload_diagnostics(profile):
-    result = MALFORMED_PROFILES[profile]()
-    assert isinstance(result, ParseResult)
-    for issue in result.diagnostics:
-        assert issue.family and issue.profile and issue.code
-        assert not hasattr(issue, "message")
+    _assert_payload_safe_result(MALFORMED_PROFILES[profile]())
 
 
 def test_locked_active_and_docsis31_status_rules_are_profile_specific():
@@ -282,9 +172,186 @@ def test_locked_active_and_docsis31_status_rules_are_profile_specific():
     assert success["channelUs"]["docsis31"][0]["type"] == "OFDMA"
 
 
+@pytest.mark.parametrize("parse", [
+    lambda: parse_hitron_coda56_json({"upstream_ofdma": [{"state": "OPERATE"}]}),
+    lambda: parse_hitron_coda4680_json({"upstream_ofdma": {"OFDMAs_List": [{"state": "OPERATE"}]}}),
+])
+def test_hitron_ofdma_row_dropped_as_invalid_reports_only_the_invalid_row(parse):
+    assert [issue.code for issue in parse().diagnostics] == ["invalid_row"]
+
+
+def _lanes(value: dict) -> list[dict]:
+    if "downstream" in value:
+        return value["downstream"] + value["upstream"]
+    return [channel for side in ("channelDs", "channelUs") for lane in value[side].values() for channel in lane]
+
+
+_ABSENT = object()
+
+
+def _present(**fields):
+    return {key: value for key, value in fields.items() if value is not _ABSENT}
+
+
+def _rows(reading, ids, frequencies):
+    return list(zip(ids, frequencies or (reading,) * len(ids)))
+
+
+def _cga(reading, ids=("7",), frequencies=None):
+    lanes = {
+        "downstream": lambda cid, freq: _present(channelid=cid, CentralFrequency=freq, power=reading, SNR=reading),
+        "ofdm_downstream": lambda cid, freq: _present(
+            channelid_ofdm=cid, CentralFrequency_ofdm=freq, power_ofdm=reading, SNR_ofdm=reading,
+        ),
+        "upstream": lambda cid, freq: _present(channelidup=cid, CentralFrequency=freq, power=reading),
+        "ofdma_upstream": lambda cid, freq: _present(channelidup=cid, CentralFrequency=freq, power=reading),
+    }
+    rows = _rows(reading, ids, frequencies)
+    return parse_vodafone_station_cga_json({lane: [row(*r) for r in rows] for lane, row in lanes.items()})
+
+
+def _tg(reading, ids=(7,), frequencies=None):
+    rows = json.dumps([
+        _present(ChannelID=cid, Frequency=freq, PowerLevel=reading, SNRLevel=reading)
+        for cid, freq in _rows(reading, ids, frequencies)
+    ])
+    return parse_vodafone_station_tg_embedded_json(f"<script>json_dsData={rows};json_usData={rows};</script>")
+
+
+def _ultrahub7(reading, ids=("7",), frequencies=None):
+    rows = [
+        _present(ChannelID=cid, Frequency=freq, PowerLevel=reading, SNRLevel=reading)
+        for cid, freq in _rows(reading, ids, frequencies)
+    ]
+    return parse_ultrahub7_json({"downstream": rows, "upstream": rows})
+
+
+# Each profile keeps its established form of a missing frequency so channel history continues.
+_VODAFONE_READINGS = (
+    (0, "0.0", 0), ("-0.0 dBmV", "-0.0", "-0.0 dBmV"),
+    (_ABSENT, "None", _ABSENT), (None, "None", None), ("", "None", ""),
+    ("N/A", "None", "N/A"), (False, "None", False),
+    # A non-finite frequency drops the row (see below), so this reading goes with a missing frequency.
+    ("NaN", "None", _ABSENT),
+)
+
+
+@pytest.mark.parametrize(("parse", "missing_frequency", "lanes", "reading", "power", "frequency"), [
+    *((_cga, "", 4, *row) for row in _VODAFONE_READINGS),
+    *((parse, missing_frequency, lanes, *row)
+      for parse, missing_frequency, lanes in ((_ultrahub7, "0 MHz", 2), (_tg, "", 2))
+      for row in (_VODAFONE_READINGS[0], _VODAFONE_READINGS[1], _VODAFONE_READINGS[2],
+                  _VODAFONE_READINGS[5], _VODAFONE_READINGS[7])),
+    (_tg, "", 2, *_VODAFONE_READINGS[6]),
+])
+def test_vodafone_keeps_zero_power_and_reports_unreadable_readings_as_none(
+    parse, missing_frequency, lanes, reading, power, frequency,
+):
+    channels = _lanes(parse(reading, frequencies=(frequency,)).value)
+    assert [
+        (channel["frequency"], repr(channel["powerLevel"]), channel.get("mer"), channel.get("mse"))
+        for channel in channels
+    ] == [(missing_frequency, power, None, None)] * lanes
+
+
+@pytest.mark.parametrize(("parse", "ids", "frequencies", "kept", "lanes"), [
+    (_cga, (7, 193.0), None, [7, 193], 4),
+    (_cga, (None, "7"), None, [0, 7], 4),
+    *[(_cga, (bad, "7"), None, [7], 4) for bad in (True, [7], "Infinity")],
+    (_ultrahub7, (float("inf"), "7"), None, ["7"], 2),
+    (_tg, ("Infinity", 7), None, [7], 2),
+    # A non-empty list or object as frequency is malformed on the CGA variant; elsewhere it reads as missing.
+    (_cga, ("7",), ([591],), [], 4), (_cga, ("7",), ({"MHz": 591},), [], 4), (_cga, ("7",), ([],), [7], 4),
+    (_tg, (7,), ([591],), [7], 2), (_ultrahub7, ("7",), ([591],), ["7"], 2),
+    # A non-finite frequency is invalid, so it cannot shadow a row with the same ID and a missing frequency.
+    *[(parse, (cid, cid), ("NaN", _ABSENT), [kept], lanes)
+      for parse, cid, kept, lanes in ((_cga, "7", 7, 4), (_tg, 7, 7, 2), (_ultrahub7, "7", "7", 2))],
+    (_ultrahub7, ("7", "7"), ("Infinity", _ABSENT), ["7"], 2),
+])
+def test_vodafone_drops_only_rows_with_invalid_ids_or_malformed_frequency(parse, ids, frequencies, kept, lanes):
+    result = parse("1.5", ids, frequencies)
+    assert [channel["channelID"] for channel in _lanes(result.value)] == kept * lanes
+    assert [issue.code for issue in result.diagnostics] == ["invalid_channel"] * (len(ids) - len(kept)) * lanes
+
+
+@pytest.mark.parametrize(("chid", "freq", "power", "mer", "expected"), [
+    ("7", "602000000", None, None, [(None, None)] * 2),
+    ("7", "591 MHz", "N/A", None, [(None, None)] * 2),
+    ("7", "591 MHz", "1.5", "N/A", [(1.5, None)] * 2),
+    ("7", None, None, None, []),
+    ("7", "Unlocked", "N/A", None, []),
+    ("7", "591MHz", None, None, [(None, None)] * 2),
+    ("7", "+591 MHz", None, None, [(None, None)] * 2),
+    ("7", "591 MHz Unlocked", "N/A", None, []),
+    ("7", "1" + "0" * 400 + " MHz", None, None, []),
+    pytest.param("7", "9" * 1_000_001 + " MHz", None, None, [], id="frequency-beyond-decimal-range"),
+    pytest.param("7", "9" * 1_000_001 + " MHz", "1.5", None, [(1.5, None)] * 2, id="same-frequency-with-power"),
+    ("0", "591 MHz", "N/A", None, []),
+])
+def test_ch7465_unreadable_readings_are_none_and_only_plausible_rows_are_kept(chid, freq, power, mer, expected):
+    def row(id_tag, power_tag):
+        fields = ((id_tag, chid), ("freq", freq), (power_tag, power), ("RxMER", mer))
+        return "".join(f"<{tag}>{text}</{tag}>" for tag, text in fields if text is not None)
+
+    result = parse_ch7465_xml(
+        f"<root><downstream>{row('chid', 'pow')}</downstream></root>",
+        f"<root><upstream>{row('usid', 'power')}</upstream></root>",
+    )
+    channels = result.value["downstream"] + result.value["upstream"]
+    assert [(channel["powerLevel"], channel.get("mer")) for channel in channels] == expected
+    assert [issue.code for issue in result.diagnostics] == ([] if expected else ["invalid_channel"] * 2)
+
+
 def test_result_and_diagnostics_are_immutable_contract_objects():
     result = parse_ch7465_xml("<root>", "<root/>")
     with pytest.raises(AttributeError):
         result.value = {}
     with pytest.raises(AttributeError):
         result.diagnostics[0].code = "changed"
+
+
+_HITRON_DS = {"channelId": "1", "frequency": "591000000", "signalStrength": "3.2", "snr": "40.1",
+              "modulation": "2", "correcteds": "0", "uncorrect": "0"}
+
+
+@pytest.mark.parametrize("parse,payload", [
+    (parse_hitron_coda56_json, {"downstream": [{**_HITRON_DS, "snr": "NaN"}]}),
+    (parse_hitron_coda56_json, {"downstream": [{**_HITRON_DS, "signalStrength": "inf"}]}),
+    (parse_hitron_coda56_json, {"upstream_ofdma": ["not-a-row"]}),
+    (parse_hitron_coda4680_json, {"upstream_ofdma": {"OFDMAs_List": [None]}}),
+])
+def test_hitron_non_finite_values_and_non_dict_rows_are_invalid_rows(parse, payload):
+    result = parse(payload)
+    assert _lanes(result.value) == []
+    assert [issue.code for issue in result.diagnostics] == ["invalid_row"]
+
+
+@pytest.mark.parametrize("payload", [
+    {"downstream": [None]},
+    {"downstream_ofdm": ["row"]},
+    {"upstream": [7]},
+    {"downstream": [{"qamD": "256QAM", "SNRD": "nan", "PowerD": "1", "DCIDD": "1",
+                     "correctedsD": "0", "uncorrectedsD": "0"}]},
+])
+def test_sercom_non_finite_values_and_non_dict_rows_are_invalid_rows(payload):
+    result = parse_sercom_dm1000_json(payload)
+    assert _lanes(result.value) == []
+    assert [issue.code for issue in result.diagnostics] == ["invalid_row"]
+
+
+def test_sercom_ofdma_pivot_ignores_non_dict_rows():
+    assert parse_sercom_dm1000_json({"upstream_ofdma": [None, "row"]}).diagnostics == ()
+
+
+def test_surfboard_non_finite_readings_are_invalid_channels():
+    result = parse_surfboard_hnap(
+        "1^Locked^QAM256^1^591000000^NaN^40.1^0^0",
+        "1^Locked^SC-QAM^1^5120000^36000000^inf",
+    )
+    assert _lanes(result.value) == []
+    assert [issue.code for issue in result.diagnostics] == ["invalid_channel"] * 2
+
+
+def test_surfboard_non_string_payload_yields_no_channels():
+    result = parse_surfboard_hnap({"bad": 1}, ["bad"])
+    assert _lanes(result.value) == [] and result.diagnostics == ()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
 from app.modules.de_tkg_compensation.report_windows import chunk_report_windows
 from app.modules.de_tkg_compensation.letter import render_claim_letter
@@ -12,6 +12,7 @@ from app.modules.de_tkg_compensation.rules import (
     empty_compensation_breakdown,
 )
 from app.modules.de_tkg_compensation.rules_data import RULESET_DE_TKG58
+from tests.modules.de_tkg_compensation.test_rules import long_window_v8
 
 
 def test_report_chunks_do_not_limit_claim_and_each_window_is_at_most_90_days():
@@ -57,17 +58,7 @@ def test_letter_is_deterministic_and_uses_the_calculation_breakdown():
 
 
 def test_long_window_letter_contains_the_same_complete_120_day_breakdown():
-    report_date = date(2026, 1, 1)
-    confirmed = [date(2026, 1, 4) + timedelta(days=offset) for offset in range(120)]
-    breakdown = compute_outage_compensation(
-        fault_report_received=report_date,
-        restored=confirmed[-1],
-        confirmed_full_outage_days=confirmed,
-        monthly_fee_cents=4_000,
-        replacement_solution_days=[],
-        ruleset=RULESET_DE_TKG58,
-        today=confirmed[-1],
-    )
+    report_date, confirmed, breakdown = long_window_v8()
 
     letter = render_claim_letter(
         claim={"fault_report_received_date": report_date.isoformat(), "restored_date": confirmed[-1].isoformat()},
@@ -82,9 +73,7 @@ def test_long_window_letter_contains_the_same_complete_120_day_breakdown():
 def test_appointment_only_letter_has_no_outage_assertion_for_flat_and_percentage_rates():
     for fee, expected in ((4_000, "10,00 €"), (6_000, "12,00 €")):
         breakdown = empty_compensation_breakdown(RULESET_DE_TKG58)
-        appointment = compute_missed_appointment(
-            monthly_fee_cents=fee, ruleset=RULESET_DE_TKG58
-        )
+        appointment = compute_missed_appointment(monthly_fee_cents=fee)
 
         first = render_claim_letter(
             claim={"monthly_fee_cents": fee, "eligibility": {"missed_appointments": 1}},
@@ -140,9 +129,7 @@ def test_combined_outage_and_appointment_letter_has_one_deterministic_total():
         ruleset=RULESET_DE_TKG58,
         today=date(2026, 1, 6),
     )
-    appointment = compute_missed_appointment(
-        monthly_fee_cents=4_000, ruleset=RULESET_DE_TKG58
-    )
+    appointment = compute_missed_appointment(monthly_fee_cents=4_000)
     claim = {
         "fault_report_received_date": "2026-01-01",
         "restored_date": "2026-01-06",

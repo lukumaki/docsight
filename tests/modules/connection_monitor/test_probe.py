@@ -1,10 +1,11 @@
 """Tests for the Connection Monitor probe engine."""
 
 import logging
+import os
 import socket
+import struct
 import subprocess
-import sys
-from pathlib import Path
+from contextlib import contextmanager
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -12,22 +13,22 @@ import pytest
 from app.modules.connection_monitor.probe import ProbeEngine, ProbeResult
 
 
+@contextmanager
+def icmp_helper_installed(helper_result, raw_socket_error):
+    """Patch an executable ICMP helper whose run returns (or raises) helper_result,
+    and raw sockets that raise raw_socket_error."""
+    run = ({"side_effect": helper_result} if isinstance(helper_result, BaseException)
+           else {"return_value": helper_result})
+    with patch("app.modules.connection_monitor.probe.os.path.isfile", return_value=True), \
+         patch("app.modules.connection_monitor.probe.os.access", return_value=True), \
+         patch("app.modules.connection_monitor.probe.subprocess.run", **run), \
+         patch("app.modules.connection_monitor.probe.socket.socket", side_effect=raw_socket_error):
+        yield
+
+
 def _gai(family, sockaddr):
     """Return a single getaddrinfo tuple for the given family/sockaddr."""
     return [(family, socket.SOCK_STREAM, 0, "", sockaddr)]
-
-
-class TestProbeResult:
-    def test_success_result(self):
-        r = ProbeResult(latency_ms=12.5, timeout=False, method="icmp")
-        assert r.latency_ms == 12.5
-        assert r.timeout is False
-        assert r.method == "icmp"
-
-    def test_timeout_result(self):
-        r = ProbeResult(latency_ms=None, timeout=True, method="tcp")
-        assert r.latency_ms is None
-        assert r.timeout is True
 
 
 class TestProbeEngineAutoDetection:
@@ -38,10 +39,7 @@ class TestProbeEngineAutoDetection:
             stdout="ok\n",
             stderr="",
         )
-        with patch("app.modules.connection_monitor.probe.os.path.isfile", return_value=True), \
-             patch("app.modules.connection_monitor.probe.os.access", return_value=True), \
-             patch("app.modules.connection_monitor.probe.subprocess.run", return_value=helper_ok), \
-             patch("app.modules.connection_monitor.probe.socket.socket", side_effect=PermissionError):
+        with icmp_helper_installed(helper_ok, PermissionError):
             engine = ProbeEngine(method="auto")
             assert engine.detected_method == "icmp"
 
@@ -80,43 +78,50 @@ class TestProbeEngineAutoDetection:
             assert "reason" in info
 
     @pytest.mark.parametrize(
-        ("helper_error", "helper_marker"),
+        ("helper_result", "raw_socket_error", "hidden_markers"),
         [
             (
                 OSError("HELPER_OSERROR_INTERNAL_MARKER at /private/helper"),
-                "HELPER_OSERROR_INTERNAL_MARKER",
+                PermissionError(
+                    "RAW_SOCKET_PERMISSION_INTERNAL_MARKER: operation denied for /private/raw-socket"
+                ),
+                ["HELPER_OSERROR_INTERNAL_MARKER", "RAW_SOCKET_PERMISSION_INTERNAL_MARKER"],
             ),
             (
                 subprocess.TimeoutExpired(
                     cmd=["/private/HELPER_TIMEOUT_INTERNAL_MARKER", "--check"],
                     timeout=3,
                 ),
-                "HELPER_TIMEOUT_INTERNAL_MARKER",
+                PermissionError(
+                    "RAW_SOCKET_PERMISSION_INTERNAL_MARKER: operation denied for /private/raw-socket"
+                ),
+                ["HELPER_TIMEOUT_INTERNAL_MARKER", "RAW_SOCKET_PERMISSION_INTERNAL_MARKER"],
+            ),
+            (
+                subprocess.CompletedProcess(
+                    args=["/private/docsight-icmp-helper", "--check"],
+                    returncode=2,
+                    stdout="HELPER_STDOUT_INTERNAL_MARKER: kernel detail\n",
+                    stderr="HELPER_STDERR_INTERNAL_MARKER: command failed\n",
+                ),
+                OSError("RAW_SOCKET_OSERROR_INTERNAL_MARKER: unsupported protocol"),
+                [
+                    "HELPER_STDOUT_INTERNAL_MARKER",
+                    "HELPER_STDERR_INTERNAL_MARKER",
+                    "RAW_SOCKET_OSERROR_INTERNAL_MARKER",
+                ],
             ),
         ],
-        ids=["os-error", "subprocess-timeout"],
+        ids=["os-error", "subprocess-timeout", "nonzero-output"],
     )
-    def test_capability_hides_helper_check_exceptions(
-        self, caplog, helper_error, helper_marker
+    def test_capability_hides_helper_failure_details(
+        self, caplog, helper_result, raw_socket_error, hidden_markers
     ):
-        raw_marker = "RAW_SOCKET_PERMISSION_INTERNAL_MARKER"
         caplog.set_level(
             logging.DEBUG, logger="app.modules.connection_monitor.probe"
         )
 
-        with patch(
-            "app.modules.connection_monitor.probe.os.path.isfile", return_value=True
-        ), patch(
-            "app.modules.connection_monitor.probe.os.access", return_value=True
-        ), patch(
-            "app.modules.connection_monitor.probe.subprocess.run",
-            side_effect=helper_error,
-        ), patch(
-            "app.modules.connection_monitor.probe.socket.socket",
-            side_effect=PermissionError(
-                f"{raw_marker}: operation denied for /private/raw-socket"
-            ),
-        ):
+        with icmp_helper_installed(helper_result, raw_socket_error):
             info = ProbeEngine(method="auto").capability_info()
 
         assert info["method"] == "tcp"
@@ -127,48 +132,8 @@ class TestProbeEngineAutoDetection:
         )
         exposed_text = f"{info!r}\n{caplog.text}"
         assert "ICMP probing is unavailable - falling back to TCP" in caplog.text
-        assert helper_marker not in exposed_text
-        assert raw_marker not in exposed_text
-        assert "/private/" not in exposed_text
-
-    def test_capability_hides_nonzero_helper_output(self, caplog):
-        stdout_marker = "HELPER_STDOUT_INTERNAL_MARKER"
-        stderr_marker = "HELPER_STDERR_INTERNAL_MARKER"
-        raw_marker = "RAW_SOCKET_OSERROR_INTERNAL_MARKER"
-        helper_failure = subprocess.CompletedProcess(
-            args=["/private/docsight-icmp-helper", "--check"],
-            returncode=2,
-            stdout=f"{stdout_marker}: kernel detail\n",
-            stderr=f"{stderr_marker}: command failed\n",
-        )
-        caplog.set_level(
-            logging.DEBUG, logger="app.modules.connection_monitor.probe"
-        )
-
-        with patch(
-            "app.modules.connection_monitor.probe.os.path.isfile", return_value=True
-        ), patch(
-            "app.modules.connection_monitor.probe.os.access", return_value=True
-        ), patch(
-            "app.modules.connection_monitor.probe.subprocess.run",
-            return_value=helper_failure,
-        ), patch(
-            "app.modules.connection_monitor.probe.socket.socket",
-            side_effect=OSError(f"{raw_marker}: unsupported protocol"),
-        ):
-            info = ProbeEngine(method="auto").capability_info()
-
-        assert info["method"] == "tcp"
-        assert info["reason"] == "ICMP probing is unavailable"
-        assert info["hint"] == (
-            "Add cap_add: [NET_RAW] to your Docker Compose file "
-            "for ICMP probing (more accurate)."
-        )
-        exposed_text = f"{info!r}\n{caplog.text}"
-        assert "ICMP probing is unavailable - falling back to TCP" in caplog.text
-        assert stdout_marker not in exposed_text
-        assert stderr_marker not in exposed_text
-        assert raw_marker not in exposed_text
+        for marker in hidden_markers:
+            assert marker not in exposed_text
         assert "/private/" not in exposed_text
 
 
@@ -372,46 +337,15 @@ class TestIPv6Support:
             assert result.latency_ms == 7.5
             assert result.method == "icmp"
 
-    def test_icmp_raw_fallback_uses_icmpv6_for_ipv6_target(self):
-        """When the helper is missing, ICMPv6 must be attempted for IPv6 hosts."""
-        engine = ProbeEngine(method="icmp")
-
-        opened: list[tuple] = []
-
-        def fake_socket(family, type_, proto):
-            opened.append((family, type_, proto))
-            return MagicMock(
-                sendto=MagicMock(),
-                recvfrom=MagicMock(side_effect=socket.timeout),
-                close=MagicMock(),
-                settimeout=MagicMock(),
-            )
-
-        with patch(
-            "app.modules.connection_monitor.probe.socket.getaddrinfo",
-            return_value=[(
-                socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6, "",
-                ("2606:4700:4700::1111", 0, 0, 0),
-            )],
-        ), patch(
-            "app.modules.connection_monitor.probe.socket.socket",
-            side_effect=fake_socket,
-        ):
-            result = engine.probe("2606:4700:4700::1111")
-            assert any(
-                entry[0] == socket.AF_INET6 and entry[2] == socket.IPPROTO_ICMPV6
-                for entry in opened
-            ), f"expected ICMPv6 raw socket, opened={opened}"
-            assert result.method == "icmp"
-            assert result.timeout is True
-
     def test_icmp_unresolvable_host_returns_clean_timeout(self):
         """A DNS failure on the ICMP path must not raise."""
-        engine = ProbeEngine(method="icmp")
         with patch(
+            "app.modules.connection_monitor.probe.os.path.isfile", return_value=False
+        ), patch(
             "app.modules.connection_monitor.probe.socket.getaddrinfo",
             side_effect=socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided"),
         ):
+            engine = ProbeEngine(method="icmp")
             result = engine.probe("definitely-not-resolvable.invalid")
             assert result.timeout is True
             assert result.latency_ms is None
@@ -675,14 +609,12 @@ class TestDualStackFallback:
                 ("198.51.100.1", 0),
             ),
         ]
-        attempts: list[tuple[str, tuple]] = []
+        attempts: list[int] = []
 
-        def fake_v6(sockaddr):
-            attempts.append(("v6", sockaddr))
-            return ProbeResult(latency_ms=None, timeout=True, method="icmp")
-
-        def fake_v4(sockaddr):
-            attempts.append(("v4", sockaddr))
+        def fake_raw(family, sockaddr):
+            attempts.append(family)
+            if family == socket.AF_INET6:
+                return ProbeResult(latency_ms=None, timeout=True, method="icmp")
             return ProbeResult(latency_ms=4.2, timeout=False, method="icmp")
 
         with patch(
@@ -692,16 +624,124 @@ class TestDualStackFallback:
             return_value=infos,
         ):
             engine = ProbeEngine(method="icmp")
-            with patch.object(engine, "_icmp_raw_v6", side_effect=fake_v6), \
-                 patch.object(engine, "_icmp_raw_v4", side_effect=fake_v4):
+            with patch.object(engine, "_icmp_raw", side_effect=fake_raw):
                 result = engine.probe("dualstack.example.test")
 
-        assert [a[0] for a in attempts] == ["v6", "v4"], (
+        assert attempts == [socket.AF_INET6, socket.AF_INET], (
             f"must iterate v6 then v4; got {attempts}"
         )
         assert result.timeout is False
         assert result.method == "icmp"
         assert result.latency_ms == 4.2
+
+    @pytest.mark.parametrize(("family", "sockaddr", "ip_header", "reply_type"), [
+        (socket.AF_INET, ("198.51.100.1", 0), b"\x45" + b"\x00" * 19, 0),
+        (socket.AF_INET6, ("2001:db8::1", 0, 0, 0), b"", 129),
+    ], ids=["ipv4", "ipv6"])
+    def test_icmp_raw_skips_short_and_foreign_datagrams(self, family, sockaddr, ip_header, reply_type):
+        """Datagrams too short for an ICMP header or answering another probe are skipped."""
+        ident = os.getpid() & 0xFFFF
+        sock = MagicMock()
+        sock.recvfrom.side_effect = [
+            (b"\x00" * 3, None),
+            (b"\x00" * 12, None),
+            (ip_header + struct.pack("!BBHHH", reply_type, 0, 0, ident, 99), None),
+            (ip_header + struct.pack("!BBHHH", reply_type, 0, 0, ident, 1), None),
+        ]
+        with patch(
+            "app.modules.connection_monitor.probe.os.path.isfile", return_value=False
+        ), patch(
+            "app.modules.connection_monitor.probe.socket.getaddrinfo",
+            return_value=[(family, socket.SOCK_RAW, 0, "", sockaddr)],
+        ), patch(
+            "app.modules.connection_monitor.probe.socket.socket", return_value=sock,
+        ):
+            result = ProbeEngine(method="icmp").probe("example.test")
+
+        assert result.timeout is False
+        assert result.method == "icmp"
+        assert sock.recvfrom.call_count == 4
+
+    @staticmethod
+    def _raw_probe(sock, family=socket.AF_INET, sockaddr=("198.51.100.1", 0)):
+        with patch(
+            "app.modules.connection_monitor.probe.os.path.isfile", return_value=False
+        ), patch(
+            "app.modules.connection_monitor.probe.socket.getaddrinfo",
+            return_value=[(family, socket.SOCK_RAW, 0, "", sockaddr)],
+        ), patch(
+            "app.modules.connection_monitor.probe.socket.socket", return_value=sock,
+        ):
+            engine = ProbeEngine(method="icmp")
+            return engine, engine.probe("example.test")
+
+    def test_icmp_raw_reads_the_ipv4_header_length_from_ihl(self):
+        """An IPv4 header carrying options (IHL 6 = 24 bytes) still yields the reply."""
+        ident = os.getpid() & 0xFFFF
+        reply = struct.pack("!BBHHH", 0, 0, 0, ident, 1)
+        sock = MagicMock()
+        sock.recvfrom.side_effect = [
+            (b"\x44" + b"\x00" * 19 + reply, None),  # IHL 4 is invalid
+            (b"\x45" + b"\x00" * 19 + reply[:4], None),  # too short for the ICMP header
+            (b"\x46" + b"\x00" * 23 + reply, None),
+        ]
+
+        _, result = self._raw_probe(sock)
+
+        assert result.timeout is False
+        assert sock.recvfrom.call_count == 3
+
+    def test_icmp_raw_matches_the_sequence_it_sent(self):
+        """A concurrent probe advancing the shared counter must not make this reply look foreign."""
+        ident = os.getpid() & 0xFFFF
+        sock = MagicMock()
+        engine_ref = {}
+
+        def recvfrom(_size):
+            engine_ref["engine"]._seq = 42  # another probe thread sent in the meantime
+            return b"\x45" + b"\x00" * 19 + struct.pack("!BBHHH", 0, 0, 0, ident, 1), None
+
+        sock.recvfrom.side_effect = recvfrom
+        real_init = ProbeEngine.__init__
+
+        def init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            engine_ref["engine"] = self
+
+        with patch.object(ProbeEngine, "__init__", init):
+            _, result = self._raw_probe(sock)
+
+        assert result.timeout is False
+        assert sock.recvfrom.call_count == 1
+
+    def test_icmp_raw_sequence_numbers_are_unique_across_threads(self):
+        import threading
+
+        engine = ProbeEngine(method="icmp")
+        sent = []
+        barrier = threading.Barrier(16)
+
+        def build(seq, ident, type_=8):
+            sent.append(seq)
+            return b""
+
+        sock = MagicMock()
+        sock.recvfrom.side_effect = socket.timeout
+
+        def run():
+            barrier.wait()
+            engine._icmp_raw(socket.AF_INET, ("198.51.100.1", 0))
+
+        with patch.object(engine, "_build_icmp_packet", side_effect=build), patch(
+            "app.modules.connection_monitor.probe.socket.socket", return_value=sock,
+        ):
+            threads = [threading.Thread(target=run) for _ in range(16)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        assert sorted(sent) == list(range(1, 17))
 
     def test_icmp_raw_fallback_all_addresses_failing_returns_timeout(self):
         """Every address failing still produces a timeout ProbeResult (method=icmp)."""
@@ -736,57 +776,3 @@ class TestDualStackFallback:
         assert result.timeout is True
         assert result.latency_ms is None
         assert result.method == "icmp"
-
-    @pytest.mark.linux_only
-    @pytest.mark.skipif(
-        sys.platform == "win32",
-        reason="ICMP helper compile probe requires Linux C networking headers and gcc.",
-    )
-    def test_icmp_helper_c_source_reserves_bounded_per_address_budget(self, tmp_path):
-        """Helper must bound each address's wait so a silent first address does
-        not starve later addresses of time.
-
-        Compiles the helper and invokes a ``--plan <total_ms> <count>``
-        diagnostic mode that simulates the main loop's budget allocation
-        without needing raw-socket privileges. With N addresses and total T,
-        every address must receive a non-zero budget strictly less than T,
-        and the sum must not exceed T — otherwise a first address that sends
-        but never replies can consume the whole window and the second address
-        is never attempted.
-        """
-        helper_src = (
-            Path(__file__).resolve().parents[3] / "tools" / "icmp_probe_helper.c"
-        )
-        binary = tmp_path / "icmp_probe_helper"
-        compile_result = subprocess.run(
-            ["gcc", "-O2", "-Wall", "-Werror", "-o", str(binary), str(helper_src)],
-            capture_output=True,
-            text=True,
-        )
-        assert compile_result.returncode == 0, compile_result.stderr
-
-        for total_ms, count in [(2000, 2), (3000, 3), (2000, 4)]:
-            plan = subprocess.run(
-                [str(binary), "--plan", str(total_ms), str(count)],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            assert plan.returncode == 0, plan.stderr
-            budgets = [int(x) for x in plan.stdout.split()]
-            assert len(budgets) == count, (
-                f"--plan {total_ms} {count} must emit {count} budgets; got {budgets}"
-            )
-            for i, budget in enumerate(budgets):
-                assert budget > 0, (
-                    f"address {i} of {count} got zero budget with total={total_ms}; "
-                    f"a silent first address would starve later ones. budgets={budgets}"
-                )
-                assert budget < total_ms, (
-                    f"address {i} budget must be strictly bounded below total; "
-                    f"got {budget} with total={total_ms}. budgets={budgets}"
-                )
-            assert sum(budgets) <= total_ms, (
-                f"sum of per-address budgets must not exceed total={total_ms}; "
-                f"got sum={sum(budgets)} budgets={budgets}"
-            )

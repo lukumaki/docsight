@@ -20,8 +20,8 @@ def test_modal_focus_trap_escape_and_return_focus(demo_page):
 
     modal = demo_page.locator("#entry-modal")
     expect(modal).to_be_visible()
-    expect(modal).to_have_attribute("role", "dialog")
-    expect(modal).to_have_attribute("aria-modal", "true")
+    # A native dialog opened with showModal() is a modal dialog without extra ARIA.
+    assert modal.evaluate("el => el.tagName === 'DIALOG' && el.matches(':modal') && !el.hasAttribute('role')")
 
     focused_inside = demo_page.evaluate(
         """
@@ -69,8 +69,8 @@ def test_settings_backup_browser_uses_accessible_modal_contract(settings_page):
 
     modal = settings_page.locator("#browse-modal")
     expect(modal).to_be_visible()
-    expect(modal).to_have_attribute("role", "dialog")
-    expect(modal).to_have_attribute("aria-modal", "true")
+    # A native dialog opened with showModal() is a modal dialog without extra ARIA.
+    assert modal.evaluate("el => el.tagName === 'DIALOG' && el.matches(':modal') && !el.hasAttribute('role')")
     expect(modal).to_have_attribute("aria-labelledby", "browse-modal-title")
     expect(modal.locator("#browse-selected-path")).to_be_visible()
     expect(modal.locator("#browse-status")).to_be_visible()
@@ -109,7 +109,7 @@ def test_styled_confirm_dialog_replaces_native_confirm_for_speedtest_cache(setti
 
     confirm_modal = settings_page.locator("#docsight-confirm-modal")
     expect(confirm_modal).to_be_visible()
-    expect(confirm_modal).to_have_attribute("role", "dialog")
+    assert confirm_modal.evaluate("el => el.matches(':modal') && !el.hasAttribute('role')")
     expect(confirm_modal).to_contain_text("Clear")
     expect(confirm_modal.get_by_role("button", name="Cancel")).to_be_visible()
     assert native_dialogs == []
@@ -207,9 +207,11 @@ def test_report_modal_frames_isp_ready_evidence_builder(demo_page):
     expect(modal.get_by_role("heading", name="ISP-ready evidence package")).to_be_visible()
     expect(modal).to_contain_text("Build a local evidence package for ISP support or complaint escalation.")
     expect(modal).to_contain_text("Signal summary")
-    expect(modal).to_contain_text("Incident timeline and journal notes")
-    expect(modal).to_contain_text("BQM, SmokePing, and Speedtest evidence when available")
     expect(modal).to_contain_text("Generated locally")
+    expect(modal).to_contain_text("does not send it to your ISP automatically")
+    # Opened from the navigation the report covers a rolling period, not a fixed problem window.
+    expect(modal.locator("#report-days-field")).to_be_visible()
+    expect(modal.locator("#report-fixed-scope")).to_be_hidden()
     expect(modal.get_by_role("button", name="Build evidence package")).to_be_visible()
 
 
@@ -237,16 +239,22 @@ def test_report_pdf_download_preserves_customer_details_e2e(demo_page):
     modal.locator("#report-name").fill("Max Mustermann")
     modal.locator("#report-number").fill("KD-123456")
     modal.locator("#report-address").fill("Musterstraße 1, 12345 Musterstadt")
-    modal.get_by_role("button", name="Build evidence package").click()
+    modal.locator("#report-days").select_option("14")
+    with demo_page.expect_request("**/api/complaint?**") as complaint_request:
+        modal.get_by_role("button", name="Build evidence package").click()
     expect(modal.get_by_role("button", name="Download PDF package")).to_be_visible()
 
     with demo_page.expect_request("**/api/report?**") as report_request:
         modal.get_by_role("button", name="Download PDF package").click()
 
-    params = parse_qs(urlparse(report_request.value.url).query)
-    assert params["name"] == ["Max Mustermann"]
-    assert params["number"] == ["KD-123456"]
-    assert params["address"] == ["Musterstraße 1, 12345 Musterstadt"]
+    for request in (complaint_request.value, report_request.value):
+        params = parse_qs(urlparse(request.url).query, keep_blank_values=True)
+        # Both requests cover the same rolling period and no fixed window.
+        assert params["days"] == ["14"]
+        assert "from" not in params and "to" not in params
+        assert params["name"] == ["Max Mustermann"]
+        assert params["number"] == ["KD-123456"]
+        assert params["address"] == ["Musterstraße 1, 12345 Musterstadt"]
 
 
 def test_saved_report_defaults_survive_reload_and_modal_edits_are_request_local(
@@ -273,6 +281,8 @@ def test_saved_report_defaults_survive_reload_and_modal_edits_are_request_local(
     for field_id, value in saved.items():
         expect(page.locator(f"#{field_id}")).to_have_value(value)
 
+    config_writes = []
+    page.on("request", lambda request: request.method != "GET" and "/api/config" in request.url and config_writes.append(request.url))
     page.goto(configured_server, wait_until="networkidle")
     reveal_in_nav(page, "#report-link").click()
     modal = page.locator("#report-modal")
@@ -307,23 +317,30 @@ def test_saved_report_defaults_survive_reload_and_modal_edits_are_request_local(
     )
     modal.locator("#report-name").fill("One-report edit")
     modal.locator("#report-number").fill("")
+    modal.locator("#report-address").fill("One-report street")
     with page.expect_request("**/api/complaint?**") as report_request:
         modal.get_by_role("button", name="Build evidence package").click()
     params = parse_qs(urlparse(report_request.value.url).query, keep_blank_values=True)
     assert params["name"] == ["One-report edit"]
     assert params["number"] == [""]
-    assert params["address"] == [saved["report_customer_address"]]
+    assert params["address"] == ["One-report street"]
 
+    # Reopening, and loading the page again, shows the saved defaults, not the edits.
     page.evaluate("closeReportModal()")
-    reveal_in_nav(page, "#report-link").click()
-    expect(modal.locator("#report-name")).to_have_value(saved["report_customer_name"])
-    expect(modal.locator("#report-number")).to_have_value(saved["report_customer_number"])
-    expect(modal.locator("#report-address")).to_have_value(saved["report_customer_address"])
+    for reload in (False, True):
+        if reload:
+            page.reload(wait_until="networkidle")
+        reveal_in_nav(page, "#report-link").click()
+        expect(modal.locator("#report-name")).to_have_value(saved["report_customer_name"])
+        expect(modal.locator("#report-number")).to_have_value(saved["report_customer_number"])
+        expect(modal.locator("#report-address")).to_have_value(saved["report_customer_address"])
+    storage = page.evaluate("JSON.stringify([localStorage, sessionStorage])")
+    assert not any(value.splitlines()[0] in storage for value in ("One-report", *saved.values()))
+    assert config_writes == []
 
 
 def test_report_modal_shows_generation_success_and_error_states(demo_page):
     """Report generation exposes progress, success, and actionable error states in the modal."""
-    request_urls = []
     demo_page.route(
         "**/api/complaint?**",
         lambda route: route.fulfill(
@@ -347,6 +364,7 @@ def test_report_modal_shows_generation_success_and_error_states(demo_page):
     expect(modal.locator("#report-step1")).to_be_visible()
     expect(modal.locator("#report-step2")).not_to_be_visible()
     expect(modal.locator("#report-builder-status")).to_have_text("")
+    expect(modal.locator("#report-builder-status")).not_to_have_class(re.compile(r"\bis-"))
     expect(modal.locator("#report-complaint-text")).to_have_value("")
     expect(modal.get_by_role("button", name="Build evidence package")).to_be_visible()
     expect(modal.get_by_role("button", name="Copy letter text")).not_to_be_visible()
@@ -365,6 +383,7 @@ def test_report_modal_shows_generation_success_and_error_states(demo_page):
     modal.get_by_role("button", name="Build evidence package").click()
 
     expect(modal.locator("#report-builder-status")).to_contain_text("No report data is available for this period")
+    expect(modal.locator("#report-builder-status")).to_have_class(re.compile(r"\bis-error\b"))
     expect(modal.locator("#report-step1")).to_be_visible()
 
 
@@ -434,6 +453,7 @@ def test_integration_setup_modals_are_guided_and_actionable(demo_page):
         expect(modal.get_by_role("button", name=copy_label)).to_be_visible()
         modal.get_by_role("button", name=validate_label).click()
         expect(modal.locator(".setup-validation-status")).to_contain_text(status_text)
+        expect(modal.locator(".setup-validation-status")).to_have_class(re.compile(r"\bis-progress\b"))
         demo_page.keyboard.press("Escape")
         expect(modal).not_to_be_visible()
 
@@ -694,12 +714,14 @@ def test_ai_export_redaction_copy_and_download_states(demo_page):
     assert "fritzbox.local" not in redacted_text
     assert "K-123456" not in redacted_text
     assert "dennis@example.net" not in redacted_text
+    assert "dennis" not in redacted_text
     assert "[redacted-ip]" in redacted_text
     assert "[redacted-hostname]" in redacted_text
     assert "[redacted-customer]" in redacted_text
 
     modal.get_by_role("button", name="Copy export").click()
     expect(modal.locator("#export-status")).to_contain_text("Export copied")
+    expect(modal.locator("#export-status")).to_have_class(re.compile(r"\bis-success\b"))
     copied = demo_page.evaluate("window.__copiedExportText")
     assert "203.0.113.45" not in copied
     assert "2001:db8::42" not in copied
@@ -777,6 +799,11 @@ def test_dashboard_toast_shows_below_the_top_bar_and_hides_again(demo_page):
     assert toast.evaluate("node => getComputedStyle(node).position") == "fixed"
     top_bar = demo_page.locator("#topnav").bounding_box()
     assert toast.bounding_box()["y"] >= top_bar["y"] + top_bar["height"]
+    # Scrolled, the offline banner (shown only offline) must not cover the sticky top bar.
+    demo_page.mouse.wheel(0, 400)
+    banner = demo_page.locator("#offline-status-banner")
+    if banner.is_visible():
+        assert demo_page.locator("#topnav").bounding_box()["y"] >= banner.bounding_box()["y"] + banner.bounding_box()["height"] - 0.5
 
     demo_page.evaluate("showToast('Network error', 'error')")
     expect(toast).to_have_class(re.compile(r"\btoast-error\b"))
@@ -800,5 +827,51 @@ def test_report_modal_closes_on_escape_and_backdrop_but_not_from_inside(demo_pag
     modal.locator("#report-modal-title").click()
     expect(modal).to_be_visible()
     box = modal.locator(".modal").bounding_box()
+    # A text selection that starts in the panel and ends on the backdrop keeps it open.
+    title = modal.locator("#report-modal-title").bounding_box()
+    demo_page.mouse.move(title["x"] + 4, title["y"] + title["height"] / 2)
+    demo_page.mouse.down()
+    demo_page.mouse.move(box["x"] / 2, box["y"] + box["height"] / 2, steps=5)
+    demo_page.mouse.up()
+    expect(modal).to_be_visible()
     demo_page.mouse.click(box["x"] / 2, box["y"] + box["height"] / 2)
     expect(modal).not_to_be_visible()
+
+
+def test_page_behind_an_open_modal_does_not_scroll(demo_page):
+    demo_page.set_viewport_size({"width": 1280, "height": 700})
+    _open_journal(demo_page)
+    demo_page.get_by_role("button", name="New Entry").click()
+    expect(demo_page.locator("#entry-modal")).to_be_visible()
+    before = demo_page.evaluate("scrollY")
+    # Wheel over the backdrop, outside the dialog box.
+    demo_page.mouse.move(20, 350)
+    demo_page.mouse.wheel(0, 800)
+    demo_page.wait_for_timeout(300)
+    assert demo_page.evaluate("scrollY") == before
+    assert demo_page.evaluate("getComputedStyle(document.documentElement).overflow") == "hidden"
+    demo_page.keyboard.press("Escape")
+    expect(demo_page.locator("#entry-modal")).to_be_hidden()
+    assert demo_page.evaluate("getComputedStyle(document.documentElement).overflow") != "hidden"
+
+
+def test_journal_entry_asks_before_discarding_a_typed_description(demo_page):
+    _open_journal(demo_page)
+    demo_page.get_by_role("button", name="New Entry").click()
+    modal = demo_page.locator("#entry-modal")
+    expect(modal).to_be_visible()
+    demo_page.locator("#entry-desc").fill("Outage since 8 pm, modem blinking")
+
+    demo_page.keyboard.press("Escape")
+    confirm = demo_page.locator("#docsight-confirm-modal")
+    expect(confirm).to_be_visible()
+    confirm.get_by_role("button", name="Keep editing").click()
+    expect(confirm).to_be_hidden()
+    expect(modal).to_be_visible()
+    expect(demo_page.locator("#entry-desc")).to_have_value("Outage since 8 pm, modem blinking")
+
+    # A press and release on the backdrop asks too.
+    demo_page.mouse.click(5, 5)
+    expect(confirm).to_be_visible()
+    confirm.get_by_role("button", name="Discard").click()
+    expect(modal).to_be_hidden()

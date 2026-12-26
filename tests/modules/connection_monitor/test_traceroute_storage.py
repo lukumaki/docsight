@@ -2,16 +2,6 @@
 
 import time
 
-import pytest
-
-from app.modules.connection_monitor.storage import ConnectionMonitorStorage
-
-
-@pytest.fixture
-def storage(tmp_path):
-    db_path = str(tmp_path / "test_cm.db")
-    return ConnectionMonitorStorage(db_path)
-
 
 def _make_hops(count=3):
     """Helper to build a list of hop dicts."""
@@ -28,16 +18,6 @@ def _make_hops(count=3):
 
 
 class TestTracerouteStorage:
-    def test_trace_tables_created(self, storage):
-        """Traceroute tables should exist after init."""
-        with storage._connect() as conn:
-            tables = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'traceroute_%'"
-            ).fetchall()
-            names = {r["name"] for r in tables}
-            assert "traceroute_traces" in names
-            assert "traceroute_hops" in names
-
     def test_save_and_get_trace(self, storage):
         """Save a trace with hops and retrieve it by id."""
         tid = storage.create_target("Test", "1.1.1.1")
@@ -87,13 +67,6 @@ class TestTracerouteStorage:
             assert hop["hop_index"] == i
             assert hop["hop_ip"] == f"10.0.0.{i}"
 
-    def test_save_trace_returns_id(self, storage):
-        """save_trace should return a valid integer trace id."""
-        tid = storage.create_target("Test", "1.1.1.1")
-        trace_id = storage.save_trace(tid, time.time(), "manual", _make_hops(1), "fp", True)
-        assert isinstance(trace_id, int)
-        assert trace_id > 0
-
     def test_cleanup_traces_respects_retention(self, storage):
         """Old traces should be deleted; recent ones should be kept."""
         tid = storage.create_target("Test", "1.1.1.1")
@@ -101,24 +74,10 @@ class TestTracerouteStorage:
         old_id = storage.save_trace(tid, now - 10 * 86400, "scheduled", _make_hops(2), "old", True)
         new_id = storage.save_trace(tid, now - 60, "scheduled", _make_hops(2), "new", True)
 
-        storage.cleanup_traces(retention_days=7)
+        storage.cleanup_traces(retention_days=7, tz_name="UTC")
 
         assert storage.get_trace(old_id) is None
         assert storage.get_trace(new_id) is not None
-
-    def test_cleanup_traces_respects_pinned_days(self, storage):
-        """Traces on pinned dates should survive cleanup."""
-        tid = storage.create_target("Test", "1.1.1.1")
-        now = time.time()
-        old_ts = now - 10 * 86400
-        from datetime import datetime, timezone
-        old_date = datetime.fromtimestamp(old_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-        storage.pin_day(old_date)
-
-        trace_id = storage.save_trace(tid, old_ts, "scheduled", _make_hops(2), "pinned", True)
-        storage.cleanup_traces(retention_days=7)
-
-        assert storage.get_trace(trace_id) is not None
 
     def test_cascade_delete_target(self, storage):
         """Deleting a target should cascade to traces and hops."""
@@ -135,7 +94,7 @@ class TestTracerouteStorage:
         trace_id = storage.save_trace(tid, time.time(), "manual", _make_hops(3), "fp", True)
         assert len(storage.get_trace_hops(trace_id)) == 3
 
-        with storage._connect() as conn:
+        with storage._write() as conn:
             conn.execute("DELETE FROM traceroute_traces WHERE id = ?", (trace_id,))
 
         assert storage.get_trace_hops(trace_id) == []

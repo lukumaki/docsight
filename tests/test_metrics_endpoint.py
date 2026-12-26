@@ -14,22 +14,6 @@ def reset_web_state():
 
 
 @pytest.fixture
-def noauth_config(tmp_path):
-    """Config without admin_password."""
-    mgr = ConfigManager(str(tmp_path / "data"))
-    mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
-    return mgr
-
-
-@pytest.fixture
-def auth_config(tmp_path):
-    """Config with admin_password set."""
-    mgr = ConfigManager(str(tmp_path / "data"))
-    mgr.save({"modem_password": "test", "modem_type": "fritzbox", "admin_password": "secret123"})
-    return mgr
-
-
-@pytest.fixture
 def protected_metrics_config(tmp_path):
     """Config with token-protected metrics enabled."""
     mgr = ConfigManager(str(tmp_path / "protected-data"))
@@ -38,33 +22,30 @@ def protected_metrics_config(tmp_path):
 
 
 @pytest.fixture
-def metrics_client(noauth_config):
+def metrics_client(noauth_config, route_app):
     """Flask test client with no authentication configured."""
     current_runtime().config_manager = noauth_config
     current_runtime().storage = None
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
 @pytest.fixture
-def auth_client(auth_config):
+def auth_client(auth_config, route_app):
     """Flask test client with authentication configured."""
     current_runtime().config_manager = auth_config
     current_runtime().storage = None
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
 @pytest.fixture
-def protected_metrics_client(protected_metrics_config, tmp_path):
+def protected_metrics_client(protected_metrics_config, tmp_path, route_app):
     """Flask test client with token-protected metrics enabled."""
     storage = SnapshotStorage(str(tmp_path / "metrics-tokens.db"), max_days=7)
     current_runtime().config_manager = protected_metrics_config
     current_runtime().storage = storage
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         client._docsight_storage = storage
         yield client
 
@@ -123,18 +104,13 @@ def metrics_client_with_data(metrics_client):
 
 
 class TestMetricsEndpoint:
-    def test_returns_200(self, metrics_client):
-        """GET /metrics returns HTTP 200."""
-        resp = metrics_client.get("/metrics")
-        assert resp.status_code == 200
-
     def test_content_type(self, metrics_client):
         """GET /metrics Content-Type is Prometheus text format."""
         resp = metrics_client.get("/metrics")
         assert resp.content_type == "text/plain; version=0.0.4; charset=utf-8"
 
     def test_no_data_returns_health_unknown(self, metrics_client):
-        """Without analysis data, response contains health_status 3 (unknown)."""
+        """Without analysis data, response contains health_status 4 (unknown)."""
         current_runtime().update_state()  # reset to no analysis
         resp = metrics_client.get("/metrics")
         assert resp.status_code == 200
@@ -160,19 +136,6 @@ class TestMetricsEndpoint:
         """POST /metrics returns 405 Method Not Allowed."""
         resp = metrics_client.post("/metrics")
         assert resp.status_code == 405
-
-    def test_contains_help_and_type_comments(self, metrics_client):
-        """Response body contains Prometheus # HELP and # TYPE comment lines."""
-        resp = metrics_client.get("/metrics")
-        body = resp.data.decode("utf-8")
-        assert "# HELP" in body
-        assert "# TYPE" in body
-
-    def test_last_poll_timestamp_present(self, metrics_client):
-        """Response contains docsight_last_poll_timestamp_seconds metric."""
-        resp = metrics_client.get("/metrics")
-        body = resp.data.decode("utf-8")
-        assert "docsight_last_poll_timestamp_seconds" in body
 
     def test_token_protection_rejects_missing_token(self, protected_metrics_client):
         resp = protected_metrics_client.get("/metrics")

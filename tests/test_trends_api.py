@@ -12,10 +12,7 @@ from app.modules.connection_monitor.storage import ConnectionMonitorStorage
 from app.modules.speedtest.storage import SpeedtestStorage
 from app.storage import SnapshotStorage
 from app.runtime import current_runtime
-
-
-def _utc_ts(delta: timedelta) -> str:
-    return (datetime.now(timezone.utc) - delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+from tests.conftest import insert_snapshot as _insert_snapshot, utc_ts as _utc_ts
 
 
 def _analysis(
@@ -44,21 +41,8 @@ def _analysis(
     }
 
 
-def _insert_snapshot(storage, analysis, timestamp):
-    with sqlite3.connect(storage.db_path) as conn:
-        conn.execute(
-            "INSERT INTO snapshots (timestamp, summary_json, ds_channels_json, us_channels_json) VALUES (?, ?, ?, ?)",
-            (
-                timestamp,
-                json.dumps(analysis["summary"]),
-                json.dumps(analysis["ds_channels"]),
-                json.dumps(analysis["us_channels"]),
-            ),
-        )
-
-
 @pytest.fixture
-def client(tmp_path):
+def client(tmp_path, route_app):
     db_path = str(tmp_path / "api.db")
     storage = SnapshotStorage(db_path, max_days=120)
     data_dir = str(tmp_path / "data")
@@ -66,8 +50,7 @@ def client(tmp_path):
     manager.save({"modem_password": "test", "modem_type": "fritzbox"})
     current_runtime().config_manager = manager
     current_runtime().storage = storage
-    app.config["TESTING"] = True
-    with app.test_client() as flask_client:
+    with route_app.test_client() as flask_client:
         yield flask_client, storage
 
 
@@ -174,6 +157,17 @@ class TestTrendsRangeEndpoint:
         for range_name in ("day", "week", "month"):
             resp = flask_client.get(f"/api/trends?range={range_name}")
             assert resp.status_code == 200, range_name
+
+    @pytest.mark.parametrize("query", ["", "&date="])
+    def test_legacy_day_defaults_to_today_in_the_configured_timezone(self, client, monkeypatch, query):
+        flask_client, storage = client
+        current_runtime().config_manager.save({"timezone": "Pacific/Kiritimati"})
+        days = []
+        monkeypatch.setattr("app.blueprints.data_bp.local_today", lambda tz: days.append(tz) or "2026-10-03")
+        monkeypatch.setattr(storage, "get_intraday_data", lambda day: days.append(day) or [])
+
+        assert flask_client.get(f"/api/trends?range=day{query}").status_code == 200
+        assert days == ["Pacific/Kiritimati", "2026-10-03"]
 
     def test_normalized_ranges_ignore_legacy_date_parameter(self, client):
         flask_client, storage = client

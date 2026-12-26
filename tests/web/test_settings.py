@@ -5,12 +5,31 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from bs4 import BeautifulSoup
 
 from app.config import ConfigManager
-from app.module_loader import register_module_config
+from app.module_config_registry import register_module_config
 from app.runtime import current_runtime
 from app import config as config_module
+from tests.test_auth import _login
+from tests.test_bqm import single_module_loader
+
+SMART_CAPTURE_SELECTS = [
+    "sc_trigger_modulation_direction",
+    "sc_trigger_modulation_min_qam",
+    "sc_trigger_health_level",
+]
+SMART_CAPTURE_INPUTS = [
+    "sc_trigger_error_spike_min_delta",
+    "sc_trigger_packet_loss_min_pct",
+    "sc_global_cooldown",
+    "sc_trigger_cooldown",
+    "sc_max_actions_per_hour",
+    "sc_speedtest_min_interval",
+    "sc_speedtest_max_actions_per_day",
+    "sc_speedtest_match_window",
+]
 
 
 def _rendered_panel(html: str, panel_id: str):
@@ -18,17 +37,6 @@ def _rendered_panel(html: str, panel_id: str):
     panel = soup.find(id=panel_id)
     assert panel is not None
     return panel
-
-
-def _login(client, password):
-    current_runtime().login_rate_limiter.prune(float("inf"))
-    response = client.get("/login")
-    csrf_token = re.search(rb'name="csrf_token" value="([^"]+)"', response.data)
-    assert csrf_token
-    client.post(
-        "/login",
-        data={"password": password, "csrf_token": csrf_token.group(1).decode("utf-8")},
-    )
 
 
 class TestSettingsRoute:
@@ -77,6 +85,7 @@ class TestSettingsRoute:
         module = SimpleNamespace(
             id="community.runtime",
             name="Runtime Module",
+            version="1.0.0",
             menu={},
             enabled=True,
             has_css=False,
@@ -84,21 +93,8 @@ class TestSettingsRoute:
             template_paths={"settings": "settings/about.html"},
         )
 
-        class Loader:
-            @staticmethod
-            def get_enabled_modules():
-                return [module]
-
-            @staticmethod
-            def get_modules():
-                return [module]
-
-            @staticmethod
-            def get_theme_modules():
-                return []
-
         previous_loader = current_runtime().module_loader
-        current_runtime().module_loader = Loader()
+        current_runtime().module_loader = single_module_loader(module)
         try:
             response = client.get("/settings?lang=en")
         finally:
@@ -158,7 +154,7 @@ class TestSettingsRoute:
         assert "Shows manual BNetzA uploads and evidence on the dashboard" in html
         assert "use BNetzA File Watcher for automatic imports" in html
 
-        manifest_path = Path("app/modules/bnetz/manifest.json")
+        manifest_path = Path(__file__).resolve().parents[2] / "app/modules/bnetz/manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         assert manifest["name"] == "BNetzA File Watcher Module"
         assert "Automatic import module for BNetzA PDFs/CSVs" in manifest["description"]
@@ -166,7 +162,7 @@ class TestSettingsRoute:
     def test_settings_connection_includes_segment_toggle_for_fritzbox(self, client):
         resp = client.get("/settings?lang=en")
         assert resp.status_code == 200
-        assert b"Collect segment utilization" in resp.data
+        assert b'id="segment_utilization_enabled-title">Segment Utilization</span>' in resp.data
         assert b'name="segment_utilization_enabled"' in resp.data
 
     def test_settings_modules_shows_segment_disabled_status(self, client, config_mgr):
@@ -175,7 +171,7 @@ class TestSettingsRoute:
         resp = client.get("/settings?lang=en")
         assert resp.status_code == 200
         assert b"Segment Utilization" in resp.data
-        assert b"Disabled" in resp.data
+        assert not BeautifulSoup(resp.data, "html.parser").find(id="segment_utilization_enabled").has_attr("checked")
 
     def test_settings_render_in_the_app_shell_with_a_section_index(self, client):
         resp = client.get("/settings?lang=en")
@@ -299,7 +295,7 @@ class TestSettingsRoute:
         assert 'id="dot-notifications"' not in html
 
     def test_settings_mqtt_status_indicator_starts_hidden_and_live(self):
-        template = Path("app/modules/mqtt/templates/mqtt_settings.html").read_text(
+        template = (Path(__file__).resolve().parents[2] / "app/modules/mqtt/templates/mqtt_settings.html").read_text(
             encoding="utf-8"
         )
         status = BeautifulSoup(template, "html.parser").select_one("#mqtt-status")
@@ -319,23 +315,10 @@ class TestSettingsRoute:
         scoped_html = smart_capture + guardrails
 
         assert 'class="form-group"' not in scoped_html
-        for control_id in [
-            "sc_trigger_modulation_direction",
-            "sc_trigger_modulation_min_qam",
-            "sc_trigger_health_level",
-        ]:
+        for control_id in SMART_CAPTURE_SELECTS:
             assert re.search(rf'<select[^>]+class="form-input form-select"[^>]+id="{control_id}"', scoped_html)
             assert re.search(rf'<label[^>]+class="form-label"[^>]+for="{control_id}"', scoped_html)
-        for control_id in [
-            "sc_trigger_error_spike_min_delta",
-            "sc_trigger_packet_loss_min_pct",
-            "sc_global_cooldown",
-            "sc_trigger_cooldown",
-            "sc_max_actions_per_hour",
-            "sc_speedtest_min_interval",
-            "sc_speedtest_max_actions_per_day",
-            "sc_speedtest_match_window",
-        ]:
+        for control_id in SMART_CAPTURE_INPUTS:
             assert re.search(rf'<input[^>]+class="form-input"[^>]+id="{control_id}"', scoped_html)
             assert re.search(rf'<label[^>]+class="form-label"[^>]+for="{control_id}"', scoped_html)
 
@@ -356,6 +339,25 @@ class TestSettingsRoute:
         assert 'value=""' in admin_input
         assert 'data-saved-secret="true"' in admin_input
 
+    @pytest.mark.parametrize(("submitted", "expected"), [("0", 0), ("", 3600), ("900", 900)])
+    def test_settings_notify_cooldown_roundtrip(self, client, config_mgr, submitted, expected):
+        def save_and_render(payload):
+            assert client.post("/api/config", json=payload).status_code == 200
+            config_mgr.reload()
+            assert config_mgr.get("notify_cooldown") == expected
+            assert config_mgr.get("notify_cooldown", 3600) == expected
+            resp = client.get("/settings?lang=en")
+            assert resp.status_code == 200
+            rendered = _rendered_panel(resp.get_data(as_text=True), "panel-notifications").select_one(
+                "#notify_cooldown"
+            )["value"]
+            assert rendered == str(expected)
+            return rendered
+
+        rendered_value = save_and_render({"notify_cooldown": submitted})
+        save_and_render({"notify_cooldown": rendered_value, "isp_name": "Telekom"})
+        assert config_mgr.get("isp_name") == "Telekom"
+
 
 class TestSetupRoute:
     def test_setup_redirects_when_configured(self, client):
@@ -363,10 +365,9 @@ class TestSetupRoute:
         assert resp.status_code == 302
         assert "/" == resp.headers["Location"]
 
-    def test_setup_renders_when_unconfigured(self, tmp_path):
+    def test_setup_renders_when_unconfigured(self, tmp_path, app):
         mgr = ConfigManager(str(tmp_path / "data3"))
         current_runtime().config_manager = mgr
-        app.config["TESTING"] = True
         with app.test_client() as c:
             resp = c.get("/setup")
             assert resp.status_code == 200

@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from app.manifest_contract import validate_manifest_contract
 
 
@@ -34,6 +36,16 @@ def test_dialogs_are_a_template_contribution():
     assert validate_manifest_contract(manifest) == []
 
 
+@pytest.mark.parametrize(("field", "value", "errors"), [
+    ("trustedTypes", True, []), ("trustedTypes", False, []),
+    ("trustedTypes", "true", ["'trustedTypes' must be true or false"]),
+    ("trustedTypes", 1, ["'trustedTypes' must be true or false"]),
+    ("type", [], ["Invalid type '[]': must be one of ['analysis', 'driver', 'integration', 'theme']"]),
+])
+def test_field_values_are_reported_not_raised(field, value, errors):
+    assert validate_manifest_contract({**_valid_manifest(), field: value}) == errors
+
+
 def test_contract_cli_validates_manifests_without_loading_application(tmp_path):
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(json.dumps(_valid_manifest()), encoding="utf-8")
@@ -48,6 +60,15 @@ def test_contract_cli_validates_manifests_without_loading_application(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert "Manifest validation passed" in result.stdout
+
+
+def test_contract_loaded_by_path_keeps_the_callers_import_path(tmp_path):
+    script = (
+        "import runpy, sys; sys.path.insert(0, 'caller'); "
+        f"runpy.run_path({str(ROOT / 'app' / 'manifest_contract.py')!r}); print(sys.path[0])"
+    )
+    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "caller"
 
 
 def test_contract_function_rejects_unknown_capability():

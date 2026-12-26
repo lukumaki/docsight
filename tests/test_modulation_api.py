@@ -9,6 +9,7 @@ import pytest
 from app.config import ConfigManager
 from app.storage import SnapshotStorage
 from app.app_factory import create_app, default_module_loader_factory
+from tests.conftest import OPEN_INSTANCE_ENVIRON
 
 
 def _ts_days_ago(days):
@@ -30,7 +31,7 @@ def client_no_storage(config_mgr):
     app = create_app(
         config_manager=config_mgr,
         module_loader_factory=default_module_loader_factory(config_mgr, search_paths=[]),
-        environ={}, testing=True,
+        environ=dict(OPEN_INSTANCE_ENVIRON), testing=True,
     )
     with app.test_client() as client:
         yield client
@@ -45,7 +46,7 @@ def client_with_storage(tmp_path, config_mgr):
         config_manager=config_mgr,
         storage=storage,
         module_loader_factory=default_module_loader_factory(config_mgr, search_paths=[]),
-        environ={}, testing=True,
+        environ=dict(OPEN_INSTANCE_ENVIRON), testing=True,
     )
     with app.test_client() as client:
         yield client, storage
@@ -348,6 +349,14 @@ class TestIntradayEndpoint:
         data = resp.get_json()
         assert "disclaimer" in data
 
+    @pytest.mark.parametrize("date", ["yesterday", "2026-13-01", "2026-03-01T00:00", "2026-3-1", "0001-01-01",
+                                      "9999-12-31"])
+    def test_invalid_date_returns_400(self, client_with_storage, date):
+        client, _ = client_with_storage
+        resp = client.get(f"/api/modulation/intraday?date={date}")
+        assert resp.status_code == 400
+        assert resp.get_json() == {"error": "Invalid date format, expected YYYY-MM-DD"}
+
 
 # ── Trend endpoint (legacy) ──
 
@@ -475,6 +484,27 @@ class TestTrendEndpoint:
         assert data[0]["health_index"] < 100.0
 
 
+
+
+@pytest.mark.parametrize("endpoint", ["distribution", "trend", "intraday"])
+def test_mixed_historical_and_current_channel_ids(client_with_storage, endpoint):
+    client, storage = client_with_storage
+    day = _ts_days_ago(1)[:10]
+    # Older releases stored string IDs or only a frequency; current snapshots store integers.
+    _store_snapshot(storage, f"{day}T10:00:00Z", us_channels=[
+        {"channel_id": "1", "modulation": "64QAM", "docsis_version": "3.1"},
+        {"modulation": "16QAM", "docsis_version": "3.1", "frequency": "37 MHz"},
+    ])
+    _store_snapshot(storage, f"{day}T11:00:00Z", us_channels=[
+        {"channel_id": 1, "modulation": "64QAM", "docsis_version": "3.1"},
+    ])
+    resp = client.get(f"/api/modulation/{endpoint}?date={day}")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    if endpoint == "distribution":
+        assert data["protocol_groups"][0]["channel_ids"] == [1, "1", "37 MHz"]
+    if endpoint == "intraday":
+        assert [ch["channel_id"] for ch in data["protocol_groups"][0]["channels"]] == [1, "1", "37 MHz"]
 
 
 # ── JSON response format ──

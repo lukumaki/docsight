@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Literal
+from typing import Any, Literal
 
 Direction = Literal["ds", "us", "downstream", "upstream", "DS", "US"]
 DocsisChannelFamily = Literal["sc_qam", "ofdm", "ofdma", "unknown"]
+
+# CableLabs DOCSIS 3.1 PHY (CM-SP-PHYv3.1-I08, section 7.4.12.2): P1.6min,
+# the lowest equivalent channel power per 1.6 MHz a cable modem transmits.
+# Drivers report OFDMA power per 1.6 MHz or higher (6.4 MHz equivalent, total
+# power), so a reported OFDMA level below it is not a real transmit level.
+OFDMA_MIN_PLAUSIBLE_POWER_DBMV = 17.0
 
 # QAM hierarchy: higher value = better modulation
 QAM_ORDER = {
@@ -29,6 +36,22 @@ _MODULATION_THRESHOLD_ALIASES = {
     "OFDM": "4096QAM",
     "OFDMA": "4096QAM",
 }
+_DIRECTION_FAMILIES = {"ds": ("sc_qam", "ofdm"), "us": ("sc_qam", "ofdma")}
+
+# Severity order of per-channel health and of the overall summary health.
+CHANNEL_HEALTH_RANK = {"good": 0, "tolerated": 1, "warning": 2, "critical": 3}
+SUMMARY_HEALTH_RANK = {"good": 0, "tolerated": 1, "marginal": 2, "critical": 3}
+
+
+def to_float(value: Any) -> float | None:
+    """Return ``value`` as a finite float, or ``None`` when it cannot be converted or is not finite."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _compact_text(*values: object) -> str:
@@ -112,11 +135,11 @@ def classify_channel_family(direction: Direction, channel: dict) -> DocsisChanne
     profile_text = _compact_text(channel.get("profile_modulation"), channel.get("profileModulation"))
 
     if direction_key == "ds":
-        if "OFDM" in type_text or "OFDMA" in type_text:
+        if "OFDM" in type_text:
             return "ofdm"
         if "SCQAM" in type_text or type_text == "QAM":
             return "sc_qam"
-        if "OFDM" in modulation_text or "OFDMA" in modulation_text:
+        if "OFDM" in modulation_text:
             return "ofdm"
 
         modulation_order = parse_qam_order(modulation_text)
@@ -144,8 +167,6 @@ def classify_channel_family(direction: Direction, channel: dict) -> DocsisChanne
         return "sc_qam"
     if "OFDMA" in modulation_text:
         return "ofdma"
-    if profile_text and is_docsis31_plus:
-        return "ofdma"
     if is_docsis31_plus:
         return "ofdma"
     if parse_qam_order(modulation_text):
@@ -153,6 +174,14 @@ def classify_channel_family(direction: Direction, channel: dict) -> DocsisChanne
     if "3.0" in docsis_version:
         return "sc_qam"
     return "unknown"
+
+
+def stored_or_classified_family(direction: Direction, channel: dict) -> DocsisChannelFamily:
+    """Trust a stored analyzer family only when it is valid for the direction."""
+    family = channel.get("channel_family")
+    if family in _DIRECTION_FAMILIES[_direction_key(direction)]:
+        return family
+    return classify_channel_family(direction, channel)
 
 
 def channel_type_label(direction: Direction, channel: dict, fallback: dict | None = None) -> str:
@@ -178,6 +207,31 @@ def modulation_threshold_key(modulation: object, section: dict, *, default: str 
     if not isinstance(fallback, str) or not fallback:
         fallback = default
     return _MODULATION_THRESHOLD_ALIASES.get(value, fallback)
+
+
+def power_limits(t: dict[str, Any], direction: Literal["ds", "us"]) -> dict[str, Any]:
+    """Return the power limits of one threshold row, filling in bands it leaves out."""
+    default_good, default_crit = ([-4.0, 13.0], [-8.0, 20.0]) if direction == "ds" else ([41.0, 47.0], [35.0, 53.0])
+    good = t.get("good", default_good)
+    warn = t.get("warning", good)
+    crit = t.get("critical", default_crit)
+    return {
+        "good_min": good[0],
+        "good_max": good[1],
+        "warn_min": warn[0],
+        "warn_max": warn[1],
+        "crit_min": crit[0],
+        "crit_max": crit[1],
+    }
+
+
+def snr_limits(t: dict[str, Any]) -> dict[str, Any]:
+    """Return the SNR/MER limits of one threshold row, filling in values it leaves out."""
+    return {
+        "good_min": t.get("good_min", 33.0),
+        "warn_min": t.get("warning_min", t.get("good_min", 33.0)),
+        "crit_min": t.get("critical_min", 29.0),
+    }
 
 
 def sc_qam_capacity_family(direction: Direction, channel: dict) -> Literal["sc_qam", "unsupported"]:

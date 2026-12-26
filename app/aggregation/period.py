@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from app.analyzer import resolve_snr_thresholds
 from app.docsis_utils import classify_channel_family
+from app.error_counters import uncorrectable_channels
 
 from .contract import (
     AGGREGATION_SCHEMA_VERSION,
@@ -18,7 +20,7 @@ from .contract import (
     ThresholdContext,
     Window,
 )
-from .provenance import aggregate_provenance, derive_historical
+from .provenance import aggregate_provenance, derive_diagnostic_notes
 from .window import canonical_utc_timestamp
 
 _AVERAGE_FIELDS = {
@@ -51,13 +53,15 @@ def _content_digest(snapshot: Mapping[str, Any]) -> str:
 def _ordered_snapshots(
     snapshots: Sequence[Mapping[str, Any]],
 ) -> list[Mapping[str, Any]]:
-    return sorted(
-        snapshots,
-        key=lambda snapshot: (
-            canonical_utc_timestamp(snapshot.get("timestamp")),
-            _content_digest(snapshot),
-        ),
-    )
+    timestamps = [canonical_utc_timestamp(snapshot.get("timestamp")) for snapshot in snapshots]
+    counts = Counter(timestamps)
+    # The content digest only breaks ties between snapshots sharing a timestamp.
+    keyed = [
+        ((timestamp, _content_digest(snapshot) if counts[timestamp] > 1 else ""), index)
+        for index, (timestamp, snapshot) in enumerate(zip(timestamps, snapshots))
+    ]
+    keyed.sort(key=lambda item: item[0])
+    return [snapshots[index] for _, index in keyed]
 
 
 def _number(value: Any) -> float | None:
@@ -125,6 +129,19 @@ def _snr_warning_threshold(
     return "missing", None
 
 
+def _counter_increase(values: Sequence[Any]) -> Any:
+    """Net increase of a cumulative counter; a drop is treated as a reset to 0.
+
+    Growth needs two readings, so fewer than two give None rather than a lifetime total.
+    """
+    if len(values) < 2:
+        return None
+    total: Any = 0
+    for prev, cur in zip(values, values[1:]):
+        total += cur - prev if cur >= prev else cur
+    return total
+
+
 def _bad_channels(
     ordered: Sequence[Mapping[str, Any]], direction: str
 ) -> list[tuple[Any, int]]:
@@ -175,7 +192,7 @@ def aggregate_snapshot_period(
         "ds_snr": [],
         "us_power": [],
     }
-    counter_totals = {"ds_correctable_errors": 0, "ds_uncorrectable_errors": 0}
+    counter_series: dict[str, list[Any]] = {"ds_correctable_errors": [], "ds_uncorrectable_errors": []}
     counter_supported = {"ds_correctable_errors": False, "ds_uncorrectable_errors": False}
     health_distribution: dict[Any, int] = {}
     samples: list[dict[str, Any]] = []
@@ -222,14 +239,12 @@ def aggregate_snapshot_period(
             if value is not None:
                 average_values[output_key].append(value)
 
-        for key in ("ds_power_max", "ds_power_min"):
-            raw = summary.get(key)
-            numeric = _number(raw)
-            if numeric is None:
-                continue
-            current = worst[key]
+        raw = summary.get("ds_power_max")
+        numeric = _number(raw)
+        if numeric is not None:
+            current = worst["ds_power_max"]
             if current is None or abs(numeric) > abs(float(current)):
-                worst[key] = raw
+                worst["ds_power_max"] = raw
 
         raw = summary.get("us_power_max")
         numeric = _number(raw)
@@ -237,6 +252,13 @@ def aggregate_snapshot_period(
             current = _number(worst["us_power_max"])
             if current is None or numeric > current:
                 worst["us_power_max"] = raw
+
+        raw = summary.get("ds_power_min")
+        numeric = _number(raw)
+        if numeric is not None:
+            current = _number(worst["ds_power_min"])
+            if current is None or numeric < current:
+                worst["ds_power_min"] = raw
 
         raw_snr = summary.get("ds_snr_min")
         numeric_snr = _number(raw_snr)
@@ -264,7 +286,7 @@ def aggregate_snapshot_period(
             if current is None or numeric_counter > current:
                 worst[worst_key] = raw_counter
             counter_supported[summary_key] = True
-            counter_totals[summary_key] += (
+            counter_series[summary_key].append(
                 raw_counter
                 if isinstance(raw_counter, (int, float)) and not isinstance(raw_counter, bool)
                 else numeric_counter
@@ -279,10 +301,11 @@ def aggregate_snapshot_period(
             "ds_snr_avg": summary.get("ds_snr_avg") if _number(summary.get("ds_snr_avg")) is not None else None,
             "us_power_avg": summary.get("us_power_avg") if _number(summary.get("us_power_avg")) is not None else None,
             "uncorr_errors": uncorr,
+            "ds_uncorrectable_channels": uncorrectable_channels(summary),
             "health": health,
         })
 
-    historical = derive_historical(ordered, thresholds=thresholds)
+    counter_totals = {key: _counter_increase(values) for key, values in counter_series.items()}
     metric_coverage.update({
         "health_critical_count": _full_coverage(total),
         "health_marginal_count": _full_coverage(total),
@@ -322,5 +345,5 @@ def aggregate_snapshot_period(
             "us": _bad_channels(ordered, "us"),
         },
         "samples": samples,
-        "diagnostic_notes": historical["diagnostic_notes"],
+        "diagnostic_notes": derive_diagnostic_notes(ordered, thresholds=thresholds),
     }

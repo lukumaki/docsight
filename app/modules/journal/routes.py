@@ -1,12 +1,16 @@
 """Journal and incident management routes."""
 
 from app.i18n import get_translations
-from app.runtime import current_runtime
+from app.runtime import core_derived_storage, current_runtime
 from app.tz import valid_date, localize_timestamps, get_tz_name
 from app.web_locale import get_lang
+from app.modules.bnetz.storage import BnetzStorage
+from app.modules.speedtest.storage import SpeedtestStorage
 import csv
+import functools
 import json
 import logging
+import math
 import re
 from datetime import datetime
 import io
@@ -14,11 +18,11 @@ from io import BytesIO
 
 from flask import Blueprint, request, jsonify, send_file, make_response
 
-from app.tz import local_date_to_utc_range
-from app.web_auth import require_auth, _get_client_ip
+from app.tz import local_date_to_utc_range, local_today
+from app.web_auth import confirmed_delete_all, require_auth, _get_client_ip
 from app.storage import ALLOWED_MIME_TYPES, MAX_ATTACHMENT_SIZE, MAX_ATTACHMENTS_PER_ENTRY
 
-from .import_parser import parse_file
+from .import_parser import MAX_FILE_SIZE, check_file_type, parse_file
 from .storage import JournalStorage
 
 from werkzeug.utils import secure_filename
@@ -33,14 +37,125 @@ ICON_KEYWORD_CATEGORIES = (
     "phone", "technician", "outage", "mail", "complaint", "contract",
     "measurement", "authority", "billing", "hardware", "documentation", "legal",
 )
+_ATTACHMENT_SIGNATURES = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "application/pdf": (b"%PDF-",),
+    "text/plain": (b"",),
+}
+
+
+def _matches_declared_type(data, mime_type):
+    """Binary attachments must start with the signature of their declared type; unknown types never match."""
+    if mime_type == "image/webp":
+        return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return data.startswith(_ATTACHMENT_SIGNATURES.get(mime_type, ()))
 
 
 def _get_journal_storage():
     """Get JournalStorage for journal-specific queries."""
-    core = current_runtime().storage
-    if not core:
-        return None
-    return JournalStorage(core.db_path)
+    return core_derived_storage(JournalStorage)
+
+
+def _require_storage(f):
+    """Pass the JournalStorage as first argument; 500 when it is not initialized."""
+    @functools.wraps(f)
+    def wrapper(*args, **kwargs):
+        _storage = _get_journal_storage()
+        if not _storage:
+            return jsonify({"error": "Storage not initialized"}), 500
+        return f(_storage, *args, **kwargs)
+    return wrapper
+
+
+def _is_payload(data):
+    return isinstance(data, dict) and bool(data)
+
+
+def _not_text(data, *keys):
+    """Return the error for the first of these fields that holds something other than text."""
+    return next((f"{key} must be text" for key in keys if not isinstance(data.get(key) or "", str)), None)
+
+
+def _text(data, key, default=""):
+    return (data.get(key) or default).strip()
+
+
+def _entry_fields(data):
+    """Return the cleaned fields of an entry payload and None, or None and the reason to reject it."""
+    if not _is_payload(data):
+        return None, "No data"
+    if error := _not_text(data, "date", "title", "description"):
+        return None, error
+    date, title, description = _text(data, "date"), _text(data, "title"), _text(data, "description")
+    if not valid_date(date):
+        return None, "Invalid date format (YYYY-MM-DD)"
+    if not title:
+        return None, "Title is required"
+    if len(title) > 200:
+        return None, "Title too long (max 200 characters)"
+    if len(description) > 10000:
+        return None, "Description too long (max 10000 characters)"
+    if error := _not_text(data, "icon"):
+        return None, error
+    icon = _text(data, "icon") or None
+    incident_id = data.get("incident_id")
+    try:
+        incident_id = int(incident_id) if incident_id else None
+    except (ValueError, TypeError):
+        incident_id = None
+    return {"date": date, "title": title, "description": description, "icon": icon, "incident_id": incident_id}, None
+
+
+def _incident_fields(data):
+    """Return the cleaned fields of a case payload and None, or None and the reason to reject it."""
+    if not _is_payload(data):
+        return None, "No data"
+    if error := _not_text(data, "name"):
+        return None, error
+    name = _text(data, "name")
+    if not name:
+        return None, "Name is required"
+    if len(name) > 200:
+        return None, "Name too long (max 200 characters)"
+    if error := _not_text(data, "description"):
+        return None, error
+    description = _text(data, "description")
+    if len(description) > 5000:
+        return None, "Description too long (max 5000 characters)"
+    if error := _not_text(data, "status"):
+        return None, error
+    status = _text(data, "status", "open")
+    if status not in _VALID_INCIDENT_STATUSES:
+        return None, "Invalid status (open, resolved, escalated)"
+    if error := _not_text(data, "start_date", "end_date"):
+        return None, error
+    start_date = _text(data, "start_date") or None
+    end_date = _text(data, "end_date") or None
+    if start_date and not valid_date(start_date):
+        return None, "Invalid start_date format (YYYY-MM-DD)"
+    if end_date and not valid_date(end_date):
+        return None, "Invalid end_date format (YYYY-MM-DD)"
+    if error := _not_text(data, "icon"):
+        return None, error
+    icon = _text(data, "icon") or None
+    return {"name": name, "description": description, "status": status,
+            "start_date": start_date, "end_date": end_date, "icon": icon}, None
+
+
+def _incident_window(incident, tz):
+    """UTC range from a case's first day to its last one, today while it is still running."""
+    start_ts, _ = local_date_to_utc_range(incident["start_date"], tz)
+    _, end_ts = local_date_to_utc_range(incident.get("end_date") or local_today(tz), tz)
+    return start_ts, end_ts
+
+
+def _int_ids(values):
+    """Whole-number ids SQLite can hold; booleans, NaN, infinities and fractions are dropped."""
+    return [int(i) for i in values
+            if (type(i) is int or (type(i) is float and math.isfinite(i) and i.is_integer()))
+            and abs(i) < 2**63]
 
 
 # ── Journal Entries API ──
@@ -77,13 +192,7 @@ def api_journal_list():
     limit = request.args.get("limit", 100, type=int)
     offset = request.args.get("offset", 0, type=int)
     search = request.args.get("search", "", type=str).strip() or None
-    incident_id_param = request.args.get("incident_id", None, type=str)
-    incident_id = None
-    if incident_id_param is not None and incident_id_param != "":
-        try:
-            incident_id = int(incident_id_param)
-        except (ValueError, TypeError):
-            pass
+    incident_id = request.args.get("incident_id", type=int)
     entries = _storage.get_entries(limit=limit, offset=offset, search=search, incident_id=incident_id)
     localize_timestamps(entries, get_tz_name(current_runtime().config_manager))
     return jsonify(entries)
@@ -91,25 +200,16 @@ def api_journal_list():
 
 @bp.route("/api/journal/export")
 @require_auth
-def api_journal_export():
+@_require_storage
+def api_journal_export(_storage):
     """Export journal entries as CSV, JSON, or Markdown file download."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-
     fmt = request.args.get("format", "csv").lower()
     if fmt not in ("csv", "json", "md"):
         return jsonify({"error": "Unsupported format. Use csv, json, or md."}), 400
 
     date_from = request.args.get("from", None, type=str)
     date_to = request.args.get("to", None, type=str)
-    incident_id_param = request.args.get("incident_id", None, type=str)
-    incident_id = None
-    if incident_id_param is not None and incident_id_param != "":
-        try:
-            incident_id = int(incident_id_param)
-        except (ValueError, TypeError):
-            pass
+    incident_id = request.args.get("incident_id", type=int)
 
     entries = _storage.get_entries_for_export(date_from=date_from, date_to=date_to, incident_id=incident_id)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -177,45 +277,23 @@ def api_journal_export():
 
 
 @bp.route("/api/journal", methods=["POST"])
-@require_auth
-def api_journal_create():
+@require_auth(token_writes=True)
+@_require_storage
+def api_journal_create(_storage):
     """Create a new journal entry."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "No data"}), 400
-    date = (data.get("date") or "").strip()
-    title = (data.get("title") or "").strip()
-    description = (data.get("description") or "").strip()
-    if not valid_date(date):
-        return jsonify({"error": "Invalid date format (YYYY-MM-DD)"}), 400
-    if not title:
-        return jsonify({"error": "Title is required"}), 400
-    if len(title) > 200:
-        return jsonify({"error": "Title too long (max 200 characters)"}), 400
-    if len(description) > 10000:
-        return jsonify({"error": "Description too long (max 10000 characters)"}), 400
-    icon = (data.get("icon") or "").strip() or None
-    inc_id = data.get("incident_id")
-    if inc_id is not None:
-        try:
-            inc_id = int(inc_id) if inc_id else None
-        except (ValueError, TypeError):
-            inc_id = None
-    entry_id = _storage.save_entry(date, title, description, icon=icon, incident_id=inc_id)
-    audit_log.info("Journal entry created: ip=%s id=%d title=%s", _get_client_ip(), entry_id, title[:50])
+    fields, error = _entry_fields(request.get_json(silent=True))
+    if error:
+        return jsonify({"error": error}), 400
+    entry_id = _storage.save_entry(**fields)
+    audit_log.info("Journal entry created: ip=%s id=%d title=%s", _get_client_ip(), entry_id, fields["title"][:50])
     return jsonify({"id": entry_id}), 201
 
 
 @bp.route("/api/journal/<int:entry_id>", methods=["GET"])
 @require_auth
-def api_journal_get(entry_id):
+@_require_storage
+def api_journal_get(_storage, entry_id):
     """Return single journal entry with attachment metadata."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     entry = _storage.get_entry(entry_id)
     if not entry:
         return jsonify({"error": "Not found"}), 404
@@ -223,34 +301,14 @@ def api_journal_get(entry_id):
 
 
 @bp.route("/api/journal/<int:entry_id>", methods=["PUT"])
-@require_auth
-def api_journal_update(entry_id):
+@require_auth(token_writes=True)
+@_require_storage
+def api_journal_update(_storage, entry_id):
     """Update an existing journal entry."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "No data"}), 400
-    date = (data.get("date") or "").strip()
-    title = (data.get("title") or "").strip()
-    description = (data.get("description") or "").strip()
-    if not valid_date(date):
-        return jsonify({"error": "Invalid date format (YYYY-MM-DD)"}), 400
-    if not title:
-        return jsonify({"error": "Title is required"}), 400
-    if len(title) > 200:
-        return jsonify({"error": "Title too long (max 200 characters)"}), 400
-    if len(description) > 10000:
-        return jsonify({"error": "Description too long (max 10000 characters)"}), 400
-    icon = (data.get("icon") or "").strip() or None
-    inc_id = data.get("incident_id")
-    if inc_id is not None:
-        try:
-            inc_id = int(inc_id) if inc_id else None
-        except (ValueError, TypeError):
-            inc_id = None
-    if not _storage.update_entry(entry_id, date, title, description, icon=icon, incident_id=inc_id):
+    fields, error = _entry_fields(request.get_json(silent=True))
+    if error:
+        return jsonify({"error": error}), 400
+    if not _storage.update_entry(entry_id, **fields):
         return jsonify({"error": "Not found"}), 404
     audit_log.info("Journal entry updated: ip=%s id=%d", _get_client_ip(), entry_id)
     return jsonify({"success": True})
@@ -258,11 +316,9 @@ def api_journal_update(entry_id):
 
 @bp.route("/api/journal/<int:entry_id>", methods=["DELETE"])
 @require_auth
-def api_journal_delete(entry_id):
+@_require_storage
+def api_journal_delete(_storage, entry_id):
     """Delete a journal entry (CASCADE deletes attachments)."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     if not _storage.delete_entry(entry_id):
         return jsonify({"error": "Not found"}), 404
     audit_log.info("Journal entry deleted: ip=%s id=%d", _get_client_ip(), entry_id)
@@ -271,11 +327,9 @@ def api_journal_delete(entry_id):
 
 @bp.route("/api/journal/<int:entry_id>/attachments", methods=["POST"])
 @require_auth
-def api_journal_upload(entry_id):
+@_require_storage
+def api_journal_upload(_storage, entry_id):
     """Upload file attachment for a journal entry."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     entry = _storage.get_entry(entry_id)
     if not entry:
         return jsonify({"error": "Entry not found"}), 404
@@ -290,9 +344,11 @@ def api_journal_upload(entry_id):
     current_count = _storage.get_attachment_count(entry_id)
     if current_count >= MAX_ATTACHMENTS_PER_ENTRY:
         return jsonify({"error": "Too many attachments (max %d)" % MAX_ATTACHMENTS_PER_ENTRY}), 400
-    file_data = f.read()
+    file_data = f.read(MAX_ATTACHMENT_SIZE + 1)
     if len(file_data) > MAX_ATTACHMENT_SIZE:
         return jsonify({"error": "File too large (max 10 MB)"}), 400
+    if not _matches_declared_type(file_data, mime_type):
+        return jsonify({"error": "File content does not match declared type"}), 400
     filename = secure_filename(f.filename) or "attachment"
     attachment_id = _storage.save_attachment(entry_id, filename, mime_type, file_data)
     audit_log.info(
@@ -304,11 +360,9 @@ def api_journal_upload(entry_id):
 
 @bp.route("/api/attachments/<int:attachment_id>", methods=["GET"])
 @require_auth
-def api_attachment_get(attachment_id):
+@_require_storage
+def api_attachment_get(_storage, attachment_id):
     """Download an attachment file."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     att = _storage.get_attachment(attachment_id)
     if not att:
         return jsonify({"error": "Not found"}), 404
@@ -322,11 +376,9 @@ def api_attachment_get(attachment_id):
 
 @bp.route("/api/attachments/<int:attachment_id>", methods=["DELETE"])
 @require_auth
-def api_attachment_delete(attachment_id):
+@_require_storage
+def api_attachment_delete(_storage, attachment_id):
     """Delete a single attachment."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     if not _storage.delete_attachment(attachment_id):
         return jsonify({"error": "Not found"}), 404
     audit_log.info("Attachment deleted: ip=%s id=%d", _get_client_ip(), attachment_id)
@@ -337,27 +389,21 @@ def api_attachment_delete(attachment_id):
 
 @bp.route("/api/journal/import/preview", methods=["POST"])
 @require_auth
-def api_journal_import_preview():
+@_require_storage
+def api_journal_import_preview(_storage):
     """Upload Excel/CSV file and return parsed preview with auto-detected mapping."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     if "file" not in request.files:
         return jsonify({"error": "No file provided"}), 400
     f = request.files["file"]
     if not f.filename:
         return jsonify({"error": "No file selected"}), 400
 
-    lower = f.filename.lower()
-    if not (lower.endswith(".xlsx") or lower.endswith(".csv")):
-        return jsonify({"error": "Only .xlsx and .csv files are supported"}), 400
-
-    file_bytes = f.read()
-    if len(file_bytes) > 5 * 1024 * 1024:
-        return jsonify({"error": "File too large (max 5 MB)"}), 400
-
     try:
-        result = parse_file(file_bytes, f.filename)
+        check_file_type(f.filename)
+        # One byte over the limit is enough for the parser to reject an oversized file.
+        result = parse_file(f.read(MAX_FILE_SIZE + 1), f.filename)
+    except UnicodeDecodeError:
+        return jsonify({"error": get_translations(get_lang())["docsight.journal.import_csv_unreadable"]}), 400
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except Exception:
@@ -380,13 +426,11 @@ def api_journal_import_preview():
 
 @bp.route("/api/journal/import/confirm", methods=["POST"])
 @require_auth
-def api_journal_import_confirm():
+@_require_storage
+def api_journal_import_confirm(_storage):
     """Bulk-import confirmed journal entry rows."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data or "rows" not in data:
+    data = request.get_json(silent=True)
+    if not _is_payload(data) or "rows" not in data:
         return jsonify({"error": "No rows provided"}), 400
 
     rows = data["rows"]
@@ -396,9 +440,9 @@ def api_journal_import_confirm():
     imported = 0
     duplicates = 0
     for row in rows:
-        date = (row.get("date") or "").strip()
-        title = (row.get("title") or "").strip()
-        description = (row.get("description") or "").strip()
+        if not _is_payload(row) or _not_text(row, "date", "title", "description"):
+            continue
+        date, title, description = _text(row, "date"), _text(row, "title"), _text(row, "description")
 
         if not valid_date(date):
             continue
@@ -425,26 +469,20 @@ def api_journal_import_confirm():
 
 @bp.route("/api/journal/batch", methods=["DELETE"])
 @require_auth
-def api_journal_batch_delete():
+@_require_storage
+def api_journal_batch_delete(_storage):
     """Batch delete journal entries by IDs or delete all."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not _is_payload(data):
         return jsonify({"error": "No data"}), 400
 
     if data.get("all"):
-        if data.get("confirm") != "DELETE_ALL":
-            return jsonify({"error": "Confirmation required: set confirm to 'DELETE_ALL'"}), 400
-        deleted = _storage.delete_all_entries()
-        audit_log.info("All journal entries deleted: ip=%s count=%d", _get_client_ip(), deleted)
-        return jsonify({"deleted": deleted})
+        return confirmed_delete_all(data, _storage.delete_all_entries, "journal entries")
 
     ids = data.get("ids")
     if not ids or not isinstance(ids, list):
         return jsonify({"error": "Provide 'ids' list or 'all: true'"}), 400
-    ids = [int(i) for i in ids if isinstance(i, (int, float))]
+    ids = _int_ids(ids)
     if not ids:
         return jsonify({"error": "No valid IDs"}), 400
 
@@ -456,19 +494,17 @@ def api_journal_batch_delete():
 # ── Journal Entry Unassign ──
 
 @bp.route("/api/journal/unassign", methods=["POST"])
-@require_auth
-def api_journal_unassign():
+@require_auth(token_writes=True)
+@_require_storage
+def api_journal_unassign(_storage):
     """Remove incident assignment from journal entries."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not _is_payload(data):
         return jsonify({"error": "No data"}), 400
     entry_ids = data.get("entry_ids", [])
     if not entry_ids or not isinstance(entry_ids, list):
         return jsonify({"error": "Provide entry_ids list"}), 400
-    entry_ids = [int(i) for i in entry_ids if isinstance(i, (int, float))]
+    entry_ids = _int_ids(entry_ids)
     count = _storage.unassign_entries(entry_ids)
     return jsonify({"updated": count})
 
@@ -491,45 +527,23 @@ def api_incidents_list():
 
 
 @bp.route("/api/incidents", methods=["POST"])
-@require_auth
-def api_incidents_create():
+@require_auth(token_writes=True)
+@_require_storage
+def api_incidents_create(_storage):
     """Create a new incident container."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "No data"}), 400
-    name = (data.get("name") or "").strip()
-    if not name:
-        return jsonify({"error": "Name is required"}), 400
-    if len(name) > 200:
-        return jsonify({"error": "Name too long (max 200 characters)"}), 400
-    description = (data.get("description") or "").strip()
-    if len(description) > 5000:
-        return jsonify({"error": "Description too long (max 5000 characters)"}), 400
-    status = (data.get("status") or "open").strip()
-    if status not in _VALID_INCIDENT_STATUSES:
-        return jsonify({"error": "Invalid status (open, resolved, escalated)"}), 400
-    start_date = (data.get("start_date") or "").strip() or None
-    end_date = (data.get("end_date") or "").strip() or None
-    if start_date and not valid_date(start_date):
-        return jsonify({"error": "Invalid start_date format (YYYY-MM-DD)"}), 400
-    if end_date and not valid_date(end_date):
-        return jsonify({"error": "Invalid end_date format (YYYY-MM-DD)"}), 400
-    icon = (data.get("icon") or "").strip() or None
-    incident_id = _storage.save_incident(name, description, status, start_date, end_date, icon)
-    audit_log.info("Incident created: ip=%s id=%d name=%s", _get_client_ip(), incident_id, name[:50])
+    fields, error = _incident_fields(request.get_json(silent=True))
+    if error:
+        return jsonify({"error": error}), 400
+    incident_id = _storage.save_incident(**fields)
+    audit_log.info("Incident created: ip=%s id=%d name=%s", _get_client_ip(), incident_id, fields["name"][:50])
     return jsonify({"id": incident_id}), 201
 
 
 @bp.route("/api/incidents/<int:incident_id>", methods=["GET"])
 @require_auth
-def api_incident_get(incident_id):
+@_require_storage
+def api_incident_get(_storage, incident_id):
     """Return single incident container with entry_count."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     incident = _storage.get_incident(incident_id)
     if not incident:
         return jsonify({"error": "Not found"}), 404
@@ -537,50 +551,28 @@ def api_incident_get(incident_id):
 
 
 @bp.route("/api/incidents/<int:incident_id>", methods=["PUT"])
-@require_auth
-def api_incident_update(incident_id):
+@require_auth(token_writes=True)
+@_require_storage
+def api_incident_update(_storage, incident_id):
     """Update an existing incident container."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    data = request.get_json()
-    if not data:
-        return jsonify({"error": "No data"}), 400
-    name = (data.get("name") or "").strip()
-    if not name:
-        return jsonify({"error": "Name is required"}), 400
-    if len(name) > 200:
-        return jsonify({"error": "Name too long (max 200 characters)"}), 400
-    description = (data.get("description") or "").strip()
-    if len(description) > 5000:
-        return jsonify({"error": "Description too long (max 5000 characters)"}), 400
-    status = (data.get("status") or "open").strip()
-    if status not in _VALID_INCIDENT_STATUSES:
-        return jsonify({"error": "Invalid status (open, resolved, escalated)"}), 400
-    start_date = (data.get("start_date") or "").strip() or None
-    end_date = (data.get("end_date") or "").strip() or None
-    if start_date and not valid_date(start_date):
-        return jsonify({"error": "Invalid start_date format (YYYY-MM-DD)"}), 400
-    if end_date and not valid_date(end_date):
-        return jsonify({"error": "Invalid end_date format (YYYY-MM-DD)"}), 400
-    icon = (data.get("icon") or "").strip() or None
-    if not _storage.update_incident(incident_id, name, description, status, start_date, end_date, icon):
+    fields, error = _incident_fields(request.get_json(silent=True))
+    if error:
+        return jsonify({"error": error}), 400
+    if not _storage.update_incident(incident_id, **fields):
         return jsonify({"error": "Not found"}), 404
     audit_log.info("Incident updated: ip=%s id=%d", _get_client_ip(), incident_id)
     return jsonify({"success": True})
 
 
 @bp.route("/api/incidents/<int:incident_id>/extend", methods=["POST"])
-@require_auth
-def api_incident_extend(incident_id):
+@require_auth(token_writes=True)
+@_require_storage
+def api_incident_extend(_storage, incident_id):
     """Widen a case's window so it covers the given days, e.g. events added from the log.
 
     The window only grows: an earlier start_date moves the start, a later end_date the end.
     A case without an end date already runs until today and keeps running.
     """
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     data = request.get_json(silent=True) or {}
     start_date = str(data.get("start_date") or "").strip() if isinstance(data, dict) else ""
     end_date = str(data.get("end_date") or "").strip() if isinstance(data, dict) else ""
@@ -607,11 +599,9 @@ def api_incident_extend(incident_id):
 
 @bp.route("/api/incidents/<int:incident_id>", methods=["DELETE"])
 @require_auth
-def api_incident_delete(incident_id):
+@_require_storage
+def api_incident_delete(_storage, incident_id):
     """Delete an incident container (entries become unassigned)."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     if not _storage.delete_incident(incident_id):
         return jsonify({"error": "Not found"}), 404
     audit_log.info("Incident deleted: ip=%s id=%d", _get_client_ip(), incident_id)
@@ -620,11 +610,9 @@ def api_incident_delete(incident_id):
 
 @bp.route("/api/incidents/<int:incident_id>/timeline")
 @require_auth
-def api_incident_timeline(incident_id):
+@_require_storage
+def api_incident_timeline(_storage, incident_id):
     """Return bundled timeline data for a single incident."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     incident = _storage.get_incident(incident_id)
     if not incident:
         return jsonify({"error": "Not found"}), 404
@@ -633,26 +621,16 @@ def api_incident_timeline(incident_id):
 
     timeline = []
     bnetz = []
+    tz = get_tz_name(current_runtime().config_manager)
     if incident.get("start_date"):
-        tz = get_tz_name(current_runtime().config_manager)
-        start_ts, _ = local_date_to_utc_range(incident["start_date"], tz)
-        end_date = incident.get("end_date") or datetime.now().strftime("%Y-%m-%d")
-        _, end_ts = local_date_to_utc_range(end_date, tz)
+        start_ts, end_ts = _incident_window(incident, tz)
         _core = current_runtime().storage
-        if _core:
-            # The case view plots signal, speedtests and events; other sources would only add payload.
-            timeline = _core.get_correlation_timeline(start_ts, end_ts, sources={"modem", "speedtest", "events"})
-        try:
-            from app.modules.bnetz.storage import BnetzStorage
-            _bs = BnetzStorage(_core.db_path)
-            bnetz = _bs.get_bnetz_in_range(start_ts, end_ts)
-        except (ImportError, Exception):
-            bnetz = []
+        # The case view plots signal, speedtests and events; other sources would only add payload.
+        timeline = _core.get_correlation_timeline(start_ts, end_ts, sources={"modem", "speedtest", "events"})
+        bnetz = core_derived_storage(BnetzStorage).get_bnetz_in_range(start_ts, end_ts)
 
-    localize_timestamps(timeline, get_tz_name(current_runtime().config_manager))
-    localize_timestamps(entries, get_tz_name(current_runtime().config_manager))
-    localize_timestamps(incident, get_tz_name(current_runtime().config_manager))
-    localize_timestamps(bnetz, get_tz_name(current_runtime().config_manager))
+    for data in (timeline, entries, incident, bnetz):
+        localize_timestamps(data, tz)
     return jsonify({
         "incident": incident,
         "entries": entries,
@@ -663,15 +641,11 @@ def api_incident_timeline(incident_id):
 
 @bp.route("/api/incidents/<int:incident_id>/report")
 @require_auth
-def api_incident_report(incident_id):
+@_require_storage
+def api_incident_report(_storage, incident_id):
     """Generate PDF complaint report for a specific incident."""
     from app.modules.reports.report import generate_incident_report
-
-    _storage = _get_journal_storage()
-    _config_manager = current_runtime().config_manager
-
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
+    from app.modules.reports.routes import _report_request_context, connection_monitor_summaries
 
     incident = _storage.get_incident(incident_id)
     if not incident:
@@ -681,53 +655,30 @@ def api_incident_report(incident_id):
 
     # For entries with attachments, load full attachment metadata
     for entry in entries:
-        full = _storage.get_entry(entry["id"])
+        full = entry["attachment_count"] and _storage.get_entry(entry["id"])
         if full:
             entry["attachments"] = full.get("attachments", [])
 
     snapshots = []
     speedtests = []
     bnetz = []
+    cm_targets = []
     if incident.get("start_date"):
-        _tz = get_tz_name(current_runtime().config_manager)
-        start_ts, _ = local_date_to_utc_range(incident["start_date"], _tz)
-        end_date = incident.get("end_date") or datetime.now().strftime("%Y-%m-%d")
-        _, end_ts = local_date_to_utc_range(end_date, _tz)
-        _core = current_runtime().storage
-        snapshots = _core.get_range_data(start_ts, end_ts) if _core else []
-        try:
-            from app.modules.speedtest.storage import SpeedtestStorage
-            _ss = SpeedtestStorage(_core.db_path)
-            speedtests = _ss.get_speedtest_in_range(start_ts, end_ts)
-        except (ImportError, Exception):
-            speedtests = []
-        try:
-            from app.modules.bnetz.storage import BnetzStorage
-            _bs = BnetzStorage(_core.db_path)
-            bnetz = _bs.get_bnetz_in_range(start_ts, end_ts)
-        except (ImportError, Exception):
-            bnetz = []
-
-    config = {}
-    if _config_manager:
-        config = {
-            "isp_name": _config_manager.get("isp_name", ""),
-            "modem_type": _config_manager.get("modem_type", ""),
-        }
+        start_ts, end_ts = _incident_window(incident, get_tz_name(current_runtime().config_manager))
+        snapshots = current_runtime().storage.get_range_data(start_ts, end_ts)
+        speedtests = core_derived_storage(SpeedtestStorage).get_speedtest_in_range(start_ts, end_ts)
+        bnetz = core_derived_storage(BnetzStorage).get_bnetz_in_range(start_ts, end_ts)
+        cm_targets = connection_monitor_summaries(start_ts, end_ts)
 
     conn_info = current_runtime().get_state().get("connection_info") or {}
-    lang = get_lang()
-    customer_name = request.args.get("name", "")
-    customer_number = request.args.get("number", "")
-    customer_address = request.args.get("address", "")
 
     pdf_bytes = generate_incident_report(
         incident, entries, snapshots, speedtests, bnetz,
-        config, conn_info, lang,
-        customer_name=customer_name,
-        customer_number=customer_number,
-        customer_address=customer_address,
+        connection_info=conn_info,
+        lang=get_lang(),
         attachment_loader=_storage.get_attachment,
+        cm_targets=cm_targets,
+        **_report_request_context(),
     )
 
     response = make_response(pdf_bytes)
@@ -739,22 +690,20 @@ def api_incident_report(incident_id):
 
 
 @bp.route("/api/incidents/<int:incident_id>/assign", methods=["POST"])
-@require_auth
-def api_incident_assign(incident_id):
+@require_auth(token_writes=True)
+@_require_storage
+def api_incident_assign(_storage, incident_id):
     """Assign journal entries to an incident."""
-    _storage = _get_journal_storage()
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
     incident = _storage.get_incident(incident_id)
     if not incident:
         return jsonify({"error": "Incident not found"}), 404
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not _is_payload(data):
         return jsonify({"error": "No data"}), 400
     entry_ids = data.get("entry_ids", [])
     if not entry_ids or not isinstance(entry_ids, list):
         return jsonify({"error": "Provide entry_ids list"}), 400
-    entry_ids = [int(i) for i in entry_ids if isinstance(i, (int, float))]
+    entry_ids = _int_ids(entry_ids)
     count = _storage.assign_entries_to_incident(entry_ids, incident_id)
     audit_log.info("Entries assigned: ip=%s incident=%d count=%d", _get_client_ip(), incident_id, count)
     return jsonify({"updated": count})

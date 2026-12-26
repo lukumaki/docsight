@@ -11,6 +11,7 @@ from app.config import ConfigManager
 from app.manifest_contract import validate_manifest_contract
 from app.module_loader import ModuleLoader
 from app.runtime import get_runtime
+from tests.conftest import OPEN_INSTANCE_ENVIRON
 from tests.fs_helpers import symlink_or_skip
 
 DRIVER_ID = "community.example"
@@ -49,7 +50,7 @@ def make_app(tmp_path, *, disabled="", search=True, modem_type=DRIVER_ID):
                  "modem_user": "tester", "modem_password": "test-password",
                  "disabled_modules": disabled, "update_check_enabled": False})
     application = create_app(
-        config_manager=config, testing=True, environ={},
+        config_manager=config, testing=True, environ=dict(OPEN_INSTANCE_ENVIRON),
         module_loader_factory=default_module_loader_factory(
             config, search_paths=[str(tmp_path / "modules")] if search else []),
     )
@@ -185,15 +186,19 @@ def test_unavailable_driver_preserves_config_and_fails_safely(tmp_path, mode):
     assert client.post("/api/config", json={"modem_type": DRIVER_ID, "modem_user": "tester"}).status_code == 200
     assert client.post("/api/config", json={"modem_type": "community.missing"}).status_code == 400
     assert client.post("/api/test-modem", json={"modem_type": DRIVER_ID}).json["success"] is False
-    from app import analyzer
+    from app import analyzer, modem_diagnosis
     from app.collectors import discover_collectors
     from app.event_detector import EventDetector
     from app.storage import SnapshotStorage
     storage = SnapshotStorage(str(tmp_path / "history.db"))
     collectors = discover_collectors(runtime.config_manager, storage, EventDetector(), None, runtime, analyzer)
     modem = next(c for c in collectors if c.name == "modem")
-    with pytest.raises(RuntimeError, match="Configured modem driver is unavailable"):
+    with pytest.raises(RuntimeError, match="Configured modem driver is unavailable") as raised:
         modem.collect()
+    assert modem_diagnosis.public_message(raised.value) == (
+        f"Modem driver '{DRIVER_ID}' is not installed or unavailable. Check Extensions and restart DOCSight."
+    )
+    assert DRIVER_ID not in str(raised.value)
     assert runtime.config_manager.get("modem_type") == DRIVER_ID
 
 
@@ -261,7 +266,7 @@ def test_builtin_override_is_app_owned_and_restores_pristine_fallback(tmp_path, 
     else:
         manifest["contributes"]["thresholds"] = "missing.json"
         (directory / "manifest.json").write_text(json.dumps(manifest))
-    restarted = create_app(config_manager=config, testing=True, environ={},
+    restarted = create_app(config_manager=config, testing=True, environ=dict(OPEN_INSTANCE_ENVIRON),
                            module_loader_factory=default_module_loader_factory(
                                config, search_paths=paths))
     restored = get_runtime(restarted)
@@ -317,7 +322,6 @@ def test_builtin_override_preflight_does_not_mutate_active_registry(tmp_path):
     assert module.driver_class is None
     assert loader.registration_plan.modules[0].driver_class is not None
     assert runtime.driver_registry is registry
-    assert application.extensions["docsight_driver_registry"] is registry
     for untouched in (registry, driver_registry):
         assert untouched.is_builtin("fritzbox")
         assert untouched.get_available_drivers() == names
@@ -342,15 +346,19 @@ def test_install_enable_restart_registers_driver(tmp_path, monkeypatch):
         shutil.copytree(source, target, dirs_exist_ok=True)
         return True
 
-    with patch("app.blueprints.modules_bp.download_github_directory", side_effect=download):
+    download_url = "https://api.github.com/repos/example/driver/contents/module"
+    registry = [{"id": DRIVER_ID, "name": "Example Driver", "version": "1.0.0",
+                 "download_url": download_url, "min_app_version": "2026.1"}]
+    with patch("app.blueprints.modules_bp.fetch_module_registry", return_value=registry), \
+            patch("app.blueprints.modules_bp.download_github_directory", side_effect=download):
         response = application.test_client().post("/api/modules/install", json={
-            "id": DRIVER_ID, "download_url": "https://api.github.com/repos/example/driver/contents/module"})
+            "id": DRIVER_ID, "download_url": download_url})
     assert response.status_code == 200 and response.json["success"]
     assert (tmp_path / "modules" / DRIVER_ID / "driver.py").is_file()
     assert DRIVER_ID in runtime.config_manager.get("disabled_modules")
 
     def restart():
-        app = create_app(config_manager=runtime.config_manager, testing=True, environ={},
+        app = create_app(config_manager=runtime.config_manager, testing=True, environ=dict(OPEN_INSTANCE_ENVIRON),
                          module_loader_factory=default_module_loader_factory(
                              runtime.config_manager, search_paths=[str(tmp_path / "modules")]))
         return app, get_runtime(app)
@@ -381,6 +389,7 @@ def test_community_constructor_errors_are_redacted(tmp_path, caplog):
     driver = runtime.driver_registry.load_for_polling(DRIVER_ID, "", "", "")
     with pytest.raises(RuntimeError, match="Configured modem driver is unavailable"):
         driver.login()
+    assert f"Modem driver {DRIVER_ID} is unavailable (RuntimeError)" in caplog.text
     assert "private-password" not in caplog.text
     assert "/private/path" not in caplog.text
 

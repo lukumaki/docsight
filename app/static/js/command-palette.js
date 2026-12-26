@@ -372,7 +372,6 @@
     }
 
     window.openCommandPalette = function() { openPalette(); };
-    window.closeCommandPalette = function() { closePalette(); };
 
     input.addEventListener('input', function() {
         if (!help.hidden) showHelp(false);
@@ -380,6 +379,8 @@
     });
 
     input.addEventListener('keydown', function(event) {
+        // While an input method composes text, Enter and the arrows belong to it.
+        if (event.isComposing) return;
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             if (!options.length) return;
@@ -405,7 +406,7 @@
         closePalette();
     });
     dialog.addEventListener('click', function(event) {
-        if (event.target === dialog) closePalette();
+        if (window.docsightBackdropClick(event, dialog)) closePalette();
     });
 
     /* ── Keyboard shortcuts ── */

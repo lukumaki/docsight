@@ -14,7 +14,7 @@ from app.web_auth import require_auth
 
 log = logging.getLogger("docsis.web")
 
-_EVENTS_EXPORT_LIMIT = 10000
+_EVENTS_EXPORT_BATCH_SIZE = 1000
 _ACKNOWLEDGE_LIMIT = 1000
 # The navigation badge only counts what still needs a look: recent, unacknowledged
 # warnings and critical events. Info and operational events never raise it.
@@ -58,31 +58,46 @@ def _csv_cell(value):
     return text
 
 
-def _events_csv_response(events, truncated=False):
+def _iter_events_csv(batches):
     output = io.StringIO(newline="")
     fieldnames = ["timestamp", "severity", "event_type", "message", "acknowledged", "details"]
     writer = csv.DictWriter(output, fieldnames=fieldnames)
     writer.writeheader()
-    for event in events:
-        details = event.get("details")
-        details_text = json.dumps(details, ensure_ascii=False, sort_keys=True) if details else ""
-        writer.writerow({
-            "timestamp": _csv_cell(event.get("timestamp", "")),
-            "severity": _csv_cell(event.get("severity", "")),
-            "event_type": _csv_cell(event.get("event_type", "")),
-            "message": _csv_cell(event.get("message", "")),
-            "acknowledged": "true" if event.get("acknowledged") else "false",
-            "details": _csv_cell(details_text),
-        })
+    try:
+        batch = None if batches is None else next(batches, None)
+        # Prime before Response so initial DB failures still return HTTP 503 and close() cleans up.
+        yield
+        while batch:
+            for event in batch:
+                details = event.get("details")
+                details_text = json.dumps(details, ensure_ascii=False, sort_keys=True) if details else ""
+                writer.writerow({
+                    "timestamp": _csv_cell(event.get("timestamp", "")),
+                    "severity": _csv_cell(event.get("severity", "")),
+                    "event_type": _csv_cell(event.get("event_type", "")),
+                    "message": _csv_cell(event.get("message", "")),
+                    "acknowledged": "true" if event.get("acknowledged") else "false",
+                    "details": _csv_cell(details_text),
+                })
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+            batch = next(batches, None)
+        if output.tell():
+            yield output.getvalue()
+    finally:
+        if batches is not None:
+            batches.close()
+
+
+def _events_csv_response(batches=None):
+    stream = _iter_events_csv(batches)
+    next(stream)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
     return Response(
-        output.getvalue(),
+        stream,
         mimetype="text/csv",
-        headers={
-            "Content-Disposition": f"attachment; filename=docsight-events-{stamp}.csv",
-            "X-DOCSight-Export-Limit": str(_EVENTS_EXPORT_LIMIT),
-            "X-DOCSight-Export-Truncated": "true" if truncated else "false",
-        },
+        headers={"Content-Disposition": f"attachment; filename=docsight-events-{stamp}.csv"},
     )
 
 
@@ -93,23 +108,20 @@ def api_events_list():
     _storage = current_runtime().storage
     if not _storage:
         return jsonify({"events": [], "unacknowledged_count": 0})
-    limit = request.args.get("limit", 200, type=int)
-    offset = request.args.get("offset", 0, type=int)
+    limit = max(1, min(request.args.get("limit", 200, type=int), 1000))
+    offset = max(0, request.args.get("offset", 0, type=int))
     try:
         filters = _event_filters_from_request()
     except ValueError:
         return jsonify({"error": "Invalid acknowledged filter"}), 400
 
-    events = _storage.get_events(
-        limit=limit, offset=offset, severity=filters["severity"],
-        event_type=filters["event_type"], acknowledged=filters["acknowledged"],
-        exclude_operational=filters["exclude_operational"], event_prefix=filters["event_prefix"]
-    )
+    events = _storage.get_events(limit=limit, offset=offset, **filters)
     unack = _storage.get_event_count(
         acknowledged=0,
         exclude_operational=filters["exclude_operational"],
         event_prefix=filters["event_prefix"],
-        severity=filters["severity"]
+        severity=filters["severity"],
+        event_type=filters["event_type"],
     )
     localize_timestamps(events, get_tz_name(current_runtime().config_manager))
     return jsonify({"events": events, "unacknowledged_count": unack})
@@ -121,22 +133,12 @@ def api_events_export_csv():
     """Export all events matching the current event-log filters as CSV."""
     _storage = current_runtime().storage
     if not _storage:
-        return _events_csv_response([])
+        return _events_csv_response()
     try:
         filters = _event_filters_from_request()
     except ValueError:
         return jsonify({"error": "Invalid acknowledged filter"}), 400
-    events = _storage.get_events(
-        limit=_EVENTS_EXPORT_LIMIT + 1,
-        offset=0,
-        severity=filters["severity"],
-        event_type=filters["event_type"],
-        acknowledged=filters["acknowledged"],
-        exclude_operational=filters["exclude_operational"],
-        event_prefix=filters["event_prefix"],
-    )
-    truncated = len(events) > _EVENTS_EXPORT_LIMIT
-    return _events_csv_response(events[:_EVENTS_EXPORT_LIMIT], truncated=truncated)
+    return _events_csv_response(_storage.iter_event_batches(batch_size=_EVENTS_EXPORT_BATCH_SIZE, **filters))
 
 
 @events_bp.route("/api/events/count", methods=["GET"])
@@ -181,7 +183,7 @@ def _event_ids_from_request():
 
 
 @events_bp.route("/api/events/<int:event_id>/acknowledge", methods=["POST"])
-@require_auth
+@require_auth(token_writes=True)
 def api_event_acknowledge(event_id):
     """Acknowledge a single event."""
     _storage = current_runtime().storage
@@ -192,36 +194,32 @@ def api_event_acknowledge(event_id):
     return jsonify({"success": True})
 
 
-@events_bp.route("/api/events/acknowledge", methods=["POST"])
-@require_auth
-def api_events_acknowledge():
-    """Acknowledge a list of events, e.g. the selection or everything visible in the log."""
+def _set_acknowledged(acknowledged: bool):
     _storage = current_runtime().storage
     if not _storage:
         return jsonify({"error": "Storage not initialized"}), 500
     ids = _event_ids_from_request()
     if ids is None:
         return jsonify({"error": f"ids must be a list of 1 to {_ACKNOWLEDGE_LIMIT} event ids"}), 400
-    count = _storage.acknowledge_events(ids)
-    return jsonify({"success": True, "count": count})
+    return jsonify({"success": True, "count": _storage.set_events_acknowledged(ids, acknowledged)})
+
+
+@events_bp.route("/api/events/acknowledge", methods=["POST"])
+@require_auth(token_writes=True)
+def api_events_acknowledge():
+    """Acknowledge a list of events, e.g. the selection or everything visible in the log."""
+    return _set_acknowledged(True)
 
 
 @events_bp.route("/api/events/unacknowledge", methods=["POST"])
-@require_auth
+@require_auth(token_writes=True)
 def api_events_unacknowledge():
     """Undo an acknowledgement right after it, e.g. from the toast's Undo."""
-    _storage = current_runtime().storage
-    if not _storage:
-        return jsonify({"error": "Storage not initialized"}), 500
-    ids = _event_ids_from_request()
-    if ids is None:
-        return jsonify({"error": f"ids must be a list of 1 to {_ACKNOWLEDGE_LIMIT} event ids"}), 400
-    count = _storage.unacknowledge_events(ids)
-    return jsonify({"success": True, "count": count})
+    return _set_acknowledged(False)
 
 
 @events_bp.route("/api/events/acknowledge-all", methods=["POST"])
-@require_auth
+@require_auth(token_writes=True)
 def api_events_acknowledge_all():
     """Acknowledge all unacknowledged events."""
     _storage = current_runtime().storage

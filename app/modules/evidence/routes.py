@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.runtime import current_runtime
+from app.runtime import core_derived_storage, current_runtime, derived_storage_for
 import logging
 import os
 import sqlite3
@@ -15,10 +15,10 @@ from flask import Blueprint, jsonify, request
 from app.aggregation import canonical_utc_timestamp
 from app.modules.journal.storage import JournalStorage
 from app.storage.sqlite import open_read
-from app.tz import get_tz_name, local_date_to_utc_range, local_to_utc, local_today
+from app.tz import UTC_FMT, epoch_to_utc, get_tz_name, local_date_to_utc_range, local_to_utc, local_today
 from app.web_auth import require_auth
 
-from .checklist import build_checklist, summarize_checklist
+from .checklist import build_checklist, parse_utc_iso, summarize_checklist
 
 bp = Blueprint("evidence_module", __name__)
 log = logging.getLogger("docsight.evidence")
@@ -28,21 +28,12 @@ _INCIDENT_ID_ERROR = "incident_id must be a positive integer"
 
 
 def _get_journal_storage():
-    core = current_runtime().storage
-    if not core:
-        return None
-    return JournalStorage(core.db_path)
+    return core_derived_storage(JournalStorage)
 
 
 def _get_tz_name() -> str:
     """Return the configured timezone without depending on app.web privates."""
     return get_tz_name(current_runtime().config_manager)
-
-
-def _utc_datetime(value: str) -> datetime:
-    normalized = canonical_utc_timestamp(value).replace("Z", "+00:00")
-    parsed = datetime.fromisoformat(normalized)
-    return parsed.astimezone(timezone.utc)
 
 
 def _zoneinfo_or_utc(tz_name: str) -> ZoneInfo | timezone:
@@ -59,8 +50,8 @@ def _zoneinfo_or_utc(tz_name: str) -> ZoneInfo | timezone:
 def _local_date_bounds_for_window(start_ts: str, end_ts: str, tz_name: str) -> tuple[str, str]:
     """Return configured-local date bounds for a normalized UTC window."""
     tz = _zoneinfo_or_utc(tz_name)
-    start_date = _utc_datetime(start_ts).astimezone(tz).strftime("%Y-%m-%d")
-    end_date = _utc_datetime(end_ts).astimezone(tz).strftime("%Y-%m-%d")
+    start_date = parse_utc_iso(start_ts).astimezone(tz).strftime("%Y-%m-%d")
+    end_date = parse_utc_iso(end_ts).astimezone(tz).strftime("%Y-%m-%d")
     return start_date, end_date
 
 
@@ -72,19 +63,13 @@ def _normalise_window_ts(value: str, tz_name: str) -> str:
     timestamp = timestamp if len(timestamp) > 16 else f"{timestamp}:00"
     parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     if parsed.tzinfo is not None:
-        return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return parsed.astimezone(timezone.utc).strftime(UTC_FMT)
     return local_to_utc(timestamp, tz_name)
 
 
-def _get_journal_entries_for_window(db_path: str, start_ts: str, end_ts: str) -> list[dict[str, Any]]:
+def _get_journal_entries_for_window(start_ts: str, end_ts: str) -> list[dict[str, Any]]:
     start_date, end_date = _local_date_bounds_for_window(start_ts, end_ts, _get_tz_name())
-    with open_read(db_path) as conn:
-        rows = conn.execute(
-            "SELECT id, date, title, description, icon, incident_id, created_at, updated_at "
-            "FROM journal_entries WHERE date >= ? AND date <= ? ORDER BY date DESC, id DESC",
-            (start_date, end_date),
-        ).fetchall()
-    return [dict(row) for row in rows]
+    return _get_journal_storage().get_entries_for_export(date_from=start_date, date_to=end_date, attachment_count=False)
 
 
 def _get_bqm_rows(db_path: str, start_ts: str, end_ts: str) -> list[dict[str, Any]] | None:
@@ -93,10 +78,9 @@ def _get_bqm_rows(db_path: str, start_ts: str, end_ts: str) -> list[dict[str, An
         from app.modules.bqm.storage import BqmStorage
         tz_name = _get_tz_name()
         start_date, end_date = _local_date_bounds_for_window(start_ts, end_ts, tz_name)
-        start_epoch = _utc_ts_to_epoch(start_ts)
-        end_epoch = _utc_ts_to_epoch(end_ts)
-        bqm = BqmStorage(db_path, tz_name)
-        rows = bqm.get_data_for_range(start_date, end_date)
+        start_epoch = parse_utc_iso(start_ts).timestamp()
+        end_epoch = parse_utc_iso(end_ts).timestamp()
+        rows = derived_storage_for(BqmStorage, db_path).get_data_for_range(start_date, end_date)
     except (ImportError, sqlite3.Error, OSError, ValueError, KeyError, TypeError):
         log.warning("Evidence BQM rows unavailable")
         return None
@@ -107,7 +91,7 @@ def _get_bqm_rows(db_path: str, start_ts: str, end_ts: str) -> list[dict[str, An
             timestamp = row.get("timestamp")
             if not timestamp:
                 continue
-            row_epoch = _utc_ts_to_epoch(str(timestamp))
+            row_epoch = parse_utc_iso(str(timestamp)).timestamp()
         except (AttributeError, TypeError, ValueError):
             continue
         if start_epoch <= row_epoch <= end_epoch:
@@ -115,32 +99,13 @@ def _get_bqm_rows(db_path: str, start_ts: str, end_ts: str) -> list[dict[str, An
     return filtered
 
 
-def _epoch_to_iso(value: float | int | None) -> str | None:
-    if value is None:
-        return None
-    return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _utc_ts_to_epoch(value: str) -> float:
-    normalized = value.replace("Z", "+00:00")
-    parsed = datetime.fromisoformat(normalized)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).timestamp()
-
-
-def _get_connection_monitor_db_path() -> str:
-    data_dir = os.environ.get("DATA_DIR", "/data")
-    return os.path.join(data_dir, "connection_monitor.db")
-
-
 def _get_connection_latency_rows(start_ts: str, end_ts: str) -> list[dict[str, Any]]:
     """Load compact rows through the external Connection Monitor source adapter."""
-    db_path = _get_connection_monitor_db_path()
+    db_path = os.path.join(current_runtime().config_manager.data_dir, "connection_monitor.db")
     if not os.path.exists(db_path):
         return []
-    start_epoch = _utc_ts_to_epoch(start_ts)
-    end_epoch = _utc_ts_to_epoch(end_ts)
+    start_epoch = parse_utc_iso(start_ts).timestamp()
+    end_epoch = parse_utc_iso(end_ts).timestamp()
     rows: list[dict[str, Any]] = []
     try:
         with open_read(db_path) as conn:
@@ -158,7 +123,7 @@ def _get_connection_latency_rows(start_ts: str, end_ts: str) -> list[dict[str, A
             ).fetchone()
             if raw and (raw["sample_count"] or 0) > 0:
                 rows.append({
-                    "timestamp": _epoch_to_iso(raw["latest_ts"]),
+                    "timestamp": epoch_to_utc(raw["latest_ts"]),
                     "sample_count": raw["sample_count"],
                     "latency_count": raw["latency_count"],
                     "avg_latency_ms": raw["avg_latency_ms"],
@@ -179,7 +144,7 @@ def _get_connection_latency_rows(start_ts: str, end_ts: str) -> list[dict[str, A
             ).fetchone()
             if aggregated and (aggregated["sample_count"] or 0) > 0:
                 rows.append({
-                    "timestamp": _epoch_to_iso(aggregated["latest_ts"]),
+                    "timestamp": epoch_to_utc(aggregated["latest_ts"]),
                     "sample_count": aggregated["sample_count"],
                     "latency_count": aggregated["latency_count"],
                     "avg_latency_ms": aggregated["avg_latency_ms"],
@@ -193,16 +158,13 @@ def _get_connection_latency_rows(start_ts: str, end_ts: str) -> list[dict[str, A
 
 
 def _capabilities(config_manager) -> dict[str, Any]:
-    modem_type = ""
-    if config_manager:
-        modem_type = str(config_manager.get("modem_type", "") or "").lower()
-    docsis_supported = modem_type not in _GENERIC_MODEM_TYPES
+    modem_type = str(config_manager.get("modem_type", "") or "").lower()
     return {
-        "docsis_supported": docsis_supported,
-        "speedtest_configured": bool(config_manager.is_speedtest_configured()) if config_manager else False,
-        "bqm_configured": bool(config_manager.is_bqm_configured()) if config_manager else False,
-        "connection_monitor_configured": bool(config_manager.get("connection_monitor_enabled", False)) if config_manager else False,
-        "demo_mode": bool(config_manager.is_demo_mode()) if config_manager else False,
+        "docsis_supported": modem_type not in _GENERIC_MODEM_TYPES,
+        "speedtest_configured": bool(config_manager.is_speedtest_configured()),
+        "bqm_configured": bool(config_manager.is_bqm_configured()),
+        "connection_monitor_configured": bool(config_manager.get("connection_monitor_enabled", False)),
+        "demo_mode": bool(config_manager.is_demo_mode()),
     }
 
 
@@ -273,7 +235,6 @@ def api_evidence_checklist():
     if not core:
         return jsonify({"error": "storage not available"}), 503
 
-    journal_entries: list[dict[str, Any]] = []
     if incident_id:
         journal = _get_journal_storage()
         if not journal:
@@ -285,13 +246,13 @@ def api_evidence_checklist():
             window = _window_from_incident(incident)
         except ValueError:
             return jsonify({"error": "incident has no usable date range"}), 400
-        journal_entries = journal.get_entries(limit=9999, incident_id=incident_id)
+        journal_entries = journal.get_entries_for_export(incident_id=incident_id, attachment_count=False)
     else:
         try:
             window = _window_from_args(start_ts, end_ts)
         except ValueError:
             return jsonify({"error": "from/to must be valid ISO timestamps"}), 400
-        journal_entries = _get_journal_entries_for_window(core.db_path, window["from"], window["to"])
+        journal_entries = _get_journal_entries_for_window(window["from"], window["to"])
 
     # The checklist only needs how many snapshots the window holds and the latest one;
     # counting in SQL avoids loading and aggregating months of channel data.

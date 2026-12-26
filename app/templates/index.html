@@ -9,6 +9,12 @@
     'docsight.connection_monitor': 'connection-monitor',
     'docsight.evidence': 'evidence'
 } %}
+{% set connection_monitor_installed = modules|selectattr('id', 'equalto', 'docsight.connection_monitor')|list %}
+{% set shell_page = 'dashboard' %}
+{% set has_speedtest = modules|selectattr('id', 'equalto', 'docsight.speedtest')|list %}
+{% set has_evidence = modules|selectattr('id', 'equalto', 'docsight.evidence')|list %}
+{#- The dashboard refresh asks for ?fragment=dashboard and gets only the Home view and the current channel values. -#}
+{% if not fragment %}
 <!DOCTYPE html>
 <html lang="{{ lang }}" data-theme="{{ theme|default('dark') }}">
 <head>
@@ -40,11 +46,11 @@
     {% endif %}
     {% include 'partials/browser_url_bootstrap.html' %}
     {% include 'partials/theme_bootstrap.html' %}
-    <script src="{{ url_for('static', filename='vendor/lucide.min.js', v=version) }}"></script>
+    <script src="{{ url_for('static', filename='js/trusted-html.js', v=version) }}"></script>
+    <script defer src="{{ url_for('static', filename='vendor/lucide.min.js', v=version) }}"></script>
 </head>
 <body>
-<a class="skip-link" id="skip-link" href="#main-content">{{ t.get('skip_to_content', 'Skip to content') }}</a>
-{% set connection_monitor_installed = modules|selectattr('id', 'equalto', 'docsight.connection_monitor')|list %}
+<a class="skip-link" id="skip-link" href="#main-content">{{ t.skip_to_content }}</a>
 <div id="offline-status-banner" class="offline-status-banner" role="status" aria-live="polite" hidden>
     <strong>{{ t.offline_title }}</strong>
     <span>{{ t.offline_banner_text }}</span>
@@ -53,10 +59,7 @@
 <div class="app-layout">
 
 <!-- Top navigation: one DOM for desktop (top bar, dropdown panels) and mobile (bottom bar, sheets) -->
-{% set shell_page = 'dashboard' %}
 {% include 'partials/topnav.html' %}
-{% set has_speedtest = modules|selectattr('id', 'equalto', 'docsight.speedtest')|list %}
-{% set has_evidence = modules|selectattr('id', 'equalto', 'docsight.evidence')|list %}
 
 <!-- Main Area -->
 <main class="app-main" id="main-content" tabindex="-1">
@@ -64,6 +67,9 @@
 
 <!-- ═══ View: Dashboard ═══ -->
 <div class="main-content">
+{% endif %}
+{#- A full page reuses the fragment rendered for the ETag instead of rendering it twice. -#}
+{% if rendered_dashboard is defined %}{{ rendered_dashboard }}{% else %}
 <div id="view-dashboard" class="view active dashboard-view">
 
 {% include 'demo_banner.html' %}
@@ -73,8 +79,8 @@
 {% macro notice_line(notice_id, severity, title) -%}
 <div class="notice-line notice-{{ severity }}" data-notice-id="{{ notice_id }}">
     <i data-lucide="{{ 'alert-triangle' if severity == 'warning' else ('shield-alert' if severity == 'critical' else 'info') }}" aria-hidden="true"></i>
-    <span class="notice-line-text"><strong>{{ t.get('notices_new', 'New') }}:</strong> {{ title }}</span>
-    <button type="button" class="btn btn-ghost btn-sm" data-action="openNoticeCenter">{{ t.get('notices_open', 'Open notices') }}</button>
+    <span class="notice-line-text"><strong>{{ t.notices_new }}:</strong> {{ title }}</span>
+    <button type="button" class="btn btn-ghost btn-sm" data-action="openNoticeCenter">{{ t.notices_open }}</button>
 </div>
 {%- endmacro %}
 {% set status_first = analysis and (analysis.ds_channels or analysis.us_channels) and line_status %}
@@ -85,7 +91,7 @@
 {% if urgent_notices %}
 {% set lead_notice = (urgent_notices[0].id, urgent_notices[0].severity, urgent_notices[0].title) %}
 {% elif show_desktop_preview_notice %}
-{% set lead_notice = (desktop_preview_notice_id, 'info', t.get('desktop_preview_notice_title', 'Desktop Preview is a tryout build')) %}
+{% set lead_notice = (desktop_preview_notice_id, 'info', t.desktop_preview_notice_title) %}
 {% elif info_notices %}
 {% set lead_notice = (info_notices[0].id, info_notices[0].severity, info_notices[0].title) %}
 {% endif %}
@@ -101,49 +107,35 @@
     {% set ds = analysis.ds_channels %}
     {% set us = analysis.us_channels %}
     {% set has_docsis = ds|length > 0 or us|length > 0 %}
+    {% set show_bnetz_source = bnetz_enabled and bnetz_latest and (bnetz_latest.download_measured_avg is not none or bnetz_latest.upload_measured_avg is not none) %}
 
     {# ── Speedtest health (independent of DOCSIS data) ── #}
     {% if speedtest_configured and speedtest_latest %}
+        {% set speed_dl = speedtest_latest.get('download_mbps') %}
+        {% set speed_ul = speedtest_latest.get('upload_mbps') %}
+        {% set speed_ping = speedtest_latest.get('ping_ms') %}
+        {% set speed_jitter = speedtest_latest.get('jitter_ms') %}
+        {% set speed_complete = speed_dl is not none and speed_ul is not none %}
         {% set eff_booked_dl = booked_download if (booked_download and booked_download > 0) else ((connection_info.max_downstream_kbps // 1000) if connection_info and connection_info.max_downstream_kbps else 0) %}
         {% set eff_booked_ul = booked_upload if (booked_upload and booked_upload > 0) else ((connection_info.max_upstream_kbps // 1000) if connection_info and connection_info.max_upstream_kbps else 0) %}
-        {% if eff_booked_dl > 0 %}
-            {% set dl_ratio = speedtest_latest.download_mbps / eff_booked_dl %}
-            {% if dl_ratio >= 0.8 %}
-                {% set speed_health = 'health-good' %}
-                {% set dl_val_class = 'val-good' %}
-            {% elif dl_ratio >= 0.5 %}
-                {% set speed_health = 'health-warn' %}
-                {% set dl_val_class = 'val-warn' %}
-            {% else %}
-                {% set speed_health = 'health-crit' %}
-                {% set dl_val_class = 'val-bad' %}
-            {% endif %}
+        {% set speed_download_pct = (speed_dl / eff_booked_dl * 100) if (speed_complete and eff_booked_dl > 0) else none %}
+        {% set speed_download_pct_round = (speed_download_pct|round(0)|int) if speed_download_pct is not none else none %}
+        {% if not speed_complete %}
+            {% set dl_val_class = 'val-muted' %}
+            {% set ul_val_class = 'val-muted' %}
         {% else %}
-            {% set speed_health = 'health-good' %}
-            {% set dl_val_class = 'val-good' %}
+            {# Rounded like the percentage shown on Home, so the number and its color agree. #}
+            {% set dl_val_class = 'val-good' if (speed_download_pct_round is none or speed_download_pct_round >= 80) else ('val-warn' if speed_download_pct_round >= 50 else 'val-bad') %}
+            {% set ul_ratio = (speed_ul / eff_booked_ul) if eff_booked_ul > 0 else none %}
+            {% set ul_val_class = 'val-good' if (ul_ratio is none or ul_ratio >= 0.8) else ('val-warn' if ul_ratio >= 0.5 else 'val-bad') %}
         {% endif %}
-        {% if eff_booked_ul > 0 %}
-            {% set ul_ratio = speedtest_latest.upload_mbps / eff_booked_ul %}
-            {% if ul_ratio >= 0.8 %}
-                {% set ul_val_class = 'val-good' %}
-            {% elif ul_ratio >= 0.5 %}
-                {% set ul_val_class = 'val-warn' %}
-            {% else %}
-                {% set ul_val_class = 'val-bad' %}
-            {% endif %}
-        {% else %}
-            {% set ul_val_class = 'val-good' %}
-        {% endif %}
-        {% set speed_health_map = {'val-good': 'good', 'val-warn': 'warn', 'val-bad': 'crit', 'val-tolerated': 'tolerated'} %}
+        {% set speed_health_map = {'val-good': 'good', 'val-warn': 'warn', 'val-bad': 'crit', 'val-tolerated': 'tolerated', 'val-muted': 'muted'} %}
         {% set speed_health_key = speed_health_map.get(dl_val_class, 'crit') %}
-        {% set speed_badge_label = {'good': t.health_good, 'tolerated': t.health_tolerated, 'warn': t.health_marginal, 'crit': t.health_critical}.get(speed_health_key, t.health_critical) %}
+        {% set speed_badge_label = {'good': t.health_good, 'tolerated': t.health_tolerated, 'warn': t.health_marginal, 'crit': t.health_critical}.get(speed_health_key, t.settings_status_failed) %}
         {% set upload_health_key = 'crit' if ul_val_class == 'val-bad' else (ul_val_class|replace('val-', '')) %}
-        {% set speed_download_pct = none %}
-        {% set speed_pct_caption = '' %}
+        {% set speed_pct_caption = (speed_download_pct_round ~ '%') if speed_download_pct_round is not none else '' %}
         {% set speed_range_data = none %}
-        {% if eff_booked_dl > 0 %}
-            {% set speed_download_pct = speedtest_latest.download_mbps / eff_booked_dl * 100 %}
-            {% set speed_pct_caption = (speed_download_pct|round(0)|int) ~ '%' %}
+        {% if speed_download_pct is not none %}
             {% set speed_marker_raw = speed_download_pct / 120 * 100 %}
             {% set speed_marker = 0 if speed_marker_raw < 0 else (100 if speed_marker_raw > 100 else speed_marker_raw) %}
             {% set speed_range_data = {
@@ -151,7 +143,7 @@
                 'span_start': speed_marker|round(1),
                 'span_width': 0,
                 'low_label': '0%',
-                'good_label': t.get('speed_contract_good_label', '≥ 80% of contract'),
+                'good_label': t.speed_contract_good_label,
                 'high_label': '120%',
                 'bands': [
                     {'kind': 'crit', 'left': 0, 'width': 41.67},
@@ -195,9 +187,9 @@
         "ds_power_critical": t.issue_ds_power_critical,
         "ds_power_marginal": t.issue_ds_power_marginal,
         "ds_power_tolerated": t.issue_ds_power_tolerated,
-        "ds_modulation_critical": t.ch_modulation_critical,
-        "ds_modulation_marginal": t.ch_modulation_warning,
-        "ds_modulation_tolerated": t.ch_modulation_warning,
+        "ds_modulation_critical": t.issue_ds_modulation_critical,
+        "ds_modulation_marginal": t.issue_ds_modulation_marginal,
+        "ds_modulation_tolerated": t.issue_ds_modulation_tolerated,
         "us_power_critical_low": t.issue_us_power_critical_low,
         "us_power_critical_high": t.issue_us_power_critical_high,
         "us_power_marginal_low": t.issue_us_power_marginal_low,
@@ -206,6 +198,7 @@
         "us_power_tolerated_high": t.issue_us_power_tolerated_high,
         "us_modulation_marginal": t.issue_us_modulation_marginal,
         "us_modulation_critical": t.issue_us_modulation_critical,
+        "us_modulation_tolerated": t.issue_us_modulation_tolerated,
         "snr_critical": t.issue_snr_critical,
         "snr_marginal": t.issue_snr_marginal,
         "snr_tolerated": t.issue_snr_tolerated,
@@ -216,9 +209,9 @@
         "ds_power_critical": t.issue_ds_power_critical_desc,
         "ds_power_marginal": t.issue_ds_power_marginal_desc,
         "ds_power_tolerated": t.issue_ds_power_tolerated_desc,
-        "ds_modulation_critical": t.get("dashboard_modulation_ds_detail_hint", ""),
-        "ds_modulation_marginal": t.get("dashboard_modulation_ds_detail_hint", ""),
-        "ds_modulation_tolerated": t.get("dashboard_modulation_ds_detail_hint", ""),
+        "ds_modulation_critical": t.dashboard_modulation_ds_detail_hint,
+        "ds_modulation_marginal": t.dashboard_modulation_ds_detail_hint,
+        "ds_modulation_tolerated": t.dashboard_modulation_ds_detail_hint,
         "us_power_critical_low": t.issue_us_power_critical_low_desc,
         "us_power_critical_high": t.issue_us_power_critical_high_desc,
         "us_power_marginal_low": t.issue_us_power_marginal_low_desc,
@@ -227,13 +220,14 @@
         "us_power_tolerated_high": t.issue_us_power_tolerated_high_desc,
         "us_modulation_marginal": t.issue_us_modulation_marginal_desc,
         "us_modulation_critical": t.issue_us_modulation_critical_desc,
+        "us_modulation_tolerated": t.issue_us_modulation_tolerated_desc,
         "snr_critical": t.issue_snr_critical_desc,
         "snr_marginal": t.issue_snr_marginal_desc,
         "snr_tolerated": t.issue_snr_tolerated_desc,
         "uncorr_errors_high": t.issue_uncorr_errors_high_desc,
         "uncorr_errors_critical": t.issue_uncorr_errors_critical_desc,
     } %}
-    {% set health_labels = {'good': t.health_good, 'tolerated': t.health_tolerated, 'warn': t.health_marginal, 'warning': t.health_marginal, 'crit': t.health_critical, 'critical': t.health_critical, 'missing': t.get('signal_family_unavailable', 'Unavailable')} %}
+    {% set health_labels = {'good': t.health_good, 'tolerated': t.health_tolerated, 'warn': t.health_marginal, 'warning': t.health_marginal, 'crit': t.health_critical, 'critical': t.health_critical, 'missing': t.signal_family_unavailable} %}
     {% set ds_good = ds|selectattr('health', 'equalto', 'good')|list|length %}
     {% set ds_tolerated = ds|selectattr('health', 'equalto', 'tolerated')|list|length %}
     {% set ds_warn = ds|selectattr('health', 'equalto', 'warning')|list|length %}
@@ -260,9 +254,9 @@
                         </span>
                         {% endif %}
                         {% if isp_name %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.isp_name_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="cloud"></i> {{ isp_name }}
+                            <span class="glossary-popover">{{ t.isp_name_tooltip }}</span>
                         </span>
                         {% endif %}
                         {% if device_info and device_info.model %}
@@ -274,9 +268,9 @@
                         </span>
                         {% endif %}
                         {% if device_info and device_info.hw_version %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.hw_version_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="cpu"></i> {{ device_info.hw_version }}
+                            <span class="glossary-popover">{{ t.hw_version_tooltip }}</span>
                         </span>
                         {% endif %}
                         {% if device_info and device_info.sw_version %}
@@ -288,83 +282,90 @@
                         </span>
                         {% endif %}
                         {% if device_info and device_info.get('uptime_seconds') is not none %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.uptime_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="clock"></i> {{ device_info.uptime_seconds|fmt_uptime }}
+                            <span class="glossary-popover">{{ t.uptime_tooltip }}</span>
                         </span>
                         {% endif %}
                         {% if device_info and device_info.reboot_reason %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.reboot_reason_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="rotate-cw-square"></i> {{ device_info.reboot_reason }}
+                            <span class="glossary-popover">{{ t.reboot_reason_tooltip }}</span>
                         </span>
                         {% endif %}
                         {% if device_info and device_info.docsis_status %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.docsis_status_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="arrow-down-up"></i> {{ device_info.docsis_status }}
+                            <span class="glossary-popover">{{ t.docsis_status_tooltip }}</span>
                         </span>
                         {% endif %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.channel_count_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="radio"></i> {{ s.ds_total }}/{{ s.us_total }} Ch
+                            <span class="glossary-popover">{{ t.channel_count_tooltip }}</span>
                         </span>
                         <span class="hero-meta-item hero-meta-hint glossary-hint"
-                            title="{{ t.get('docsis_basics_label', 'DOCSIS basics') }}"
+                            title="{{ t.docsis_basics_label }}"
                             data-glossary-term-id="docsis"
-                            data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}">
+                            data-glossary-term-label="{{ t.glossary_page_title }}">
                             <i data-lucide="book-open"></i>
-                            <span class="hero-meta-label">{{ t.get('docsis_basics_label', 'DOCSIS basics') }}</span>
-                            <span class="glossary-popover">{{ t.get('glossary_docsis_basics', 'Cable internet uses DOCSIS, not DSL. DOCSight reads modem, channel, and signal data from supported cable gateways. Signal health, modulation, and SC-QAM capacity estimates are Layer-1/channel diagnostics, not Speedtest/IP throughput or tariff speed. Cable is a shared medium; segment utilization and provider/network conditions can affect real speeds.') }}</span>
+                            <span class="hero-meta-label">{{ t.docsis_basics_label }}</span>
+                            <span class="glossary-popover">{{ t.glossary_docsis_basics }}</span>
                         </span>
                         {% if connection_info and connection_info.max_downstream_kbps %}
-                        <span class="hero-meta-item"><i data-lucide="gauge"></i> {{ connection_info.max_downstream_kbps // 1000 }}/{{ connection_info.max_upstream_kbps // 1000 }} MBit/s</span>
+                        <span class="hero-meta-item"><i data-lucide="gauge"></i> {{ connection_info.max_downstream_kbps // 1000 }}/{{ (connection_info.max_upstream_kbps or 0) // 1000 }} MBit/s</span>
                         {% elif booked_download and booked_download > 0 %}
                         <span class="hero-meta-item"><i data-lucide="gauge"></i> {{ booked_download|int }}/{{ booked_upload|int }} MBit/s</span>
                         {% endif %}
                         {% if device_info and device_info.wan_ipv4 %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.wan_ipv4_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="globe"></i> {{ device_info.wan_ipv4 }}
+                            <span class="glossary-popover">{{ t.wan_ipv4_tooltip }}</span>
                         </span>
                         {% endif %}
                         {% if device_info and device_info.wan_ipv6 %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ t.wan_ipv6_tooltip }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="globe"></i> {{ device_info.wan_ipv6 }}
+                            <span class="glossary-popover">{{ t.wan_ipv6_tooltip }}</span>
                         </span>
                         {% endif %}
                         {% if gaming_quality_enabled and gaming_index %}
                         {% set _g = gaming_index.grade|upper %}
                         {% set _badge_class = 'badge-good' if _g in ('A', 'B') else ('badge-warn' if _g == 'C' else 'badge-crit') %}
-                        <span class="hero-meta-item hero-meta-hint"
-                            title="{{ gaming_index.score }}/100 — {{ t['gaming_grade_' ~ gaming_index.grade|lower] }}">
+                        <span class="hero-meta-item hero-meta-hint glossary-hint">
                             <i data-lucide="gamepad-2" class="hero-gaming-icon"></i> {{ t.gaming_badge_label }} <span class="badge hero-gaming-grade {{ _badge_class }}">{{ gaming_index.grade }}</span>
+                            <span class="glossary-popover">{{ gaming_index.score }}/100 — {{ t['gaming_grade_' ~ gaming_index.grade|lower] }}</span>
                         </span>
                         {% endif %}
-                        <span class="hero-meta-item desktop-only" id="desktop-countdown"></span>
-                        <button type="button" class="hero-meta-item desktop-only hero-refresh-button" title="{{ t.refresh }}" aria-label="{{ t.refresh }}"
-                            data-click-target="#refresh-btn">
-                            <i data-lucide="refresh-cw"></i>
-                        </button>
+                        {# Reading time and refresh wrap as one unit, so the refresh button never ends up alone on a line. #}
+                        <span class="hero-meta-tail">
+                            {% if snapshot_at %}
+                            <time class="hero-meta-item" id="snapshot-age" data-snapshot-at="{{ snapshot_at|int }}">
+                                <span class="snapshot-age-time" aria-hidden="true"></span><span class="sr-only snapshot-age-text"></span>
+                            </time>
+                            {% endif %}
+                            <button type="button" class="hero-meta-item desktop-only hero-refresh-button" title="{{ t.refresh }}" aria-label="{{ t.refresh }}"
+                                data-click-target="#refresh-btn">
+                                <i data-lucide="refresh-cw"></i>
+                            </button>
+                        </span>
                 </div>
             </div>
     {% endset %}
     {% set active_issues = [] %}
     {% for issue in s.health_issues %}{% if 'tolerated' not in issue %}{% if active_issues.append(issue) %}{% endif %}{% endif %}{% endfor %}
     {% set issue_actions = {
-        "ds_power_critical": t.get("insight_action_ds_power_critical", ""),
-        "ds_power_marginal": t.get("insight_action_ds_power_marginal", ""),
-        "us_power_critical_low": t.get("insight_action_us_power_critical", ""),
-        "us_power_critical_high": t.get("insight_action_us_power_critical", ""),
-        "us_power_marginal_low": t.get("insight_action_us_power_marginal", ""),
-        "us_power_marginal_high": t.get("insight_action_us_power_marginal", ""),
-        "us_modulation_marginal": t.get("insight_action_us_modulation", ""),
-        "us_modulation_critical": t.get("insight_action_us_modulation", ""),
-        "snr_critical": t.get("insight_action_snr_critical", ""),
-        "snr_marginal": t.get("insight_action_snr_marginal", ""),
-        "uncorr_errors_high": t.get("insight_action_uncorr_errors", ""),
-        "uncorr_errors_critical": t.get("insight_action_uncorr_errors", ""),
+        "ds_power_critical": t.insight_action_ds_power_critical,
+        "ds_power_marginal": t.insight_action_ds_power_marginal,
+        "us_power_critical_low": t.insight_action_us_power_critical_low,
+        "us_power_critical_high": t.insight_action_us_power_critical,
+        "us_power_marginal_low": t.insight_action_us_power_marginal_low,
+        "us_power_marginal_high": t.insight_action_us_power_marginal,
+        "us_modulation_marginal": t.insight_action_us_modulation,
+        "us_modulation_critical": t.insight_action_us_modulation,
+        "snr_critical": t.insight_action_snr_critical,
+        "snr_marginal": t.insight_action_snr_marginal,
+        "uncorr_errors_high": t.insight_action_uncorr_errors,
+        "uncorr_errors_critical": t.insight_action_uncorr_errors,
     } %}
     {% set signal_families = s.get('signal_families', {}) %}
     {% set ds_signal_families = signal_families.get('downstream', {}).get('families', {}) if signal_families else {} %}
@@ -382,9 +383,9 @@
     {% set kpi_mer = ds_signal_families.get('ofdm', {}).get('mer', {}).get('avg') if ds_signal_families.get('ofdm') else none %}
     {% set errors_reported = (s.errors_supported is not defined or s.errors_supported) and (s.ds_correctable_errors is not none or s.ds_uncorrectable_errors is not none) %}
     {% set speedtest_levels = glossary_term_by_id.get('speedtest', {}).get('levels', {}) if glossary_term_by_id is defined else {} %}
-    <section class="home-kpis" aria-label="{{ t.get('home_kpis_label', 'Key figures') }}">
+    <section class="home-kpis" aria-label="{{ t.home_kpis_label }}">
         <div class="home-kpi" id="home-kpi-downstream">
-            <span class="home-kpi-label"><i data-lucide="arrow-down"></i>{{ t.downstream }} <span class="glossary-hint" data-glossary-term-id="power_level" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_ds_power }}</div></span></span>
+            <span class="home-kpi-label"><i data-lucide="arrow-down"></i>{{ t.downstream }} <span class="glossary-hint" data-glossary-term-id="power_level" data-glossary-term-label="{{ t.glossary_page_title }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_ds_power }}</div></span></span>
             <a class="home-kpi-link" href="#channels?mode=status">
                 {% if s.ds_power_avg is not none %}
                 <span class="home-kpi-value"><strong class="num">{{ s.ds_power_avg }}</strong> <small>dBmV Ø</small></span>
@@ -395,54 +396,62 @@
             </a>
         </div>
         <div class="home-kpi" id="home-kpi-upstream">
-            <span class="home-kpi-label"><i data-lucide="arrow-up"></i>{{ t.upstream }} <span class="glossary-hint" data-glossary-term-id="power_level" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_us_power }}</div></span></span>
+            <span class="home-kpi-label"><i data-lucide="arrow-up"></i>{{ t.upstream }} <span class="glossary-hint" data-glossary-term-id="power_level" data-glossary-term-label="{{ t.glossary_page_title }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_us_power }}</div></span></span>
             <a class="home-kpi-link" href="#channels?mode=status">
                 {% if s.us_power_avg is not none %}
                 <span class="home-kpi-value"><strong class="num">{{ s.us_power_avg }}</strong> <small>dBmV Ø</small></span>
-                <span class="home-kpi-sub">{{ t.get('home_kpi_min_max', 'Min / Max') }} {{ s.us_power_min }} / {{ s.us_power_max }} dBmV</span>
+                <span class="home-kpi-sub">{{ t.home_kpi_min_max }} {{ s.us_power_min }} / {{ s.us_power_max }} dBmV</span>
                 {% else %}
                 <span class="home-kpi-value"><strong>&#8212;</strong></span>
-                <span class="home-kpi-sub">{{ t.get('home_kpi_errors_unreported', 'Not reported by this modem') }}</span>
+                <span class="home-kpi-sub">{{ t.home_kpi_errors_unreported }}</span>
                 {% endif %}
             </a>
         </div>
         <div class="home-kpi" id="home-kpi-errors">
-            <span class="home-kpi-label"><i data-lucide="shield-check"></i>{{ t.card_errors }} <span class="glossary-hint" data-glossary-term-id="uncorrectable_errors" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_errors }}</div></span></span>
+            <span class="home-kpi-label"><i data-lucide="shield-check"></i>{{ t.card_errors }} <span class="glossary-hint" data-glossary-term-id="uncorrectable_errors" data-glossary-term-label="{{ t.glossary_page_title }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_errors }}</div></span></span>
             <a class="home-kpi-link" href="#trends">
                 {% if errors_reported and s.ds_uncorr_pct is not none %}
-                <span class="home-kpi-value"><strong class="num">{{ s.ds_uncorr_pct }}</strong> <small>% {{ t.get('home_kpi_uncorrectable', 'uncorrectable') }}</small></span>
+                <span class="home-kpi-value"><strong class="num">{{ s.ds_uncorr_pct }}</strong> <small>% {{ t.home_kpi_uncorrectable }}</small></span>
                 {% elif errors_reported %}
-                <span class="home-kpi-value"><strong class="num">{{ s.ds_uncorrectable_errors|fmt_k }}</strong> <small>{{ t.get('home_kpi_uncorrectable', 'uncorrectable') }}</small></span>
+                <span class="home-kpi-value"><strong class="num">{{ s.ds_uncorrectable_errors|fmt_k }}</strong> <small>{{ t.home_kpi_uncorrectable }}</small></span>
                 {% else %}
                 <span class="home-kpi-value"><strong>&#8212;</strong></span>
                 {% endif %}
-                <span class="home-kpi-sub">{% if errors_reported %}{{ t.get('home_kpi_error_counts', '{correctable} correctable · {uncorrectable} uncorrectable').replace('{correctable}', s.ds_correctable_errors|fmt_k|string).replace('{uncorrectable}', s.ds_uncorrectable_errors|fmt_k|string) }}{% else %}{{ t.get('home_kpi_errors_unreported', 'Not reported by this modem') }}{% endif %}</span>
+                <span class="home-kpi-sub">{% if errors_reported %}{{ t.home_kpi_error_counts.replace('{correctable}', s.ds_correctable_errors|fmt_k|string).replace('{uncorrectable}', s.ds_uncorrectable_errors|fmt_k|string) }}{% else %}{{ t.home_kpi_errors_unreported }}{% endif %}</span>
             </a>
         </div>
-        {% if speedtest_configured and speedtest_latest %}
-        {% set kpi_contract_pct = (speedtest_latest.download_mbps / eff_booked_dl * 100)|round(0)|int if eff_booked_dl else none %}
-        <div class="home-kpi" id="home-kpi-speedtest">
-            <span class="home-kpi-label"><i data-lucide="rabbit"></i>{{ t.get('home_kpi_last_speedtest', 'Last speedtest') }}{% if speedtest_levels %} <span class="glossary-hint" data-glossary-term-id="speedtest" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ speedtest_levels.get('eli5', '') }} {{ speedtest_levels.get('advanced', '') }}</div></span>{% endif %}</span>
+        {% if (speedtest_configured and speedtest_latest) or has_speedtest %}
+        <div class="home-kpi{% if not (speedtest_configured and speedtest_latest) %} home-kpi-empty{% endif %}" id="home-kpi-speedtest">
+            <span class="home-kpi-label"><i data-lucide="rabbit"></i>{{ t.home_kpi_last_speedtest }}{% if speedtest_levels %} <span class="glossary-hint" data-glossary-term-id="speedtest" data-glossary-term-label="{{ t.glossary_page_title }}"><i data-lucide="info"></i><div class="glossary-popover">{{ speedtest_levels.get('eli5', '') }} {{ speedtest_levels.get('advanced', '') }}</div></span>{% endif %}</span>
+            {% if speedtest_configured and speedtest_latest %}
             <a class="home-kpi-link" href="#speedtest">
-                <span class="home-kpi-value"><strong class="num">{{ speedtest_latest.download_mbps|fmt_speed_value }}</strong> <small>{{ speedtest_latest.download_mbps|fmt_speed_unit }}</small> / <strong class="num">{{ speedtest_latest.upload_mbps|fmt_speed_value }}</strong> <small>{{ speedtest_latest.upload_mbps|fmt_speed_unit }}</small></span>
-                <span class="home-kpi-sub">{% if speedtest_latest.ping_ms is not none %}{{ t.ping }} {{ speedtest_latest.ping_ms|round(0)|int }} ms{% endif %}{% if kpi_contract_pct is not none %}{% if speedtest_latest.ping_ms is not none %} · {% endif %}{{ t.get('home_kpi_of_contract', '{pct}% of contract').replace('{pct}', kpi_contract_pct|string) }}{% endif %}</span>
+                <span class="home-kpi-trace">
+                    <span class="home-kpi-value home-kpi-speeds">
+                        {% for dir, mbps in (('down', speed_dl), ('up', speed_ul)) %}
+                        <span><i data-lucide="arrow-{{ dir }}" aria-hidden="true"></i><span class="sr-only">{{ t.download if dir == 'down' else t.upload }}</span> <strong class="num">{{ mbps|fmt_speed_value }}</strong> <small>{{ mbps|fmt_speed_unit }}</small></span>
+                        {% endfor %}
+                    </span>
+                    {% if ',' in speedtest_trace %}{# a trace needs two results; otherwise no empty box #}
+                    <canvas class="metric-spark home-source-micro" id="spark-speed" data-spark-key="speedtest_download" data-spark-values="{{ speedtest_trace }}" data-spark-color="--accent" aria-hidden="true" data-preserve-node></canvas>
+                    {% endif %}
+                </span>
+                <span class="home-kpi-sub">
+                    {%- if not speed_complete %}{{ t.settings_status_failed }}{% endif -%}
+                    {%- if speed_ping is not none %}{% if not speed_complete %} · {% endif %}{{ t.ping }} {{ speed_ping|round(0)|int }} ms{% endif -%}
+                    {%- if speed_download_pct_round is not none %}{% if speed_ping is not none %} · {% endif %}<span class="{{ dl_val_class }}">{{ t.home_kpi_of_contract.replace('{pct}', speed_download_pct_round|string) }}</span>{% endif -%}
+                </span>
             </a>
-        </div>
-        {% elif has_speedtest and speedtest_configured %}
-        <div class="home-kpi home-kpi-empty" id="home-kpi-speedtest">
-            <span class="home-kpi-label"><i data-lucide="rabbit"></i>{{ t.get('home_kpi_last_speedtest', 'Last speedtest') }}{% if speedtest_levels %} <span class="glossary-hint" data-glossary-term-id="speedtest" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ speedtest_levels.get('eli5', '') }} {{ speedtest_levels.get('advanced', '') }}</div></span>{% endif %}</span>
+            {% elif speedtest_configured %}
             <a class="home-kpi-link" href="#speedtest">
                 <span class="home-kpi-value"><strong>&#8212;</strong></span>
-                <span class="home-kpi-sub">{{ t.get('home_kpi_no_speedtest', 'No result yet') }}</span>
+                <span class="home-kpi-sub">{{ t.home_kpi_no_speedtest }}</span>
             </a>
-        </div>
-        {% elif has_speedtest %}
-        <div class="home-kpi home-kpi-empty" id="home-kpi-speedtest">
-            <span class="home-kpi-label"><i data-lucide="rabbit"></i>{{ t.get('home_kpi_last_speedtest', 'Last speedtest') }}{% if speedtest_levels %} <span class="glossary-hint" data-glossary-term-id="speedtest" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ speedtest_levels.get('eli5', '') }} {{ speedtest_levels.get('advanced', '') }}</div></span>{% endif %}</span>
+            {% else %}
             <button type="button" class="home-kpi-link" data-action="openSpeedtestSetupModal">
                 <span class="home-kpi-value"><strong>&#8212;</strong></span>
                 <span class="home-kpi-sub">{{ t.speedtest_setup }}</span>
             </button>
+            {% endif %}
         </div>
         {% endif %}
     </section>
@@ -450,19 +459,19 @@
     {% if onboarding_checklist %}
     {% set checklist = onboarding_checklist %}
     {% set checklist_text = {
-        'speedtest': (t.get('onboarding_speedtest_title', 'Speed tests'), t.get('onboarding_speedtest_text', 'Real throughput next to the signal.')),
-        'connection_monitor': (t.get('onboarding_connection_monitor_title', 'Connection Monitor'), t.get('onboarding_connection_monitor_text', 'Catches short dropouts between polls.')),
-        'notifications': (t.get('onboarding_notifications_title', 'Notifications'), t.get('onboarding_notifications_text', 'A message when the line degrades.')),
-        'backup': (t.get('onboarding_backup_title', 'Automatic backup'), t.get('onboarding_backup_text', 'History stays safe across updates.')),
+        'speedtest': (t.onboarding_speedtest_title, t.onboarding_speedtest_text),
+        'connection_monitor': (t.onboarding_connection_monitor_title, t.onboarding_connection_monitor_text),
+        'notifications': (t.onboarding_notifications_title, t.onboarding_notifications_text),
+        'backup': (t.onboarding_backup_title, t.onboarding_backup_text),
     } %}
     <section class="onboarding-checklist" data-notice-id="{{ checklist.id }}" aria-labelledby="onboarding-checklist-title">
         <div class="onboarding-checklist-head">
-            <h2 id="onboarding-checklist-title">{{ t.get('onboarding_title', 'Get more out of DOCSight') }}</h2>
+            <h2 id="onboarding-checklist-title">{{ t.onboarding_title }}</h2>
             <span class="onboarding-checklist-progress">
-                <span>{{ t.get('onboarding_progress', '{done} of {total} done').replace('{done}', checklist.done|string).replace('{total}', checklist.total|string) }}</span>
+                <span>{{ t.onboarding_progress.replace('{done}', checklist.done|string).replace('{total}', checklist.total|string) }}</span>
                 <progress max="{{ checklist.total }}" value="{{ checklist.done }}" aria-hidden="true"></progress>
             </span>
-            <button type="button" class="modal-close" data-action="dismissMaintainerNotice" data-action-args='{{ [checklist.id]|tojson }}' aria-label="{{ t.get('onboarding_dismiss', 'Hide checklist') }}" title="{{ t.get('onboarding_dismiss', 'Hide checklist') }}"><i data-lucide="x" aria-hidden="true"></i></button>
+            <button type="button" class="modal-close" data-action="dismissMaintainerNotice" data-action-args='{{ [checklist.id]|tojson }}' aria-label="{{ t.onboarding_dismiss }}" title="{{ t.onboarding_dismiss }}"><i data-lucide="x" aria-hidden="true"></i></button>
         </div>
         <ul class="onboarding-checklist-items">
             {% for item in checklist['items'] %}
@@ -470,10 +479,10 @@
             <li class="onboarding-item{{ ' done' if item.done else '' }}" data-onboarding-item="{{ item.id }}">
                 <i data-lucide="{{ 'circle-check' if item.done else 'circle' }}" aria-hidden="true"></i>
                 <div>
-                    <strong>{{ text[0] }}<span class="sr-only"> · {{ t.get('onboarding_done', 'Done') if item.done else t.get('onboarding_open', 'Not set up yet') }}</span></strong>
+                    <strong>{{ text[0] }}<span class="sr-only"> · {{ t.onboarding_done if item.done else t.onboarding_open }}</span></strong>
                     <p>{{ text[1] }}</p>
                     {% if not item.done %}
-                    <a href="{{ url_for('settings', _anchor=item.section) }}">{{ t.get('onboarding_setup', 'Set up') }}<i data-lucide="arrow-right" aria-hidden="true"></i></a>
+                    <a href="{{ url_for('settings', _anchor=item.section) }}">{{ t.onboarding_setup }}<i data-lucide="arrow-right" aria-hidden="true"></i></a>
                     {% endif %}
                 </div>
             </li>
@@ -487,9 +496,9 @@
     <section class="hero-card glass dashboard-hero dashboard-trend">
         <div class="hero-visual-row">
             {% if not has_signal_family_metric_cards %}
-            <div class="hero-modulation-context" aria-label="{{ t.get('dashboard_modulation_context', 'Modulation context') }}">
+            <div class="hero-modulation-context" aria-label="{{ t.dashboard_modulation_context }}">
                 <div class="hero-modulation-head">
-                    <span>{{ t.get('dashboard_modulation_context', 'Modulation context') }}</span>
+                    <span>{{ t.dashboard_modulation_context }}</span>
                     <a class="hero-modulation-link" href="#modulation">
                         {{ t.get('dashboard_modulation_open_detail', t.get('docsight.modulation.title', 'Modulation Performance')) }}
                         <i data-lucide="arrow-right" class="hero-modulation-arrow"></i>
@@ -502,17 +511,17 @@
                     <div class="hero-modulation-card hero-modulation-{{ mod.health }}" data-modulation-dir="{{ mod.dir }}">
                         <div class="hero-modulation-card-top">
                             <span>{{ mod_label }}</span>
-                            <strong>{{ mod.primary if mod.primary else t.get('dashboard_modulation_unavailable', 'N/A') }}</strong>
+                            <strong>{{ mod.primary if mod.primary else t.dashboard_modulation_unavailable }}</strong>
                         </div>
                         {% if mod.issue %}
                         <div class="hero-modulation-status">{{ mod_issue_label }}</div>
-                        <div class="hero-modulation-cause">{{ t.get('dashboard_modulation_us_cause', 'Reduced modulation contributes to this state') }}</div>
+                        <div class="hero-modulation-cause">{{ t.dashboard_modulation_us_cause }}</div>
                         {% elif mod.health == 'missing' %}
-                        <div class="hero-modulation-status">{{ t.get('dashboard_modulation_missing_hint', 'No current QAM value reported by the modem') }}</div>
+                        <div class="hero-modulation-status">{{ t.dashboard_modulation_missing_hint }}</div>
                         {% else %}
-                        <div class="hero-modulation-status">{{ t.get('dashboard_modulation_normal', 'No modulation degradation detected') }}</div>
+                        <div class="hero-modulation-status">{{ t.dashboard_modulation_normal }}</div>
                         {% if mod.dir == 'ds' %}
-                        <div class="hero-modulation-cause muted">{{ t.get('dashboard_modulation_ds_detail_hint', 'Downstream detail remains in the Modulation Performance view') }}</div>
+                        <div class="hero-modulation-cause muted">{{ t.dashboard_modulation_ds_detail_hint }}</div>
                         {% endif %}
                         {% endif %}
                     </div>
@@ -522,10 +531,10 @@
             {% endif %}
             <div class="hero-chart-wrap">
                 <div class="hero-chart-head">
-                    <span>{{ t.get('dashboard_signal_trend', '24h signal trend') }}</span>
-                    <span>{{ t.get('dashboard_signal_scope', 'DS power / US power / SNR') }}</span>
+                    <span>{{ t.dashboard_signal_trend }}</span>
+                    <span>{{ t.dashboard_signal_scope }}</span>
                 </div>
-                <canvas id="hero-trend-chart" role="img" aria-label="{{ t.get('dashboard_signal_trend', '24h signal trend') }}"></canvas>
+                <canvas id="hero-trend-chart" role="img" aria-label="{{ t.dashboard_signal_trend }}" data-preserve-node></canvas>
             </div>
         </div>
     </section>
@@ -547,32 +556,6 @@
     {% set snr_health_fallback = 'crit' if 'snr_critical' in s.health_issues else ('warn' if 'snr_marginal' in s.health_issues else ('tolerated' if 'snr_tolerated' in s.health_issues else 'good')) %}
     {% set snr_health = metric_ranges.snr.health if metric_ranges.snr is defined and metric_ranges.snr.health is defined else snr_health_fallback %}
 
-    {% macro metric_range_viz(range_data, health, good_label, context_label='', context_value='') -%}
-    {% if range_data %}
-    <div class="metric-range-viz"
-         style="--metric-marker: {{ range_data.marker }}%; --metric-span-start: {{ range_data.span_start }}%; --metric-span-width: {{ range_data.span_width }}%; --metric-range-accent: var(--{{ health }});">
-        {% if context_label or context_value %}
-        <div class="metric-range-caption">
-            <span>{{ context_label }}</span>
-            <strong>{{ context_value }}</strong>
-        </div>
-        {% endif %}
-        <div class="metric-range-track" aria-hidden="true">
-            {% for band in range_data.bands %}
-            <span class="metric-range-band {{ band.kind }}" style="--band-left: {{ band.left }}%; --band-width: {{ band.width }}%;"></span>
-            {% endfor %}
-            <span class="metric-range-window"></span>
-            <span class="metric-range-marker"></span>
-        </div>
-        <div class="metric-range-labels">
-            <span>{{ range_data.low_label }}</span>
-            <span class="metric-range-good">{{ good_label }} {{ range_data.good_label }}</span>
-            <span>{{ range_data.high_label }}</span>
-        </div>
-    </div>
-    {% endif %}
-    {%- endmacro %}
-
     {% macro signal_family_card(card_id, label, family, metric_key, metric_unit, metric_label, spark_key, icon_class, icon_name, range_data=None, glossary_text=None, spark_color=None) -%}
         {% set metric = family.get(metric_key, {}) %}
         {% set modulation = family.get('modulation', {}) %}
@@ -592,17 +575,17 @@
                 <div class="metric-icon {{ icon_class }}"><i data-lucide="{{ icon_name }}"></i></div>
             </div>
             <div class="metric-value-row">
-                <div class="metric-value val-{{ metric_health_class }}">{% if metric_value is not none %}{{ metric_value }}<span class="unit">{% if metric_unit %}{{ metric_unit }}{% endif %}{% if metric_label %} {{ metric_label }}{% endif %}</span>{% else %}{{ t.get('signal_family_unavailable', 'Unavailable') }}<span class="unit">{% if metric_unit %}{{ metric_unit }}{% endif %}{% if metric_label %} {{ metric_label }}{% endif %}</span>{% endif %}</div>
+                <div class="metric-value val-{{ metric_health_class }}">{% if metric_value is not none %}{{ metric_value }}<span class="unit">{% if metric_unit %}{{ metric_unit }}{% endif %}{% if metric_label %} {{ metric_label }}{% endif %}</span>{% else %}{{ t.signal_family_unavailable }}<span class="unit">{% if metric_unit %}{{ metric_unit }}{% endif %}{% if metric_label %} {{ metric_label }}{% endif %}</span>{% endif %}</div>
                 <canvas class="metric-spark" id="spark-{{ card_id|replace('metric-', '') }}" data-spark-key="{{ spark_key }}"{% if spark_color %} data-spark-color="{{ spark_color }}"{% endif %} width="144" height="56" aria-hidden="true"></canvas>
             </div>
             {% if metric_value is not none and family_count %}
             <div class="metric-sub metric-average-row">
-                <span class="range metric-average-copy">{{ t.get('metric_average_label', 'Avg') }} · {{ family_count }} {{ t.get('metric_active_channel_singular', 'active channel') if family_count == 1 else t.get('metric_active_channel_plural', 'active channels') }}</span>
+                <span class="range metric-average-copy">{{ t.metric_average_label }} · {{ family_count }} {{ t.metric_active_channel_singular if family_count == 1 else t.metric_active_channel_plural }}</span>
             </div>
             {% endif %}
             <div class="metric-sub metric-status-row">
                 <span class="metric-context">
-                    <span class="metric-sub-label">{{ t.get('signal_family_status_label', 'Family status') }}</span>
+                    <span class="metric-sub-label">{{ t.signal_family_status_label }}</span>
                     <span class="badge badge-{{ raw_health }} badge-{{ health_class }}">{{ health_labels.get(raw_health, health_labels.get(health_class, raw_health|title)) }}</span>
                 </span>
             </div>
@@ -627,13 +610,13 @@
             {% set driver_dimension = health_driver.get('dimension') %}
             {% set driver_label_key = 'signal_family_metric_' ~ driver_dimension %}
             <div class="metric-sub metric-health-driver-row">
-                <span class="metric-sub-label">{{ t.get('signal_family_driver_label', 'Driving') }}:</span>
+                <span class="metric-sub-label">{{ t.signal_family_driver_label }}:</span>
                 <span class="range metric-health-driver-value">{% if health_driver.get('channel_id') is not none %}{{ t.ch_abbr }} {{ health_driver.get('channel_id') }} {% endif %}{{ t.get(driver_label_key, driver_dimension|title) }}{% if health_driver.get('value') is not none %} {{ health_driver.get('value') }}{% if health_driver.get('unit') %} {{ health_driver.get('unit') }}{% endif %}{% endif %}</span>
             </div>
             {% endif %}
             {% if modulation.get('value') %}
             <div class="metric-sub metric-modulation-row">
-                <span class="metric-sub-label">{{ t.get('signal_family_modulation_label', 'Modulation') }}:</span>
+                <span class="metric-sub-label">{{ t.signal_family_modulation_label }}:</span>
                 {% if modulation_values %}
                     {% for modulation_value in modulation_values %}
                         {% set value_raw_health = modulation_value.get('health', modulation_health) %}
@@ -651,7 +634,7 @@
             {% if metric_value is not none and range_data %}
             {% set metric_min = metric.get('min') if metric.get('min') is not none else metric_value %}
             {% set metric_max = metric.get('max') if metric.get('max') is not none else metric_value %}
-            {{ metric_range_viz(range_data, range_data.health if range_data.health is defined else metric_health_class, health_labels.good, t.get('metric_channel_span', 'Channel min-max'), metric_min ~ ' — ' ~ metric_max) }}
+            {{ metric_range_viz(range_data, range_data.health if range_data.health is defined else metric_health_class, health_labels.good, t.metric_channel_span, metric_min ~ ' — ' ~ metric_max) }}
             {% endif %}
         </div>
     {%- endmacro %}
@@ -663,24 +646,24 @@
 
     <div class="home-split">
         <section class="home-findings" aria-labelledby="home-findings-title">
-            <h2 id="home-findings-title">{{ t.get('line_status_findings', 'Findings & recommendation') }}</h2>
+            <h2 id="home-findings-title">{{ t.line_status_findings }}</h2>
             {% if active_issues %}
             {% set lead_issue = active_issues[0] %}
             <p class="home-findings-lead">{{ issue_labels.get(lead_issue, lead_issue) }}{% if issue_actions.get(lead_issue) %} · {{ issue_actions[lead_issue] }}{% endif %}</p>
             {% elif s.health == 'tolerated' %}
-            <p class="home-findings-lead">{{ t.get("insights_tolerated", "Minor deviations detected, but within tolerance.") }} · {{ t.get("insight_action_tolerated", "No immediate action needed. Watch whether the tolerated state persists") }}</p>
+            <p class="home-findings-lead">{{ t.insights_tolerated }} · {{ t.insight_action_tolerated }}</p>
             {% else %}
-            <p class="home-findings-lead">{{ t.get("insights_all_healthy", "All channels within healthy ranges — no action needed.") }}</p>
+            <p class="home-findings-lead">{{ t.insights_all_healthy }}</p>
             {% endif %}
             <details class="line-status-findings">
-                <summary>{{ t.get('home_findings_details', 'Finding details') }}{% if active_issues|length > 1 %} ({{ active_issues|length }}){% endif %}</summary>
+                <summary>{{ t.home_findings_details }}{% if active_issues|length > 1 %} ({{ active_issues|length }}){% endif %}</summary>
             {# ── Insights Panel — actionable guidance from health issues (#219) ── #}
             {% if active_issues %}
             <div class="insights-panel insights-panel-{{ s.health }}">
                 <div class="insights-header">
                     <div class="insights-icon"><i data-lucide="lightbulb"></i></div>
                     <div class="insights-heading">
-                        <span class="insights-title">{{ t.get("insights_title", "Insights") }}</span>
+                        <span class="insights-title">{{ t.insights_title }}</span>
                         <span class="insights-context"><span class="status-dot {{ hero_health }}"></span>{{ health_map.get(s.health, s.health) }}</span>
                     </div>
                 </div>
@@ -705,7 +688,7 @@
                 <div class="insights-header">
                     <div class="insights-icon"><i data-lucide="lightbulb"></i></div>
                     <div class="insights-heading">
-                        <span class="insights-title">{{ t.get("insights_title", "Insights") }}</span>
+                        <span class="insights-title">{{ t.insights_title }}</span>
                         <span class="insights-context"><span class="status-dot {{ hero_health }}"></span>{{ health_map.get(s.health, s.health) }}</span>
                     </div>
                 </div>
@@ -713,10 +696,10 @@
                     <div class="insight-card insight-tolerated">
                         <div class="insight-rail tolerated"><i data-lucide="info"></i></div>
                         <div class="insight-content">
-                            <div class="insight-condition">{{ t.get("insights_tolerated", "Minor deviations detected, but within tolerance.") }}</div>
+                            <div class="insight-condition">{{ t.insights_tolerated }}</div>
                             <div class="insight-explanation">{{ health_msgs.get(s.health, '') }}</div>
                         </div>
-                        <div class="insight-action"><i data-lucide="check-circle"></i> {{ t.get("insight_action_tolerated", "No immediate action needed. Watch whether the tolerated state persists") }}</div>
+                        <div class="insight-action"><i data-lucide="check-circle"></i> {{ t.insight_action_tolerated }}</div>
                     </div>
                 </div>
             </div>
@@ -725,7 +708,7 @@
                 <div class="insights-header">
                     <div class="insights-icon"><i data-lucide="lightbulb"></i></div>
                     <div class="insights-heading">
-                        <span class="insights-title">{{ t.get("insights_title", "Insights") }}</span>
+                        <span class="insights-title">{{ t.insights_title }}</span>
                         <span class="insights-context"><span class="status-dot {{ hero_health }}"></span>{{ health_map.get(s.health, s.health) }}</span>
                     </div>
                 </div>
@@ -733,10 +716,10 @@
                     <div class="insight-card insight-good">
                         <div class="insight-rail good"><i data-lucide="check-circle"></i></div>
                         <div class="insight-content">
-                            <div class="insight-condition">{{ t.get("insights_all_healthy", "All channels within healthy ranges — no action needed.") }}</div>
+                            <div class="insight-condition">{{ t.insights_all_healthy }}</div>
                             <div class="insight-explanation">{{ health_msgs.get(s.health, '') }}</div>
                         </div>
-                        <div class="insight-action"><i data-lucide="check-circle"></i> {{ t.get("insight_action_good", "No action needed. Keep normal monitoring active") }}</div>
+                        <div class="insight-action"><i data-lucide="check-circle"></i> {{ t.insight_action_good }}</div>
                     </div>
                 </div>
             </div>
@@ -745,45 +728,36 @@
         </section>
         <section class="home-events" aria-labelledby="home-events-title">
             <div class="home-events-head">
-                <h2 id="home-events-title">{{ t.get('home_recent_events', 'Recent events') }}</h2>
-                <a class="home-link" href="#events">{{ t.get('home_all_events', 'All events') }} <i data-lucide="arrow-right"></i></a>
+                <h2 id="home-events-title">{{ t.home_recent_events }}</h2>
+                <a class="home-link" href="#events">{{ t.home_all_events }} <i data-lucide="arrow-right"></i></a>
             </div>
-            <ol class="home-events-list" id="home-events-list" data-empty="{{ t.get('home_events_empty', 'No events yet.') }}" aria-live="polite"></ol>
+            <ol class="home-events-list" id="home-events-list" data-empty="{{ t.home_events_empty }}" aria-live="polite" data-preserve-node></ol>
         </section>
     </div>
 
     {% set show_cm_source = modules|selectattr('id', 'equalto', 'docsight.connection_monitor')|list %}
-    {% set show_bnetz_source = bnetz_enabled and bnetz_latest and bnetz_latest.download_measured_avg is not none %}
-    {% if (speedtest_configured and speedtest_latest) or show_cm_source or show_bnetz_source %}
-    <nav class="home-sources" aria-label="{{ t.get('home_sources_label', 'Other measurement sources') }}">
-        {% if speedtest_configured and speedtest_latest %}
-        <a class="home-source" href="#speedtest">
-            <i data-lucide="rabbit"></i><span>{{ t.speedtest }}</span>
-            <strong class="num">{{ speedtest_latest.download_mbps|fmt_speed_value }} / {{ speedtest_latest.upload_mbps|fmt_speed_value }} {{ speedtest_latest.upload_mbps|fmt_speed_unit }}</strong>
-            <i data-lucide="arrow-right" class="home-source-arrow"></i>
-        </a>
-        {% endif %}
+    {% if show_cm_source or show_bnetz_source %}
+    {# Further measurements next to the modem: each shows its age, one large reading, a small trace and its state in words. #}
+    <nav class="home-sources" aria-label="{{ t.home_sources_label }}">
         {% if show_cm_source %}
-        <a class="home-source" id="cm-source" href="#connection-monitor" data-cm-state="unknown">
-            <i data-lucide="satellite-dish"></i><span>{{ t.get('docsight.connection_monitor.connection_monitor', 'Connection Monitor') }}</span>
-            <strong class="num" id="cm-source-value">&ndash;</strong>
-            <i data-lucide="arrow-right" class="home-source-arrow"></i>
+        <a class="home-source" id="cm-source" href="#connection-monitor" data-cm-state="unknown" data-preserve-node>
+            <span class="home-source-head"><i data-lucide="satellite-dish"></i>{{ t.get('docsight.connection_monitor.connection_monitor', 'Connection Monitor') }} <span class="home-source-age">{{ t.home_source_live }}</span></span>
+            <strong class="home-source-value num" id="cm-source-value">&ndash;</strong>
+            <canvas class="metric-spark home-source-micro" id="spark-cm-source" data-spark-key="connection_monitor_latency_ms" data-spark-color="--accent" aria-hidden="true"></canvas>
+            <span class="home-source-meta" id="cm-source-state"></span>
         </a>
         {% endif %}
         {% if show_bnetz_source %}
-        {% set bnetz_dl_pct = ((bnetz_latest.download_measured_avg / bnetz_latest.download_max_tariff * 100)|round(0)|int) if bnetz_latest.download_max_tariff and bnetz_latest.download_measured_avg else 0 %}
-        {% set bnetz_has_deviation = bnetz_latest.verdict_download == 'deviation' or bnetz_latest.verdict_upload == 'deviation' %}
-        <a class="home-source" id="bnetz-source" href="#bnetz">
-            <i data-lucide="file-check"></i><span>BNetzA</span>
-            <strong class="num">{{ bnetz_dl_pct }} %</strong>
-            <span class="home-source-state {{ 'cs-text-critical' if bnetz_has_deviation else 'cs-text-good' }}">{{ t.bnetz_verdict_deviation if bnetz_has_deviation else t.bnetz_verdict_ok }}</span>
-            <i data-lucide="arrow-right" class="home-source-arrow"></i>
+        {# A share needs both a measured average and a booked maximum; without them the reading stays open. #}
+        {% set bnetz_dl_pct = ((bnetz_latest.download_measured_avg / bnetz_latest.download_max_tariff * 100)|round(0)|int) if bnetz_latest.download_measured_avg is not none and (bnetz_latest.download_max_tariff or 0) > 0 else none %}
+        <a class="home-source" id="bnetz-source" href="#bnetz" data-verdict="{{ bnetz_latest.verdict }}">
+            <span class="home-source-head"><i data-lucide="file-check"></i>BNetzA{% if bnetz_latest.date %} <time class="home-source-age" datetime="{{ bnetz_latest.date }}" data-docsight-time="date">{{ bnetz_latest.date }}</time>{% endif %}</span>
+            <strong class="home-source-value num">{% if bnetz_dl_pct is none %}&ndash;{% else %}{{ bnetz_dl_pct }} <small>{{ t.home_source_of_tariff }}</small>{% endif %}</strong>
+            {% if bnetz_dl_pct is not none %}<span class="home-source-bar" style="--home-source-fill: {{ bnetz_dl_pct }}%" aria-hidden="true"><i></i></span>{% endif %}
+            <span class="home-source-meta">{{ t['bnetz_verdict_' ~ bnetz_latest.verdict] }}</span>
         </a>
         {% endif %}
     </nav>
-    {% endif %}
-    {% if modules|selectattr('id', 'equalto', 'docsight.connection_monitor')|list %}
-    <script src="{{ module_static_url('docsight.connection_monitor', 'js/connection-monitor-summary.js', v=version) }}"></script>
     {% endif %}
 
     {# ── Module Cards (mixed with core, sorted by order) ── #}
@@ -810,47 +784,51 @@
                 <div class="metric-icon green"><i data-lucide="rabbit"></i></div>
             </div>
             <div class="metric-value-row">
-                <div class="metric-value val-{{ speed_health_key }}">{{ speedtest_latest.download_mbps|fmt_speed_value }}<span class="unit">{{ speedtest_latest.download_mbps|fmt_speed_unit }} {{ t.download }}</span></div>
-                <canvas class="metric-spark" id="spark-speed" data-spark-key="speedtest_download" data-spark-color="#10b981" width="144" height="56" aria-hidden="true"></canvas>
+                <div class="metric-value val-{{ speed_health_key }}">{{ speed_dl|fmt_speed_value }}<span class="unit">{{ speed_dl|fmt_speed_unit }} {{ t.download }}</span></div>
+                <canvas class="metric-spark" id="spark-speed" data-spark-key="speedtest_download" data-spark-color="#10b981" width="144" height="56" aria-hidden="true" data-preserve-node></canvas>
             </div>
             <div class="metric-sub metric-average-row">
-                <span class="range metric-average-copy">{{ t.get('speedtest_latest_result', 'Latest speedtest result') }}</span>
+                <span class="range metric-average-copy">{{ t.speedtest_latest_result }}</span>
             </div>
             <div class="metric-sub metric-status-row">
                 <span class="metric-context">
-                    <span class="metric-sub-label">{{ t.get('metric_status_label', 'Status') }}</span>
+                    <span class="metric-sub-label">{{ t.metric_status_label }}</span>
                     <span class="badge badge-{{ speed_health_key }}">{{ speed_badge_label }}</span>
                 </span>
             </div>
             <div class="metric-sub metric-modulation-row">
                 <span class="metric-pair"><span class="metric-sub-label">{{ t.upload }}:</span>
-                <span class="range val-{{ upload_health_key }}">{{ speedtest_latest.upload_mbps|fmt_speed_value }} {{ speedtest_latest.upload_mbps|fmt_speed_unit }}</span></span>
+                <span class="range val-{{ upload_health_key }}">{{ speed_ul|fmt_speed_value }} {{ speed_ul|fmt_speed_unit }}</span></span>
                 <span class="metric-pair"><span class="metric-sub-label">{{ t.ping }}:</span>
-                <span class="range">{{ (speedtest_latest.ping_ms|round(0)|int ~ ' ms') if speedtest_latest.ping_ms is not none else '—' }}</span></span>
+                <span class="range">{{ (speed_ping|round(0)|int ~ ' ms') if speed_ping is not none else '—' }}</span></span>
                 <span class="metric-pair"><span class="metric-sub-label">{{ t.jitter }}:</span>
-                <span class="range">{{ (speedtest_latest.jitter_ms|round(1) ~ ' ms') if speedtest_latest.jitter_ms is not none else '—' }}</span></span>
+                <span class="range">{{ (speed_jitter|round(1) ~ ' ms') if speed_jitter is not none else '—' }}</span></span>
             </div>
-            {{ metric_range_viz(speed_range_data, speed_health_key, t.health_good, t.get('metric_download_contract', 'Download vs contract'), speed_pct_caption) }}
+            {{ metric_range_viz(speed_range_data, speed_health_key, t.health_good, t.metric_download_contract, speed_pct_caption) }}
         </div>
     </div>
     {% endif %}
 
-    {% if bnetz_enabled and bnetz_latest and bnetz_latest.download_measured_avg is not none %}
+    {% if show_bnetz_source %}
     {% set bnetz_dl_pct = ((bnetz_latest.download_measured_avg / bnetz_latest.download_max_tariff * 100)|round(0)|int) if bnetz_latest.download_max_tariff and bnetz_latest.download_measured_avg else 0 %}
     {% set bnetz_ul_pct = ((bnetz_latest.upload_measured_avg / bnetz_latest.upload_max_tariff * 100)|round(0)|int) if bnetz_latest.upload_max_tariff and bnetz_latest.upload_measured_avg else 0 %}
-    {% set bnetz_has_deviation = bnetz_latest.verdict_download == 'deviation' or bnetz_latest.verdict_upload == 'deviation' %}
+    {% set bnetz_tone = {'deviation': ('amber', 'val-crit', 'crit'), 'ok': ('green', 'val-good', 'good')}.get(bnetz_latest.verdict, ('blue', 'val-muted', 'muted')) %}
     <div class="metrics-grid metrics-grid-single">
         <div class="metric-card glass">
             <div class="metric-header">
                 <span class="metric-label">{{ t.bnetz_title }}</span>
-                <div class="metric-icon {{ 'amber' if bnetz_has_deviation else 'green' }}"><i data-lucide="file-check"></i></div>
+                <div class="metric-icon {{ bnetz_tone[0] }}"><i data-lucide="file-check"></i></div>
             </div>
-            <div class="metric-value {{ 'val-crit' if bnetz_has_deviation else 'val-good' }}">{{ (bnetz_latest.download_measured_avg or 0)|round(0)|int }} / {{ (bnetz_latest.download_max_tariff or 0)|round(0)|int }}<span class="unit">Mbit/s ({{ bnetz_dl_pct }}%) {{ t.download }}</span></div>
+            {% if bnetz_latest.download_measured_avg is not none %}
+            <div class="metric-value {{ bnetz_tone[1] }}">{{ bnetz_latest.download_measured_avg|round(0)|int }} / {{ (bnetz_latest.download_max_tariff or 0)|round(0)|int }}<span class="unit">Mbit/s ({{ bnetz_dl_pct }}%) {{ t.download }}</span></div>
+            {% endif %}
+            {% if bnetz_latest.upload_measured_avg is not none %}
             <div class="metric-sub">
-                <span class="range">{{ (bnetz_latest.upload_measured_avg or 0)|round(0)|int }} / {{ (bnetz_latest.upload_max_tariff or 0)|round(0)|int }} Mbit/s ({{ bnetz_ul_pct }}%) {{ t.upload }}</span>
+                <span class="range">{{ bnetz_latest.upload_measured_avg|round(0)|int }} / {{ (bnetz_latest.upload_max_tariff or 0)|round(0)|int }} Mbit/s ({{ bnetz_ul_pct }}%) {{ t.upload }}</span>
             </div>
+            {% endif %}
             <div class="metric-sub">
-                <span class="badge badge-{{ 'crit' if bnetz_has_deviation else 'good' }}">{{ t.bnetz_verdict_deviation if bnetz_has_deviation else t.bnetz_verdict_ok }}</span>
+                <span class="badge badge-{{ bnetz_tone[2] }}">{{ t['bnetz_verdict_' ~ bnetz_latest.verdict] }}</span>
                 <span class="range">{{ bnetz_latest.date }} &middot; {{ bnetz_latest.provider }}</span>
             </div>
         </div>
@@ -870,748 +848,29 @@
     </div>
 {% endif %}
 </div>
-
-<!-- ═══ View: Trends ═══ -->
-<div id="view-trends" class="view">
-    <div class="view-page-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title" id="trend-title">{{ t.signal_trends }}</h2>
-        </div>
-        <div class="view-page-actions">
-            {% call window_shift('trend') %}
-            <div class="segmented" id="trend-tabs" role="group" aria-label="{{ t.time_range }}">
-                <button class="segmented-option" data-range="1h" aria-pressed="false">1h</button>
-                <button class="segmented-option" data-range="6h" aria-pressed="false">6h</button>
-                <button class="segmented-option active" data-range="1d" aria-pressed="true">1d</button>
-                <button class="segmented-option" data-range="2d" aria-pressed="false">2d</button>
-                <button class="segmented-option" data-range="3d" aria-pressed="false">3d</button>
-                <button class="segmented-option" data-range="7d" aria-pressed="false">7d</button>
-                <button class="segmented-option" data-range="30d" aria-pressed="false">30d</button>
-                <button class="segmented-option" data-range="90d" aria-pressed="false">90d</button>
-            </div>
-            {% endcall %}
-            <button type="button" class="btn btn-secondary btn-sm temp-toggle" id="temp-toggle-btn" aria-pressed="false" hidden title="{{ t.temp_overlay_show }}">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>
-                </svg>
-            </button>
-        </div>
-    </div>
-    {{ window_past('trend') }}
-    <div id="trend-no-data" class="view-empty" hidden></div>
-    <div class="charts-grid" id="charts-grid">
-        {% include 'partials/band_legend.html' %}
-        <!-- DS Power Chart -->
-        <div class="chart-card">
-            <div class="chart-card-header">
-                <div class="chart-header-content">
-                    <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-                    </svg>
-                    <div class="chart-label">{{ t.ds_power_avg }}</div>
-                </div>
-                <button class="chart-expand-btn" data-chart="chart-ds-power" title="{{ t.expand }}">&#x26F6;</button>
-            </div>
-            <canvas id="chart-ds-power"></canvas>
-        </div>
-
-        <!-- DS SNR Chart -->
-        <div class="chart-card">
-            <div class="chart-card-header">
-                <div class="chart-header-content">
-                    <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M12 2v20M2 12l10-10 10 10M2 12l10 10 10-10"/>
-                    </svg>
-                    <div class="chart-label">{{ t.ds_snr_avg }}</div>
-                </div>
-                <button class="chart-expand-btn" data-chart="chart-ds-snr" title="{{ t.expand }}">&#x26F6;</button>
-            </div>
-            <canvas id="chart-ds-snr"></canvas>
-        </div>
-
-        <!-- US Power Chart -->
-        <div class="chart-card">
-            <div class="chart-card-header">
-                <div class="chart-header-content">
-                    <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M12 2v20M17 7l-5-5-5 5M7 17l5 5 5-5"/>
-                    </svg>
-                    <div class="chart-label">{{ t.us_power_avg }}</div>
-                </div>
-                <button class="chart-expand-btn" data-chart="chart-us-power" title="{{ t.expand }}">&#x26F6;</button>
-            </div>
-            <canvas id="chart-us-power"></canvas>
-        </div>
-
-        <!-- Errors Chart -->
-        <div class="chart-card" id="trend-errors-card">
-            <div class="chart-card-header">
-                <div class="chart-header-content">
-                    <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <circle cx="12" cy="12" r="10"/>
-                        <line x1="12" y1="8" x2="12" y2="12"/>
-                        <line x1="12" y1="16" x2="12.01" y2="16"/>
-                    </svg>
-                    <div class="chart-label" id="trend-errors-title">{{ t.get('trend_errors_per_hour', 'Uncorrectable errors per hour') }}</div>
-                </div>
-                <button class="chart-expand-btn" data-chart="chart-errors" title="{{ t.expand }}">&#x26F6;</button>
-            </div>
-            <canvas id="chart-errors"></canvas>
-        </div>
-    </div>
-</div>
-
-<!-- ═══ View: Smokeping Graphs ═══ -->
-{% if modules|selectattr('id', 'equalto', 'docsight.smokeping')|list and smokeping_configured %}
-<div id="view-smokeping" class="view">
-    {# The link to the SmokePing instance, rendered from the checked server setting; frames copy it. #}
-    {% if smokeping_url %}<a id="smokeping-source-link" href="{{ smokeping_url }}/" target="_blank" rel="noopener" hidden>{{ t.get('docsight.smokeping.smokeping_open_source', 'Open in SmokePing') }} &#8599;</a>{% endif %}
-    <div class="view-page-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title">{{ t.smokeping_title }}</h2>
-        </div>
-        <div class="view-page-actions">
-            {# The app's ranges; each shows SmokePing's closest graph (3h, 30h, 10d or 1y). #}
-            <div class="segmented" id="smokeping-tabs" role="group" aria-label="{{ t.time_range }}">
-                <button class="segmented-option" data-smokeping-range="1h" aria-pressed="false">1h</button>
-                <button class="segmented-option" data-smokeping-range="6h" aria-pressed="false">6h</button>
-                <button class="segmented-option active" data-smokeping-range="1d" aria-pressed="true">1d</button>
-                <button class="segmented-option" data-smokeping-range="2d" aria-pressed="false">2d</button>
-                <button class="segmented-option" data-smokeping-range="3d" aria-pressed="false">3d</button>
-                <button class="segmented-option" data-smokeping-range="7d" aria-pressed="false">7d</button>
-                <button class="segmented-option" data-smokeping-range="30d" aria-pressed="false">30d</button>
-                <button class="segmented-option" data-smokeping-range="90d" aria-pressed="false">90d</button>
-            </div>
-        </div>
-    </div>
-    <div id="smokeping-content" class="smokeping-frames">
-    </div>
-    <div id="smokeping-no-data" class="view-empty" hidden></div>
-</div>
 {% endif %}
+{% if not fragment %}
 
-<!-- ═══ View: Correlation Analysis ═══ -->
-{% if speedtest_configured or bqm_configured or connection_monitor_installed %}
-<div id="view-correlation" class="view">
-    <div class="view-page-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title">{{ t.correlation_title }}</h2>
-            <span class="view-page-subtitle">{{ t.get('correlation_subtitle', 'Build evidence for ISP complaints') }}</span>
-        </div>
-        <div class="view-page-actions">
-            {% call window_shift('correlation') %}
-            <div class="segmented" data-pill-action="correlationRangeSelected" id="correlation-tabs" role="group" aria-label="{{ t.time_range }}">
-                <button class="segmented-option" data-value="1h" aria-pressed="false">1h</button>
-                <button class="segmented-option" data-value="6h" aria-pressed="false">6h</button>
-                <button class="segmented-option active" data-value="1d" aria-pressed="true">1d</button>
-                <button class="segmented-option" data-value="2d" aria-pressed="false">2d</button>
-                <button class="segmented-option" data-value="3d" aria-pressed="false">3d</button>
-                <button class="segmented-option" data-value="7d" aria-pressed="false">7d</button>
-                <button class="segmented-option" data-value="30d" aria-pressed="false">30d</button>
-                <button class="segmented-option" data-value="90d" aria-pressed="false">90d</button>
-            </div>
-            {% endcall %}
-        </div>
-    </div>
-    {{ window_past('correlation') }}
+{% include "views/trends.html" %}
 
-    <div id="correlation-loading" class="waiting" hidden>
-        <div class="skeleton skel-chart"></div>
-    </div>
-    <div id="correlation-no-data" class="view-empty" hidden></div>
+{% include "views/smokeping.html" %}
 
-    <!-- Signal Health Timeline Chart -->
-    <div id="correlation-chart-container" hidden>
-        <!-- Phase 4.4: Modern card wrapper for correlation chart -->
-        <div class="correlation-chart-card">
-            <div class="chart-card-header">
-                <div class="chart-header-content">
-                    <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M3 3v18h18"/>
-                        <path d="M18 17V9"/>
-                        <path d="M13 17V5"/>
-                        <path d="M8 17v-3"/>
-                    </svg>
-                    <div class="chart-label">{{ t.correlation_chart_title }}</div>
-                </div>
-                <div class="chart-export-buttons">
-                    <button class="chart-export-btn" data-action="_corrExportPNG" title="{{ t.chart_export_png }}">
-                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                        PNG
-                    </button>
-                    <button class="chart-export-btn" data-action="_corrExportCSV" title="{{ t.chart_export_csv }}">
-                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                        CSV
-                    </button>
-                    {% if has_evidence %}
-                    <button class="chart-export-btn" id="correlation-evidence-btn" type="button" data-action="_corrUseRangeAsEvidence"
-                            title="{{ t.get('correlation_use_as_evidence_hint', 'Check this time range in the Evidence Journey (zoomed range if zoomed)') }}">
-                        <i data-lucide="clipboard-check" aria-hidden="true"></i>
-                        {{ t.get('correlation_use_as_evidence', 'Use as evidence') }}
-                    </button>
-                    {% endif %}
-                    {% if modules|selectattr('id', 'equalto', 'docsight.journal')|list %}
-                    <button class="chart-export-btn" id="correlation-case-btn" type="button" data-action="_corrSaveRangeAsCase"
-                            title="{{ t.get('correlation_save_as_case_hint', 'Add the days of this time range to a case (zoomed range if zoomed)') }}">
-                        <i data-lucide="folder-open" aria-hidden="true"></i>
-                        {{ t.get('correlation_save_as_case', 'Save as case') }}
-                    </button>
-                    {% endif %}
-                </div>
-            </div>
-            <div class="correlation-chart-wrap">
-                <canvas id="correlation-chart"></canvas>
-                <canvas id="correlation-overlay" class="correlation-overlay" role="img" tabindex="0" aria-label="{{ t.correlation_chart_aria_label }}" aria-describedby="correlation-speedtest-hint{% if connection_monitor_installed %} correlation-reachability-hint{% endif %}"></canvas>
-                <div class="correlation-tooltip" id="correlation-tooltip"></div>
-                <button type="button" class="correlation-zoom-reset" id="correlation-zoom-reset" hidden data-action="_corrResetZoom">{{ t.chart_reset_zoom }}</button>
-                <div class="correlation-chart-legend" id="correlation-legend"></div>
-                <p class="correlation-speedtest-hint" id="correlation-speedtest-hint">{{ t.correlation_speedtest_hint }}</p>
-                {% if connection_monitor_installed %}
-                <p class="correlation-speedtest-hint" id="correlation-reachability-hint">{{ t.get('correlation_reachability_hint', 'Reachability buckets show observed Connection Monitor coverage; activate the chart to open Connection Monitor details.') }}</p>
-                {% endif %}
-            </div>
-        </div>
-    </div>
-
-    {% if analysis and (analysis.ds_channels or analysis.us_channels) %}
-    <!-- Channel status for the same period, rows open the channel's charts -->
-    <section class="status-track-card glass" id="correlation-status" aria-labelledby="correlation-status-title" hidden>
-        <h3 id="correlation-status-title">{{ t.get('correlation_channel_status', 'Channel status in this period') }}</h3>
-        <div id="correlation-status-track" class="status-track"></div>
-    </section>
-    {% endif %}
-
-    <!-- Unified Timeline Table -->
-    <div id="correlation-table-card" class="table-card" hidden>
-        <div class="table-card-header">
-            <div class="table-card-title">
-                <svg class="table-card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
-                </svg>
-                <span>{{ t.correlation_timeline }}</span>
-            </div>
-        </div>
-        <div id="correlation-table-wrap">
-            <table id="correlation-table" class="data-table data-table-sticky">
-                <thead><tr>
-                    <th>{{ t.timestamp }}</th>
-                    <th>{{ t.source }}</th>
-                    <th>{{ t.event_message }}</th>
-                    <th>{{ t.event_details }}</th>
-                </tr></thead>
-                <tbody id="correlation-tbody"></tbody>
-            </table>
-        </div>
-    </div>
-</div>
-{% endif %}
+{% include "views/correlation.html" %}
 
 <!-- ═══ View: Glossary ═══ -->
 <div id="view-glossary" class="view glossary-app-view">
     {% include "partials/glossary_view.html" %}
 </div>
 
-<!-- ═══ View: Event Log ═══ -->
-<div id="view-events" class="view">
-    <div class="view-page-header events-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title">{{ t.event_log }}</h2>
-        </div>
-        <div class="view-page-actions events-filter-section">
-            <div class="segmented segmented-fill" id="events-severity-tabs" role="group" aria-label="{{ t.event_severity }}">
-                <button type="button" class="segmented-option active" data-severity="" data-action="filterEventsBySeverity" data-action-args='[""]' aria-pressed="true">{{ t.event_filter_all }}</button>
-                <button type="button" class="segmented-option" data-severity="info" data-action="filterEventsBySeverity" data-action-args='["info"]' aria-pressed="false">{{ t.event_severity_info }}</button>
-                <button type="button" class="segmented-option" data-severity="warning" data-action="filterEventsBySeverity" data-action-args='["warning"]' aria-pressed="false">{{ t.event_severity_warning }}</button>
-                <button type="button" class="segmented-option" data-severity="critical" data-action="filterEventsBySeverity" data-action-args='["critical"]' aria-pressed="false">{{ t.event_severity_critical }}</button>
-            </div>
-            <button type="button" class="events-filter-chip" id="device-filter-pill" data-action="filterEventsByDevice" aria-pressed="false">{{ t.event_filter_device }}</button>
-            <label class="events-switch">
-                <span class="toggle"><input type="checkbox" id="hide-operational-toggle" checked data-change-action="toggleHideOperational"><span class="toggle-slider"></span></span>
-                <span>{{ t.event_hide_operational }}</span>
-            </label>
-        </div>
-    </div>
+{% include "views/events.html" %}
 
-    <div id="events-loading" class="waiting" hidden>
-        <div class="skeleton skel-row"></div>
-        <div class="skeleton skel-row"></div>
-        <div class="skeleton skel-row"></div>
-        <div class="skeleton skel-row"></div>
-    </div>
-    <div id="events-empty" class="view-empty" hidden></div>
-
-    <div id="events-feed-card" class="table-card events-card" hidden>
-        <div class="events-toolbar">
-            <span class="events-summary" id="events-summary" aria-live="polite"></span>
-            <div class="events-card-actions">
-                <a class="btn-export-events" id="events-export-csv" href="{{ url_for('events_bp.api_events_export_csv', exclude_operational='true') }}" download><i data-lucide="download" aria-hidden="true"></i>{{ t.event_export_csv }}</a>
-                {% if modules|selectattr('id', 'equalto', 'docsight.journal')|list %}
-                <button type="button" class="btn-ack-all" id="btn-add-to-case" data-action="openAddToCase" hidden></button>
-                {% endif %}
-                <button type="button" class="btn-ack-all" id="btn-ack-selected" data-action="acknowledgeSelectedEvents" hidden></button>
-                <button type="button" class="btn-ack-all" id="btn-ack-visible" data-action="acknowledgeVisibleEvents" hidden><i data-lucide="check-check" aria-hidden="true"></i>{{ t.event_acknowledge_visible }}</button>
-            </div>
-        </div>
-        <div id="events-feed" class="events-feed"></div>
-    </div>
-
-    <div id="events-show-more" hidden>
-        <button class="btn-show-more" data-action="loadMoreEvents">{{ t.show_more }}</button>
-    </div>
-</div>
-
-<!-- ═══ View: Channel Timeline ═══ -->
-<div id="view-channels" class="view"{% if line_status and line_status.primary %} data-focus-direction="{{ line_status.primary.direction }}" data-focus-channel="{{ line_status.primary.channel_id }}"{% endif %}>
-    <div class="view-page-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title">{{ t.channels }}</h2>
-        </div>
-        <div class="view-page-actions">
-        <div class="segmented segmented-fill" data-pill-action="switchChannelMode" id="channel-mode-tabs" role="group" aria-label="{{ t.view_mode }}">
-            <button class="segmented-option active" data-value="status" aria-pressed="true">{{ t.get('channel_mode_status', 'Status') }}</button>
-            <button class="segmented-option" data-value="timeline" aria-pressed="false">{{ t.channel_timeline }}</button>
-            <button class="segmented-option" data-value="compare" aria-pressed="false">{{ t.channel_compare }}</button>
-        </div>
-        <span id="channel-status-controls">
-            <div class="segmented" data-pill-action="loadChannelStatus" id="channel-status-time-tabs" role="group" aria-label="{{ t.time_range }}">
-                <button class="segmented-option" data-value="1h" aria-pressed="false">1h</button>
-                <button class="segmented-option" data-value="6h" aria-pressed="false">6h</button>
-                <button class="segmented-option active" data-value="1d" aria-pressed="true">1d</button>
-                <button class="segmented-option" data-value="2d" aria-pressed="false">2d</button>
-                <button class="segmented-option" data-value="3d" aria-pressed="false">3d</button>
-                <button class="segmented-option" data-value="7d" aria-pressed="false">7d</button>
-                <button class="segmented-option" data-value="30d" aria-pressed="false">30d</button>
-                <button class="segmented-option" data-value="90d" aria-pressed="false">90d</button>
-            </div>
-        </span>
-        <span id="channel-timeline-controls" hidden>
-            <select id="channel-select" class="channel-select-styled" data-change-action="loadChannelTimeline">
-                <option value="">{{ t.select_channel }}</option>
-            </select>
-            <div class="segmented" data-pill-action="loadChannelTimeline" id="channel-time-tabs" role="group" aria-label="{{ t.time_range }}" hidden>
-                <button class="segmented-option" data-value="1h" aria-pressed="false">1h</button>
-                <button class="segmented-option" data-value="6h" aria-pressed="false">6h</button>
-                <button class="segmented-option active" data-value="1d" aria-pressed="true">1d</button>
-                <button class="segmented-option" data-value="2d" aria-pressed="false">2d</button>
-                <button class="segmented-option" data-value="3d" aria-pressed="false">3d</button>
-                <button class="segmented-option" data-value="7d" aria-pressed="false">7d</button>
-                <button class="segmented-option" data-value="30d" aria-pressed="false">30d</button>
-                <button class="segmented-option" data-value="90d" aria-pressed="false">90d</button>
-            </div>
-            <button id="channel-temp-toggle-btn" class="btn btn-secondary btn-sm temp-toggle" data-action="toggleChannelTempOverlay" hidden aria-pressed="false" title="{{ t.temp_overlay_show }}" aria-label="{{ t.temperature }}">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                    <path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>
-                </svg>
-            </button>
-        </span>
-        <span id="channel-compare-controls" hidden>
-            <div class="segmented" data-pill-action="onCompareDirectionChange" id="compare-dir-tabs" role="group" aria-label="{{ t.direction }}">
-                <button class="segmented-option active" data-value="ds" aria-pressed="true">{{ t.downstream }}</button>
-                <button class="segmented-option" data-value="us" aria-pressed="false">{{ t.upstream }}</button>
-            </div>
-            <select id="compare-channel-select" class="channel-select-styled"><option value="">{{ t.select_channel }}</option></select>
-            <button id="compare-add-btn" class="compare-add-btn" data-action="addCompareChannel">+ {{ t.add_channel }}</button>
-            <button id="compare-add-all-btn" class="compare-add-btn" data-action="addAllCompareChannels">{{ t.all_downstream }}</button>
-            <button id="compare-clear-btn" class="compare-add-btn" data-action="clearCompareChannels" hidden>{{ t.clear_selection }}</button>
-            <div class="segmented" data-pill-action="loadCompareCharts" id="compare-time-tabs" role="group" aria-label="{{ t.time_range }}" hidden>
-                <button class="segmented-option" data-value="1h" aria-pressed="false">1h</button>
-                <button class="segmented-option" data-value="6h" aria-pressed="false">6h</button>
-                <button class="segmented-option active" data-value="1d" aria-pressed="true">1d</button>
-                <button class="segmented-option" data-value="2d" aria-pressed="false">2d</button>
-                <button class="segmented-option" data-value="3d" aria-pressed="false">3d</button>
-                <button class="segmented-option" data-value="7d" aria-pressed="false">7d</button>
-                <button class="segmented-option" data-value="30d" aria-pressed="false">30d</button>
-                <button class="segmented-option" data-value="90d" aria-pressed="false">90d</button>
-            </div>
-            <button id="compare-temp-toggle-btn" class="btn btn-secondary btn-sm temp-toggle" data-action="toggleCompareTempOverlay" hidden aria-pressed="false" title="{{ t.temp_overlay_show }}" aria-label="{{ t.temperature }}">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                    <path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>
-                </svg>
-            </button>
-        </span>
-        </div>
-    </div>
-
-    <!-- Channel info bar (populated by JS after channel selection) -->
-    <div id="channel-info-bar" class="ch-info-bar" hidden></div>
-
-    <!-- ── Status Sub-View ── -->
-    <div id="channel-panel-status">
-        <section class="channel-status glass" aria-labelledby="channel-status-title">
-            <div class="channel-status-head">
-                <h3 id="channel-status-title">{{ t.get('channel_status_title', 'Channel status over time') }}</h3>
-                <span class="channel-status-window" id="channel-status-window"></span>
-            </div>
-            <div id="channel-status-loading" class="skeleton skel-chart" hidden></div>
-            <div id="channel-status-empty" class="view-empty" hidden></div>
-            <div id="channel-status-body"></div>
-        </section>
-        {# Always present so the dashboard refresh can fill it once the first poll arrives. #}
-        <div id="channel-current-values">
-        {% if analysis and (analysis.ds_channels or analysis.us_channels) %}
-        <div class="channel-status-tables">
-            <h3 class="channel-status-subtitle">{{ t.get('channel_status_current_values', 'Current values') }}</h3>
-            {% with ds = analysis.ds_channels, us = analysis.us_channels %}
-            {% include 'partials/channel_tables.html' %}
-            {% endwith %}
-        </div>
-        <details class="channel-families" id="channel-families">
-            <summary>
-                <span class="channel-status-subtitle">{{ t.get('channel_families_title', 'Family readings & target ranges') }}</span>
-                <span class="channel-families-hint">{{ t.get('signal_family_average_section_hint', 'Values are averaged across active channels in each DOCSIS signal family.') }}</span>
-            </summary>
-            <div class="metrics-grid">
-                {% if not has_signal_family_metric_cards %}
-                {# Card 1: DS Power (legacy aggregate fallback) #}
-                <div class="metric-card glass">
-                    <div class="metric-header">
-                        <span class="metric-label">{{ t.signal_ds_power }}</span>
-                        <span class="glossary-hint" data-glossary-term-id="power_level" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_ds_power }}</div></span>
-                        <div class="metric-icon purple"><i data-lucide="arrow-down"></i></div>
-                    </div>
-                    <div class="metric-value-row">
-                        {% set ds_pwr_class = 'muted' if ds_pwr_health == 'missing' else ds_pwr_health %}
-                        <div class="metric-value val-{{ ds_pwr_class }}">{{ s.ds_power_avg if s.ds_power_avg is not none else '—' }}<span class="unit">dBmV</span></div>
-                        <canvas class="metric-spark" id="spark-ds-power" width="144" height="56" aria-hidden="true"></canvas>
-                    </div>
-                    <div class="metric-sub metric-status-row">
-                        <span class="metric-context">
-                            <span class="metric-sub-label">{{ t.get('metric_status_label', 'Status') }}</span>
-                            <span class="badge badge-{{ ds_pwr_class }}">{{ health_labels[ds_pwr_health] }}</span>
-                        </span>
-                    </div>
-                    {% if s.ds_power_avg is not none %}{{ metric_range_viz(metric_ranges.ds_power, ds_pwr_health, health_labels.good, t.get('metric_channel_span', 'Channel min-max'), s.ds_power_min ~ ' — ' ~ s.ds_power_max) }}{% endif %}
-                </div>
-
-                {# Card 2: US Power (legacy aggregate fallback) #}
-                <div class="metric-card glass">
-                    <div class="metric-header">
-                        <span class="metric-label">{{ t.signal_us_power }}</span>
-                        <span class="glossary-hint" data-glossary-term-id="power_level" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_us_power }}</div></span>
-                        <div class="metric-icon blue"><i data-lucide="arrow-up"></i></div>
-                    </div>
-                    <div class="metric-value-row">
-                        {% set us_class = 'muted' if us_health == 'missing' else us_health %}
-                        <div class="metric-value val-{{ us_class }}">{{ s.us_power_avg if s.us_power_avg is not none else '—' }}<span class="unit">dBmV</span></div>
-                        <canvas class="metric-spark" id="spark-us-power" width="144" height="56" aria-hidden="true"></canvas>
-                    </div>
-                    <div class="metric-sub metric-status-row">
-                        <span class="metric-context">
-                            <span class="metric-sub-label">{{ t.get('metric_status_label', 'Status') }}</span>
-                            <span class="badge badge-{{ us_class }}">{{ health_labels[us_health] }}</span>
-                        </span>
-                    </div>
-                    {% if s.us_power_avg is not none %}{{ metric_range_viz(metric_ranges.us_power, us_health, health_labels.good, t.get('metric_channel_span', 'Channel min-max'), s.us_power_min ~ ' — ' ~ s.us_power_max) }}{% endif %}
-                </div>
-
-                {# Card 3: SNR/MER legacy compact fallback #}
-                {% set snr_display = home_snr_display if home_snr_display is defined else {} %}
-                {% set snr_label = t.get(snr_display.label_key, 'SNR') if snr_display.label_key is defined else 'SNR' %}
-                {% set snr_value = snr_display.value if snr_display.value is defined and snr_display.value is not none else s.ds_snr_avg %}
-                {% set snr_min = snr_display.min if snr_display.min is defined and snr_display.min is not none else s.ds_snr_min %}
-                {% set snr_max = snr_display.max if snr_display.max is defined and snr_display.max is not none else s.ds_snr_max %}
-                <div class="metric-card glass">
-                    <div class="metric-header">
-                        <span class="metric-label">{{ snr_label }}</span>
-                        <span class="glossary-hint" data-glossary-term-id="snr_mer" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_snr }}</div></span>
-                        <div class="metric-icon green"><i data-lucide="signal"></i></div>
-                    </div>
-                    <div class="metric-value-row">
-                        {% set snr_class = 'muted' if snr_health == 'missing' else snr_health %}
-                        <div class="metric-value val-{{ snr_class }}">{{ snr_value if snr_value is not none else '—' }}<span class="unit">dB</span></div>
-                        <canvas class="metric-spark" id="spark-snr" width="144" height="56" aria-hidden="true"></canvas>
-                    </div>
-                    <div class="metric-sub metric-status-row">
-                        <span class="metric-context">
-                            <span class="metric-sub-label">{{ t.get('metric_status_label', 'Status') }}</span>
-                            <span class="badge badge-{{ snr_class }}">{{ health_labels[snr_health] }}</span>
-                        </span>
-                    </div>
-                    {% if snr_value is not none %}{{ metric_range_viz(metric_ranges.snr, snr_health, health_labels.good, t.get('metric_channel_span', 'Channel min-max'), snr_min ~ ' — ' ~ snr_max) }}{% endif %}
-                </div>
-                {% endif %}
-
-                {# Family-aware signal cards: DS power, DS quality, then US power by DOCSIS family. #}
-                {% if ds_signal_families.get('sc_qam') %}
-                {{ signal_family_card('metric-ds-sc-qam-power-card', t.get('signal_family_ds_power_sc_qam', 'DS POWER (SC-QAM)'), ds_signal_families.get('sc_qam'), 'power', 'dBmV', '', 'ds_scqam_power_avg', 'ds-signal', 'arrow-down', metric_ranges.get('ds_sc_qam_power'), t.glossary_ds_power, '#8b5cf6') }}
-                {% endif %}
-                {% if ds_signal_families.get('ofdm') %}
-                {{ signal_family_card('metric-ds-ofdm-power-card', t.get('signal_family_ds_power_ofdm', 'DS POWER (OFDM)'), ds_signal_families.get('ofdm'), 'power', 'dBmV', '', 'ds_ofdm_power_avg', 'ds-signal', 'arrow-down', metric_ranges.get('ds_ofdm_power'), t.glossary_ds_power, '#8b5cf6') }}
-                {% endif %}
-                {% if ds_signal_families.get('sc_qam') %}
-                {{ signal_family_card('metric-ds-sc-qam-snr-card', t.get('signal_family_ds_snr_sc_qam', 'DS SNR (SC-QAM)'), ds_signal_families.get('sc_qam'), 'snr', 'dB', '', 'ds_scqam_snr_avg', 'ds-signal', 'arrow-down', metric_ranges.get('ds_sc_qam_snr'), t.glossary_snr, '#8b5cf6') }}
-                {% endif %}
-                {% if ds_signal_families.get('ofdm') %}
-                {{ signal_family_card('metric-ds-ofdm-mer-card', t.get('signal_family_ds_mer_ofdm', 'DS MER (OFDM)'), ds_signal_families.get('ofdm'), 'mer', 'dB', '', 'ds_ofdm_mer_avg', 'ds-signal', 'arrow-down', metric_ranges.get('ds_ofdm_mer'), t.glossary_snr, '#8b5cf6') }}
-                {% endif %}
-                {% if us_signal_families.get('sc_qam') %}
-                {{ signal_family_card('metric-us-sc-qam-card', t.get('signal_family_us_power_sc_qam', 'US POWER (SC-QAM)'), us_signal_families.get('sc_qam'), 'power', 'dBmV', '', 'us_scqam_power_avg', 'us-signal', 'arrow-up', metric_ranges.get('us_sc_qam_power'), t.glossary_us_power, '#38bdf8') }}
-                {% endif %}
-                {% if us_signal_families.get('ofdma') %}
-                {{ signal_family_card('metric-us-ofdma-card', t.get('signal_family_us_power_ofdma', 'US POWER (OFDMA)'), us_signal_families.get('ofdma'), 'power', 'dBmV', '', 'us_ofdma_power_avg', 'us-signal', 'arrow-up', metric_ranges.get('us_ofdma_power'), t.glossary_us_power, '#38bdf8') }}
-                {% endif %}
-
-                {# Card 4: Errors #}
-                {% if (s.errors_supported is not defined or s.errors_supported) and (s.ds_correctable_errors is not none or s.ds_uncorrectable_errors is not none) %}
-                {% set error_coverage = s.get('error_counter_coverage', {}) %}
-                {% set comparable_channels = error_coverage.get('comparable_channels', s.ds_total if s.ds_uncorr_pct is not none else 0) %}
-                {% set error_total_channels = error_coverage.get('total_channels', s.ds_total) %}
-                {% set error_coverage_text = t.get('error_ratio_coverage', 'Calculated from {comparable} of {total} downstream channels').replace('{comparable}', comparable_channels|string).replace('{total}', error_total_channels|string) %}
-                <div class="metric-card glass" id="metric-errors-card">
-                    <div class="metric-header">
-                        <span class="metric-label">{{ t.card_errors }}</span>
-                        <span class="glossary-hint" data-glossary-term-id="uncorrectable_errors" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}"><i data-lucide="info"></i><div class="glossary-popover">{{ t.glossary_errors }}</div></span>
-                        <div class="metric-icon amber"><i data-lucide="alert-triangle"></i></div>
-                    </div>
-                    <div class="metric-value-row">
-                        {% if s.ds_uncorr_pct is not none %}
-                        <div class="metric-value val-{{ error_health }}">{{ s.ds_uncorr_pct }}<span class="unit">%</span></div>
-                        {% else %}
-                        <div class="metric-value val-muted">{{ t.get('error_ratio_unavailable', 'Share unavailable') }}</div>
-                        {% endif %}
-                        <canvas class="metric-spark" id="spark-errors" width="144" height="56" aria-hidden="true"></canvas>
-                    </div>
-                    <div class="metric-sub metric-status-row">
-                        <span class="metric-context">
-                            <span class="metric-sub-label">{{ t.get('error_ratio_comparable_label', 'Uncorrectable error share') }}</span>
-                            {% if s.ds_uncorr_pct is not none %}
-                            <span class="badge badge-{{ error_health }}">{{ health_labels[error_health] }}</span>
-                            {% endif %}
-                        </span>
-                        <span class="range">{{ error_coverage_text }}</span>
-                    </div>
-                    <div class="metric-range-caption">
-                        {% if s.ds_correctable_errors is not none %}
-                        <span>{{ t.get('error_raw_correctable_total', 'Raw correctable total') }}</span>
-                        <strong>{{ s.ds_correctable_errors|fmt_k }}</strong>
-                        {% endif %}
-                    </div>
-                    <div class="metric-range-caption">
-                        {% if s.ds_uncorrectable_errors is not none %}
-                        <span>{{ t.get('error_raw_uncorrectable_total', 'Raw uncorrectable total') }}</span>
-                        <strong>{{ s.ds_uncorrectable_errors|fmt_k }}</strong>
-                        {% endif %}
-                    </div>
-                    {% if s.ds_uncorr_pct is not none %}
-                    {{ metric_range_viz(metric_ranges.errors, error_health, health_labels.good) }}
-                    {% endif %}
-                </div>
-                {% endif %}
-            </div>
-        </details>
-        {% endif %}
-        </div>
-    </div>
-
-    <!-- ── Timeline Sub-View ── -->
-    <div id="channel-panel-timeline" hidden>
-        <div id="channel-loading" class="waiting" hidden>
-            <div class="skeleton skel-chart"></div>
-        </div>
-        {{ empty_state('channel-empty', 'layers', t.channel_onboarding_title, t.channel_onboarding_desc,
-                       action_label=t.channel_empty_action, action_focus="#channel-select",
-                       glossary='channel_timeline', hidden=True) }}
-        <div id="channel-no-data" class="view-empty" hidden></div>
-        <div id="channel-charts" class="charts-grid" hidden>
-            {% include 'partials/band_legend.html' %}
-            <div class="chart-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-                        </svg>
-                        <div class="chart-label">{{ t.power_history }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-ch-power" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-ch-power"></canvas>
-            </div>
-            <div class="chart-card" id="channel-errors-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <circle cx="12" cy="12" r="10"/>
-                            <line x1="12" y1="8" x2="12" y2="12"/>
-                            <line x1="12" y1="16" x2="12.01" y2="16"/>
-                        </svg>
-                        <div class="chart-label">{{ t.error_history }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-ch-errors" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-ch-errors"></canvas>
-            </div>
-            <div class="chart-card ch-full-width" id="channel-modulation-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M3 3v18h18"/>
-                            <path d="M7 12l4-4 4 4 4-4"/>
-                        </svg>
-                        <div class="chart-label">{{ t.modulation }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-ch-modulation" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-ch-modulation"></canvas>
-            </div>
-        </div>
-    </div>
-
-    <!-- ── Compare Sub-View ── -->
-    <div id="channel-panel-compare" hidden>
-        <div id="compare-chips" class="compare-chips"></div>
-        <div id="compare-empty" class="view-empty" hidden></div>
-        <div id="compare-loading" class="waiting" hidden>
-            <div class="skeleton skel-chart"></div>
-        </div>
-        <div id="compare-charts" class="charts-grid" hidden>
-            {% include 'partials/band_legend.html' %}
-            <div class="chart-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-                        </svg>
-                        <div class="chart-label">{{ t.power_dbmv }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-cmp-power" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-cmp-power"></canvas>
-            </div>
-            <div class="chart-card" id="compare-snr-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-                        </svg>
-                        <div class="chart-label">{{ t.snr_db }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-cmp-snr" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-cmp-snr"></canvas>
-            </div>
-            <div class="chart-card" id="compare-errors-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <circle cx="12" cy="12" r="10"/>
-                            <line x1="12" y1="8" x2="12" y2="12"/>
-                            <line x1="12" y1="16" x2="12.01" y2="16"/>
-                        </svg>
-                        <div class="chart-label">{{ t.error_history }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-cmp-errors" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-cmp-errors"></canvas>
-            </div>
-            <div class="chart-card" id="compare-modulation-card">
-                <div class="chart-card-header">
-                    <div class="chart-header-content">
-                        <svg class="chart-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M3 3v18h18"/>
-                            <path d="M7 12l4-4 4 4 4-4"/>
-                        </svg>
-                        <div class="chart-label">{{ t.modulation }}</div>
-                    </div>
-                    <button class="chart-expand-btn" data-chart="chart-cmp-modulation" title="{{ t.expand }}">&#x26F6;</button>
-                </div>
-                <canvas id="chart-cmp-modulation"></canvas>
-            </div>
-        </div>
-    </div>
-</div>
-
-{% if gaming_quality_enabled %}
-<div id="view-gaming" class="view">
-    <div class="view-page-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title">{{ t.gaming_quality_label }}
-                <span class="glossary-hint" data-glossary-term-id="gaming_index" data-glossary-term-label="{{ t.get('glossary_page_title', 'Glossary') }}">
-                    <i data-lucide="info"></i><span class="glossary-popover">{{ t.glossary_gaming_index }}</span>
-                </span>
-            </h2>
-        </div>
-    </div>
-    {% if gaming_index %}
-    <p class="gaming-no-speedtest-hint">{{ t.timestamp }}: <time datetime="{{ speedtest_latest.timestamp }}" data-docsight-time="datetime">{{ speedtest_latest.timestamp|localtime }}</time></p>
-    {% set g = gaming_index.grade|lower %}
-    <div class="gaming-grade-big gaming-{{ g }}">
-        <span class="gaming-grade-letter">{{ gaming_index.grade }}</span>
-        <span class="gaming-grade-text">{{ t['gaming_grade_' ~ g] }} &middot; {{ gaming_index.score }}/100</span>
-    </div>
-
-    <!-- Compact score breakdown (collapsed descriptions) -->
-    <div class="gaming-components">
-        <h3 class="gaming-section-title">{{ t.gaming_components_title }}</h3>
-        <div class="gaming-comp-grid">
-        {% for key, comp in gaming_index.components.items() %}
-            <div class="gaming-comp-row" tabindex="0" role="button" aria-expanded="false" data-toggle-open>
-                <span class="gaming-comp-icon">
-                    {% if key == 'latency' %}<i data-lucide="timer"></i>
-                    {% elif key == 'jitter' %}<i data-lucide="waves"></i>
-                    {% elif key == 'packet_loss' %}<i data-lucide="package-x"></i>
-                    {% endif %}
-                </span>
-                <span class="gaming-comp-name">{{ t['gaming_comp_' ~ key] }}</span>
-                <span class="gaming-comp-value">{{ comp.value }} {{ comp.unit }}</span>
-                <div class="gaming-comp-bar-inline">
-                    <div class="gaming-comp-fill {% if comp.score >= 80 %}fill-good{% elif comp.score >= 50 %}fill-warn{% else %}fill-crit{% endif %}" style="--comp-score: {{ comp.score }}%;"></div>
-                </div>
-                <span class="gaming-comp-score {% if comp.score >= 80 %}score-good{% elif comp.score >= 50 %}score-warn{% else %}score-crit{% endif %}">{{ comp.score }}</span>
-                <i data-lucide="chevron-down" class="gaming-comp-chevron"></i>
-            </div>
-            <p class="gaming-comp-detail">{{ t['gaming_comp_' ~ key ~ '_detail'] }}</p>
-        {% endfor %}
-        </div>
-    </div>
-
-    {% else %}
-    {{ empty_state('gaming-no-speedtest', 'gamepad-2', t.gaming_speedtest_title, t.gaming_no_speedtest_detail,
-                   action_label=t.gaming_speedtest_action, action_href=url_for('settings', _anchor='mod-docsight_speedtest'),
-                   glossary='gaming_index') }}
-    {% endif %}
-</div>
 {% endif %}
+{% include "views/channels.html" %}
+{% if not fragment %}
 
-<!-- ═══ View: Breitbandmessung (BNetzA) ═══ -->
-{% if bnetz_enabled %}
-<div id="view-bnetz" class="view">
-    <div class="view-page-header">
-        <div class="view-page-header-left">
-            <h2 class="view-page-title">{{ t.bnetz_title }}</h2>
-        </div>
-        <div class="view-page-actions">
-            <label class="btn btn-secondary bnetz-upload-btn">
-                <i data-lucide="upload"></i> {{ t.bnetz_upload }}
-                <input type="file" accept=".pdf,.csv" id="bnetz-file-input" hidden data-change-action="uploadBnetzFromView">
-            </label>
-            <button class="refresh-btn bnetz-refresh-btn" title="{{ t.refresh }}" data-action="loadBnetzData"><i data-lucide="refresh-cw"></i></button>
-        </div>
-    </div>
-    <div id="bnetz-watcher-status" hidden>
-        <i data-lucide="eye"></i>
-        <span id="bnetz-watcher-text"></span>
-    </div>
-    <div id="bnetz-loading" class="waiting" hidden>
-        <div class="skeleton skel-chart"></div>
-    </div>
-    <div id="bnetz-empty" class="view-empty" hidden></div>
-    <div id="bnetz-table-card" class="table-card" hidden>
-        <table id="bnetz-table" class="data-table">
-            <thead><tr>
-                <th>{{ t.bnetz_date }}</th>
-                <th>{{ t.bnetz_provider }}</th>
-                <th class="dt-num">{{ t.bnetz_download_target }}</th>
-                <th class="dt-num">{{ t.bnetz_download_actual }}</th>
-                <th class="dt-num">{{ t.bnetz_upload_target }}</th>
-                <th class="dt-num">{{ t.bnetz_upload_actual }}</th>
-                <th>{{ t.bnetz_verdict }}</th>
-                <th><span class="sr-only">{{ t.get('actions', 'Actions') }}</span></th>
-            </tr></thead>
-            <tbody id="bnetz-tbody"></tbody>
-        </table>
-    </div>
-</div>
-{% endif %}
+{% include "views/gaming.html" %}
+
+{% include "views/bnetz.html" %}
 
 {# ── Segment Utilization (FritzBox core feature) ── #}
 {% if is_fritzbox and segment_utilization_enabled %}
@@ -1642,7 +901,7 @@
 
 <!-- Smokeping Setup Modal -->
 {% if modules|selectattr('id', 'equalto', 'docsight.smokeping')|list %}
-<dialog class="modal-overlay" id="smokeping-setup-modal" role="dialog" aria-modal="true" aria-labelledby="smokeping-setup-modal-title">
+<dialog class="modal-overlay" id="smokeping-setup-modal" aria-labelledby="smokeping-setup-modal-title">
     <div class="modal modal-wide setup-guide-modal">
         <div class="modal-header">
             <h2 id="smokeping-setup-modal-title">📡 {{ t.get('smokeping_setup_guided_title', 'SmokePing setup') }}</h2>
@@ -1650,10 +909,10 @@
         </div>
         <p class="modal-hint">{{ t.get('smokeping_setup_guided_intro', 'Connect an existing SmokePing target to compare latency history with DOCSIS signal and outage evidence.') }}</p>
         <div class="modal-body setup-guide-body">
-            <section class="setup-guide-card"><h3>{{ t.get('setup_why_title', 'Why connect it') }}</h3><ul><li>{{ t.get('smokeping_setup_benefit_1', 'See long-term latency and packet loss trends') }}</li><li>{{ t.get('smokeping_setup_benefit_2', 'Correlate external symptoms with modem health') }}</li><li>{{ t.get('smokeping_setup_benefit_3', 'Use graphs as supporting ISP evidence') }}</li></ul></section>
-            <section class="setup-guide-card"><h3>{{ t.get('setup_requirements_title', 'Requirements') }}</h3><ul><li>{{ t.get('smokeping_setup_requirement_url', 'A reachable SmokePing web endpoint') }}</li><li>{{ t.get('smokeping_setup_requirement_target', 'At least one configured target graph') }}</li></ul></section>
-            <section class="setup-guide-card setup-guide-command"><h3>{{ t.get('setup_configure_title', 'Configure') }}</h3><p>{{ t.get('smokeping_setup_configure_text', 'Save the SmokePing base URL and target name in Settings.') }}</p><code id="smokeping-setup-target">https://smokeping.example.net/smokeping?target=Home.Router</code><button class="btn btn-secondary" data-action="copySetupSnippet" data-action-args='["smokeping-setup-target", "smokeping-setup-status"]'>{{ t.get('smokeping_setup_copy_target', 'Copy SmokePing target') }}</button></section>
-            <section class="setup-guide-card"><h3>{{ t.get('setup_validate_title', 'Validate') }}</h3><p>{{ t.get('smokeping_setup_validate_text', 'After saving the endpoint, validate that DOCSight can discover target graphs.') }}</p><button class="btn btn-secondary" data-action="validateSetupGuidance" data-action-args='["smokeping-setup-status", "smokeping"]'>{{ t.get('setup_validate_source', 'Review validation path') }}</button></section>
+            <section class="setup-guide-card"><h3>{{ t.setup_why_title }}</h3><ul><li>{{ t.get('smokeping_setup_benefit_1', 'See long-term latency and packet loss trends') }}</li><li>{{ t.get('smokeping_setup_benefit_2', 'Correlate external symptoms with modem health') }}</li><li>{{ t.get('smokeping_setup_benefit_3', 'Use graphs as supporting ISP evidence') }}</li></ul></section>
+            <section class="setup-guide-card"><h3>{{ t.setup_requirements_title }}</h3><ul><li>{{ t.get('smokeping_setup_requirement_url', 'A reachable SmokePing web endpoint') }}</li><li>{{ t.get('smokeping_setup_requirement_target', 'At least one configured target graph') }}</li></ul></section>
+            <section class="setup-guide-card setup-guide-command"><h3>{{ t.setup_configure_title }}</h3><p>{{ t.get('smokeping_setup_configure_text', 'Save the SmokePing base URL and target name in Settings.') }}</p><code id="smokeping-setup-target">https://smokeping.example.net/smokeping?target=Home.Router</code><button class="btn btn-secondary" data-action="copySetupSnippet" data-action-args='["smokeping-setup-target", "smokeping-setup-status"]'>{{ t.get('smokeping_setup_copy_target', 'Copy SmokePing target') }}</button></section>
+            <section class="setup-guide-card"><h3>{{ t.setup_validate_title }}</h3><p>{{ t.get('smokeping_setup_validate_text', 'After saving the endpoint, validate that DOCSight can discover target graphs.') }}</p><button class="btn btn-secondary" data-action="validateSetupGuidance" data-action-args='["smokeping-setup-status", "smokeping"]'>{{ t.setup_validate_source }}</button></section>
         </div>
         <div id="smokeping-setup-status" class="setup-validation-status" role="status" aria-live="polite"></div>
         <div class="modal-footer"><button class="btn btn-secondary" data-action="closeSmokepingSetupModal">{{ t.close }}</button><a class="btn btn-primary" href="{{ url_for('settings', _anchor='mod-docsight_smokeping') }}">⚙ {{ t.get('smokeping_setup_open_settings', 'Open SmokePing settings') }}</a></div>
@@ -1662,7 +921,7 @@
 {% endif %}
 
 <!-- Report Modal -->
-<dialog class="modal-overlay" id="report-modal" role="dialog" aria-modal="true" aria-labelledby="report-modal-title" data-dialog-close="closeReportModal">
+<dialog class="modal-overlay" id="report-modal" aria-labelledby="report-modal-title" data-dialog-close="closeReportModal">
     <div class="modal modal-wide">
         <div class="modal-header">
             <h2 id="report-modal-title">{{ t.get('report_builder_title', 'ISP-ready evidence package') }}</h2>
@@ -1699,8 +958,8 @@
                         <h3 id="report-builder-preview-title">{{ t.get('report_builder_preview_title', 'What DOCSight will include') }}</h3>
                         <ul class="report-builder-list">
                             <li>{{ t.get('report_builder_section_signal', 'Signal summary') }}</li>
-                            <li>{{ t.get('report_builder_section_incidents', 'Incident timeline and journal notes') }}</li>
-                            <li>{{ t.get('report_builder_section_measurements', 'BQM, SmokePing, and Speedtest evidence when available') }}</li>
+                            <li>{{ t.get('report_builder_section_evidence', 'Speedtests, Connection Monitor and journal entries from the period, when available') }}</li>
+                            <li>{{ t.get('report_builder_section_optional', 'BNetzA measurement and before/after comparison, if included') }}</li>
                             <li>{{ t.get('report_builder_section_letter', 'Editable complaint letter text plus a PDF package') }}</li>
                         </ul>
                     </div>
@@ -1730,9 +989,12 @@
                 <div class="report-customer">
                     <p class="report-customer-hint">{{ t.report_customer_hint }}</p>
                     <div class="report-customer-fields">
-                        <input id="report-name" type="text" value="{{ report_customer_name }}" placeholder="{{ t.report_name }}" class="form-input">
-                        <input id="report-number" type="text" value="{{ report_customer_number }}" placeholder="{{ t.report_customer_number }}" class="form-input">
-                        <textarea id="report-address" rows="3" placeholder="{{ t.report_address }}" class="form-input">{{ report_customer_address }}</textarea>
+                        <label class="form-field"><span class="form-label">{{ t.report_name }}</span>
+                            <input id="report-name" type="text" value="{{ report_customer_name }}" autocomplete="name" class="form-input"></label>
+                        <label class="form-field"><span class="form-label">{{ t.report_customer_number }}</span>
+                            <input id="report-number" type="text" value="{{ report_customer_number }}" class="form-input"></label>
+                        <label class="form-field"><span class="form-label">{{ t.report_address }}</span>
+                            <textarea id="report-address" rows="3" autocomplete="street-address" class="form-input">{{ report_customer_address }}</textarea></label>
                     </div>
                 </div>
                 <section class="report-supporting-evidence" aria-labelledby="report-supporting-evidence-title">
@@ -1774,7 +1036,7 @@
 </dialog>
 
 <!-- Chart Zoom Modal -->
-<dialog class="chart-zoom-overlay" id="chart-zoom-overlay" role="dialog" aria-modal="true" aria-labelledby="chart-zoom-title" data-dialog-close="closeChartZoom">
+<dialog class="chart-zoom-overlay" id="chart-zoom-overlay" aria-labelledby="chart-zoom-title" data-dialog-close="closeChartZoom">
     <div class="chart-zoom-modal">
         <div class="modal-header">
             <h2 id="chart-zoom-title"></h2>
@@ -1791,54 +1053,54 @@
 <div id="snapshot-panel" class="snapshot-panel" role="dialog" aria-modal="false" aria-labelledby="snapshot-panel-title" hidden>
     <div class="snapshot-panel-head">
         <div class="snapshot-panel-heading">
-            <h2 id="snapshot-panel-title" class="snapshot-panel-title" tabindex="-1">{{ t.get('snapshot_label', 'Snapshot') }}</h2>
+            <h2 id="snapshot-panel-title" class="snapshot-panel-title" tabindex="-1">{{ t.snapshot_label }}</h2>
             <span id="snapshot-panel-health" class="badge" hidden></span>
             <p id="snapshot-panel-sub" class="snapshot-panel-sub"></p>
         </div>
         <div class="snapshot-panel-nav">
-            <button type="button" class="snapshot-panel-icon" id="snapshot-prev" aria-label="{{ t.get('snapshot_earlier', 'Earlier snapshot') }}" title="{{ t.get('snapshot_earlier', 'Earlier snapshot') }}"><i data-lucide="chevron-left" aria-hidden="true"></i></button>
-            <button type="button" class="snapshot-panel-icon" id="snapshot-next" aria-label="{{ t.get('snapshot_later', 'Later snapshot') }}" title="{{ t.get('snapshot_later', 'Later snapshot') }}"><i data-lucide="chevron-right" aria-hidden="true"></i></button>
+            <button type="button" class="snapshot-panel-icon" id="snapshot-prev" aria-label="{{ t.snapshot_earlier }}" title="{{ t.snapshot_earlier }}"><i data-lucide="chevron-left" aria-hidden="true"></i></button>
+            <button type="button" class="snapshot-panel-icon" id="snapshot-next" aria-label="{{ t.snapshot_later }}" title="{{ t.snapshot_later }}"><i data-lucide="chevron-right" aria-hidden="true"></i></button>
             <button type="button" class="snapshot-panel-icon" id="snapshot-close" aria-label="{{ t.close }}" title="{{ t.close }}"><i data-lucide="x" aria-hidden="true"></i></button>
         </div>
     </div>
     <div class="snapshot-panel-body" id="snapshot-panel-body" aria-live="polite" tabindex="0"></div>
     <div class="snapshot-panel-foot" id="snapshot-panel-foot" hidden>
         <button type="button" class="btn btn-primary btn-sm" id="snapshot-open-channel"></button>
-        <button type="button" class="btn btn-secondary btn-sm" id="snapshot-add-case" hidden>{{ t.get('snapshot_add_case', 'Add to case…') }}</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="snapshot-copy">{{ t.get('snapshot_copy', 'Copy as text') }}</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="snapshot-add-case" hidden>{{ t.snapshot_add_case }}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="snapshot-copy">{{ t.snapshot_copy }}</button>
     </div>
 </div>
 
-<dialog class="modal-overlay" id="add-to-case-modal" role="dialog" aria-modal="true" aria-labelledby="add-to-case-title">
+<dialog class="modal-overlay" id="add-to-case-modal" aria-labelledby="add-to-case-title">
     <div class="modal">
         <div class="modal-header">
-            <h2 id="add-to-case-title">{{ t.get('event_add_to_case_title', 'Add to case') }}</h2>
+            <h2 id="add-to-case-title">{{ t.event_add_to_case_title }}</h2>
             <button type="button" class="modal-close" data-action="closeAddToCase" aria-label="{{ t.close }}">&times;</button>
         </div>
         <div class="modal-body">
             <p class="modal-hint" id="add-to-case-summary"></p>
             <fieldset class="case-pick">
-                <legend class="sr-only">{{ t.get('event_add_to_case_title', 'Add to case') }}</legend>
+                <legend class="sr-only">{{ t.event_add_to_case_title }}</legend>
                 <div class="case-pick-list" id="add-to-case-list"></div>
                 <label class="case-pick-option">
                     <input type="radio" name="add-to-case" value="new" data-change-action="syncAddToCase">
-                    <span class="case-pick-text"><span class="case-pick-name">{{ t.get('event_add_to_case_new', 'New case') }}</span></span>
+                    <span class="case-pick-text"><span class="case-pick-name">{{ t.event_add_to_case_new }}</span></span>
                 </label>
                 <label class="case-pick-new-name">
-                    <span class="sr-only">{{ t.get('event_add_to_case_name', 'Name of the new case') }}</span>
-                    <input class="form-input" type="text" id="add-to-case-name" maxlength="200" autocomplete="off" placeholder="{{ t.get('event_add_to_case_name', 'Name of the new case') }}">
+                    <span class="sr-only">{{ t.event_add_to_case_name }}</span>
+                    <input class="form-input" type="text" id="add-to-case-name" maxlength="200" autocomplete="off" placeholder="{{ t.event_add_to_case_name }}">
                 </label>
             </fieldset>
-            <p class="modal-hint">{{ t.get('event_add_to_case_hint', "The case's window grows to cover these events, so they appear in its timeline and evidence.") }}</p>
+            <p class="modal-hint">{{ t.event_add_to_case_hint }}</p>
         </div>
         <div class="modal-footer">
             <button type="button" class="btn btn-secondary" data-action="closeAddToCase">{{ t.cancel }}</button>
-            <button type="button" class="btn btn-primary" id="add-to-case-submit" data-action="submitAddToCase">{{ t.get('event_add_to_case_submit', 'Add') }}</button>
+            <button type="button" class="btn btn-primary" id="add-to-case-submit" data-action="submitAddToCase">{{ t.event_add_to_case_submit }}</button>
         </div>
     </div>
 </dialog>
 {% endif %}
-<dialog class="modal-overlay" id="export-modal" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+<dialog class="modal-overlay" id="export-modal" aria-labelledby="export-modal-title">
     <div class="modal modal-wide">
         <div class="modal-header">
             <h2 id="export-modal-title">{{ t.export_title }}</h2>
@@ -1847,10 +1109,10 @@
         <div class="modal-body export-modal-body">
             <p class="modal-hint">{{ t.export_hint }}</p>
             <div class="export-privacy-note">
-                <strong>{{ t.get('export_privacy_title', 'Generated locally') }}</strong>
-                <span>{{ t.get('export_privacy_text', 'DOCSight builds this export in your browser from local monitoring data. You decide where to paste or upload it.') }}</span>
+                <strong>{{ t.export_privacy_title }}</strong>
+                <span>{{ t.export_privacy_text }}</span>
             </div>
-            <div class="export-mode-selector" role="radiogroup" aria-label="{{ t.get('export_scope_label', 'Export scope') }}">
+            <div class="export-mode-selector" role="radiogroup" aria-label="{{ t.export_scope_label }}">
                 <label>
                     <input type="radio" name="export-mode" value="full" checked data-change-action="exportForLLM">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M18.7 8l-5.1 5.2-2.8-2.7L7 14.3"/></svg>
@@ -1864,38 +1126,38 @@
             </div>
             <div class="export-scope-grid">
                 <section class="export-scope-card">
-                    <h3>{{ t.get('export_included_title', 'Included in this export') }}</h3>
+                    <h3>{{ t.export_included_title }}</h3>
                     <ul>
-                        <li>{{ t.get('export_included_signal', 'DOCSIS signal summary') }}</li>
-                        <li>{{ t.get('export_included_channels', 'Downstream and upstream channel tables') }}</li>
-                        <li>{{ t.get('export_included_history', 'Recent events, speedtests, incidents, and reference thresholds when available') }}</li>
+                        <li>{{ t.export_included_signal }}</li>
+                        <li>{{ t.export_included_channels }}</li>
+                        <li>{{ t.export_included_history }}</li>
                     </ul>
                 </section>
                 <section class="export-scope-card">
-                    <h3>{{ t.get('export_excluded_title', 'Excluded by default') }}</h3>
+                    <h3>{{ t.export_excluded_title }}</h3>
                     <ul>
-                        <li>{{ t.get('export_excluded_remote', 'Remote upload to AI services') }}</li>
-                        <li>{{ t.get('export_excluded_credentials', 'Admin passwords, API tokens, and DOCSight credentials') }}</li>
-                        <li>{{ t.get('export_excluded_raw_logs', 'Raw logs or files outside the generated diagnostic summary') }}</li>
+                        <li>{{ t.export_excluded_remote }}</li>
+                        <li>{{ t.export_excluded_credentials }}</li>
+                        <li>{{ t.export_excluded_raw_logs }}</li>
                     </ul>
                 </section>
             </div>
             <fieldset class="export-redaction-controls">
-                <legend>{{ t.get('export_redaction_title', 'Redaction controls') }}</legend>
-                <label><input type="checkbox" id="export-redact-ips" data-change-action="refreshExportPreview"> {{ t.get('export_redact_ips', 'Redact IP addresses') }}</label>
-                <label><input type="checkbox" id="export-redact-hostnames" data-change-action="refreshExportPreview"> {{ t.get('export_redact_hostnames', 'Redact hostnames') }}</label>
-                <label><input type="checkbox" id="export-redact-customers" data-change-action="refreshExportPreview"> {{ t.get('export_redact_customers', 'Redact account or customer details') }}</label>
+                <legend>{{ t.export_redaction_title }}</legend>
+                <label><input type="checkbox" id="export-redact-ips" data-change-action="refreshExportPreview"> {{ t.export_redact_ips }}</label>
+                <label><input type="checkbox" id="export-redact-hostnames" data-change-action="refreshExportPreview"> {{ t.export_redact_hostnames }}</label>
+                <label><input type="checkbox" id="export-redact-customers" data-change-action="refreshExportPreview"> {{ t.export_redact_customers }}</label>
             </fieldset>
             <div class="export-output-meta">
-                <span id="export-size-indicator">0 {{ t.get('export_size_characters', 'characters') }}</span>
+                <span id="export-size-indicator">0 {{ t.export_size_characters }}</span>
                 <span id="export-status" role="status" aria-live="polite"></span>
             </div>
-            <textarea id="export-text" class="form-input" readonly aria-label="{{ t.get('export_preview_label', 'Export preview') }}"></textarea>
+            <textarea id="export-text" class="form-input" readonly aria-label="{{ t.export_preview_label }}"></textarea>
         </div>
         <div class="modal-footer">
             <button class="btn btn-secondary" data-action="closeExportModal">{{ t.close }}</button>
-            <button class="btn btn-secondary" id="export-download-btn" data-action="downloadExportMarkdown">{{ t.get('export_download_markdown', 'Download Markdown') }}</button>
-            <button class="btn btn-primary" id="export-copy-btn" data-action="copyExport">{{ t.get('export_copy', 'Copy export') }}</button>
+            <button class="btn btn-secondary" id="export-download-btn" data-action="downloadExportMarkdown">{{ t.export_download_markdown }}</button>
+            <button class="btn btn-primary" id="export-copy-btn" data-action="copyExport">{{ t.export_copy }}</button>
         </div>
     </div>
 </dialog>
@@ -1903,12 +1165,14 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 {% include 'partials/glossary_panel.html' %}
 <link rel="stylesheet" href="{{ url_for('static', filename='vendor/uPlot.min.css', v=version) }}">
-<script src="{{ url_for('static', filename='vendor/uPlot.min.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/signal-series.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/hero-chart.js') }}?v={{ version|urlencode }}"></script>
-<script src="{{ url_for('static', filename='js/sparklines.js') }}?v={{ version|urlencode }}"></script>
+<script defer src="{{ url_for('static', filename='vendor/uPlot.min.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/signal-series.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/hero-chart.js') }}?v={{ version|urlencode }}"></script>
+<script defer src="{{ url_for('static', filename='js/sparklines.js') }}?v={{ version|urlencode }}"></script>
 
-<script src="{{ url_for('static', filename='js/chart-engine.js', v=version) }}"></script>
+{# The error bars of chart-engine.js count errors with the correlation rules. #}
+<script defer src="{{ url_for('static', filename='js/correlation-data.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/chart-engine.js', v=version) }}"></script>
 <script type="application/json" id="docsight-dashboard-bootstrap">{{ {
     'translations': t,
     'language': lang,
@@ -1916,45 +1180,48 @@
     'connectionMonitorAvailable': connection_monitor_installed|length > 0,
     'timeZone': time_zone or none
 }|tojson }}</script>
-<script src="{{ url_for('static', filename='js/browser-contracts.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/segmented.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/view-state.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/empty-state.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/actions.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/topnav.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/command-palette.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/dashboard.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/modals.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/browser-contracts.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/segmented.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/view-state.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/empty-state.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/actions.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/topnav.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/command-palette.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/dashboard.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/modals.js', v=version) }}"></script>
 {% if modules|selectattr('id', 'equalto', 'docsight.bqm')|list %}
-<script src="{{ module_static_url('docsight.bqm', 'js/bqm-chart.js', v=version) }}"></script>
+<script defer src="{{ module_static_url('docsight.bqm', 'js/bqm-chart.js', v=version) }}"></script>
 {% endif %}
-<script src="{{ url_for('static', filename='js/window-shift.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/trends.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/snapshot-panel.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/channels.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/line-status.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/integrations.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/event-log-data.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/events.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/case-picker.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/utils.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/notices.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/demo-banner.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/correlation-data.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/correlation-chart.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/correlation-legend.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/correlation.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/segment-utilization.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/glossary-page.js', v=version) }}"></script>
-<script src="{{ url_for('static', filename='js/glossary.js', v=version) }}"></script>
+{% if connection_monitor_installed %}
+<script defer src="{{ module_static_url('docsight.connection_monitor', 'js/connection-monitor-summary.js', v=version) }}"></script>
+{% endif %}
+<script defer src="{{ url_for('static', filename='js/window-shift.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/trends.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/snapshot-panel.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/channels.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/line-status.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/integrations.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/event-log-data.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/events.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/case-picker.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/utils.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/notices.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/demo-banner.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/correlation-chart.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/correlation-legend.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/correlation.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/segment-utilization.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/glossary-page.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/glossary.js', v=version) }}"></script>
 
 {% for mod in modules if mod.has_js %}
-<script src="{{ module_static_url(mod.id, 'main.js', v=version) }}"></script>
+<script defer src="{{ module_static_url(mod.id, 'main.js', v=version) }}"></script>
 {% endfor %}
 
-<script src="{{ url_for('static', filename='js/dashboard-routing.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/dashboard-routing.js', v=version) }}"></script>
 
 
-<script src="{{ url_for('static', filename='js/service-worker-registration.js', v=version) }}"></script>
+<script defer src="{{ url_for('static', filename='js/service-worker-registration.js', v=version) }}"></script>
 </body>
 </html>
+{% endif %}

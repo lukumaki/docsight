@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
@@ -17,6 +18,12 @@ TRUSTED_HOSTS = {
     "github.com",
 }
 
+MAX_REGISTRY_BYTES = 2 * 1024 * 1024
+MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_TOTAL_BYTES = 20 * 1024 * 1024
+MAX_ENTRIES = 200
+MAX_DEPTH = 8
+
 
 def safe_url_label(url: str | None) -> str:
     """Return a log-safe source label without user-controlled URL detail."""
@@ -27,15 +34,10 @@ def safe_url_label(url: str | None) -> str:
         if not parsed.scheme or not parsed.hostname:
             return "<invalid-url>"
         _ = parsed.port  # validate malformed/out-of-range ports without logging them
-        # Return only fixed labels for known hosts. Unknown hosts may be private
-        # instance data, so keep them out of shareable logs.
-        if parsed.hostname == "raw.githubusercontent.com":
-            return "raw.githubusercontent.com"
-        if parsed.hostname == "api.github.com":
-            return "api.github.com"
-        if parsed.hostname == "github.com":
-            return "github.com"
-    except (TypeError, ValueError):
+        # Unknown hosts may be private instance data, so keep them out of shareable logs.
+        if parsed.hostname in TRUSTED_HOSTS:
+            return parsed.hostname
+    except (AttributeError, TypeError, ValueError):
         return "<invalid-url>"
     return "<custom-endpoint>"
 
@@ -49,9 +51,38 @@ def is_trusted_url(url: str) -> bool:
         return False
 
 
+class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to trusted hosts, so a redirect cannot bypass is_trusted_url."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_trusted_url(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "Untrusted redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_TrustedRedirectHandler)
+
+
+def _open_trusted_url(url: str, timeout: int):
+    if not is_trusted_url(url):
+        raise ValueError("Untrusted URL")
+    return _OPENER.open(url, timeout=timeout)
+
+
+def _read_limited(resp, limit: int) -> bytes:
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Response too large")
+    return data
+
+
 def validate_registry_entry(entry: dict[str, str]) -> bool:
     """Check if a registry entry has all required fields."""
     return REQUIRED_ENTRY_FIELDS.issubset(entry.keys())
+
+
+class RegistryFetchError(RuntimeError):
+    """Raised when a remote registry cannot be fetched or parsed."""
 
 
 def fetch_registry(registry_url: str, key: str = "modules", timeout: int = 10) -> list[dict[str, str]]:
@@ -64,22 +95,26 @@ def fetch_registry(registry_url: str, key: str = "modules", timeout: int = 10) -
     """
     if not is_trusted_url(registry_url):
         log.error("Refusing registry fetch: untrusted endpoint %s", safe_url_label(registry_url))
-        return []
+        raise RegistryFetchError("Failed to fetch registry")
     try:
-        with urllib.request.urlopen(registry_url, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-        entries = data.get(key, [])
-        return [e for e in entries if validate_registry_entry(e)]
+        with _open_trusted_url(registry_url, timeout=timeout) as resp:
+            entries = json.loads(_read_limited(resp, MAX_REGISTRY_BYTES))[key]
+        if not isinstance(entries, list):
+            raise ValueError("Invalid registry")
+        valid = [e for e in entries if isinstance(e, dict) and validate_registry_entry(e)]
+        if entries and not valid:
+            raise ValueError("Invalid registry")
+        return valid
     except Exception as e:
         log.warning("Failed to fetch registry from %s: %s", safe_url_label(registry_url), type(e).__name__)
-        return []
+        raise RegistryFetchError("Failed to fetch registry") from e
 
 
 def download_github_directory(download_url: str, target_dir: str, timeout: int = 30) -> bool:
     """Download a directory recursively from the GitHub Contents API.
 
-    Fully recursive traversal of any directory structure. All URLs are
-    validated against TRUSTED_HOSTS to prevent SSRF.
+    All URLs, including redirects, are validated against TRUSTED_HOSTS to
+    prevent SSRF. Depth, entry count and sizes are capped.
 
     Args:
         download_url: GitHub Contents API URL for the directory
@@ -93,11 +128,20 @@ def download_github_directory(download_url: str, target_dir: str, timeout: int =
         log.error("Refusing download: untrusted endpoint %s", safe_url_label(download_url))
         return False
 
-    try:
-        os.makedirs(target_dir, exist_ok=True)
+    downloaded = {"entries": 0, "bytes": 0}
 
-        with urllib.request.urlopen(download_url, timeout=timeout) as resp:
-            entries = json.loads(resp.read())
+    def fetch_directory(url, directory, depth):
+        if depth > MAX_DEPTH:
+            raise ValueError("Directory nesting too deep")
+        os.makedirs(directory, exist_ok=True)
+
+        with _open_trusted_url(url, timeout=timeout) as resp:
+            entries = json.loads(_read_limited(resp, MAX_REGISTRY_BYTES))
+        if not isinstance(entries, list):
+            raise ValueError("Invalid directory listing")
+        downloaded["entries"] += len(entries)
+        if downloaded["entries"] > MAX_ENTRIES:
+            raise ValueError("Too many entries")
 
         for entry in entries:
             name = os.path.basename(entry.get("name", ""))
@@ -107,8 +151,8 @@ def download_github_directory(download_url: str, target_dir: str, timeout: int =
                 log.warning("Skipping suspicious entry name: %r", entry.get("name"))
                 continue
 
-            candidate = os.path.realpath(os.path.join(target_dir, name))
-            if not candidate.startswith(os.path.realpath(target_dir) + os.sep):
+            candidate = os.path.realpath(os.path.join(directory, name))
+            if not candidate.startswith(os.path.realpath(directory) + os.sep):
                 log.warning("Path traversal blocked: %r", entry.get("name"))
                 continue
 
@@ -117,19 +161,21 @@ def download_github_directory(download_url: str, target_dir: str, timeout: int =
                 if not file_url or not is_trusted_url(file_url):
                     log.warning("Skipping untrusted file endpoint: %s", safe_url_label(file_url))
                     continue
-                with urllib.request.urlopen(file_url, timeout=timeout) as resp:
-                    with open(candidate, "wb") as f:
-                        f.write(resp.read())
+                with _open_trusted_url(file_url, timeout=timeout) as resp:
+                    content = _read_limited(resp, min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - downloaded["bytes"]))
+                downloaded["bytes"] += len(content)
+                with open(candidate, "wb") as f:
+                    f.write(content)
 
             elif entry_type == "dir":
                 subdir_url = entry.get("url", "")
                 if not is_trusted_url(subdir_url):
                     log.warning("Skipping untrusted dir endpoint: %s", safe_url_label(subdir_url))
                     continue
-                if not download_github_directory(subdir_url, candidate, timeout):
-                    shutil.rmtree(target_dir, ignore_errors=True)
-                    return False
+                fetch_directory(subdir_url, candidate, depth + 1)
 
+    try:
+        fetch_directory(download_url, target_dir, 0)
         return True
     except Exception as e:
         log.error("Failed to download from %s: %s", safe_url_label(download_url), type(e).__name__)

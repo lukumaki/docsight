@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.server
 import io
+import threading
 
 import pytest
 
@@ -135,13 +137,8 @@ def test_probe_rejects_unhealthy_http_or_json_responses(
     assert captured.err == "DOCSight healthcheck failed\n"
 
 
-@pytest.mark.parametrize(
-    "trusted_hops",
-    ["-1", "+1", "01", " 1", "1 ", "one", "33"],
-)
-def test_probe_rejects_invalid_trusted_hop_values_without_request(
-    trusted_hops, capsys
-):
+# test_base_path.py covers which values are invalid; the probe only has to stop before sending.
+def test_probe_rejects_invalid_trusted_hop_values_without_request(capsys):
     called = False
 
     def open_url(*args, **kwargs):
@@ -150,7 +147,7 @@ def test_probe_rejects_invalid_trusted_hop_values_without_request(
         raise AssertionError("request must not be sent")
 
     assert healthcheck.main(
-        {"REVERSE_PROXY_PREFIX": trusted_hops}, open_url
+        {"REVERSE_PROXY_PREFIX": "-1"}, open_url
     ) == 1
 
     assert called is False
@@ -181,3 +178,30 @@ def test_probe_network_failure_is_generic(capsys):
     assert healthcheck.main({}, fail_request) == 1
 
     assert capsys.readouterr().err == "DOCSight healthcheck failed\n"
+
+
+def test_default_opener_ignores_container_http_proxy(monkeypatch):
+    class Health(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Health)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        # Port 9 (discard) is never a working proxy; routing through it would fail the probe.
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        assert healthcheck.main({"WEB_PORT": str(server.server_address[1])}) == 0
+    finally:
+        server.shutdown()
+        server.server_close()

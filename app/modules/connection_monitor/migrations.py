@@ -1,6 +1,6 @@
 """Connection Monitor storage schema migrations."""
 
-from app.storage.migrations import Migration, add_column_if_missing, table_columns, table_exists
+from app.storage.migrations import DEMO_FLAG, add_columns, schema_baseline
 
 
 _SCHEMA = (
@@ -62,28 +62,35 @@ _SCHEMA = (
 )
 
 
-def _apply_baseline(conn):
-    for statement in _SCHEMA:
-        conn.execute(statement)
-
-
-def _baseline_applied(_conn):
-    # Replay idempotent schema declarations once to repair missing indexes.
-    return False
-
-
-def _demo_applied(conn):
-    columns = table_columns(conn, "connection_targets")
-    return not columns or "is_demo" in columns
-
-
-def _apply_demo(conn):
-    add_column_if_missing(
-        conn, "connection_targets", "is_demo", "is_demo INTEGER NOT NULL DEFAULT 0"
+# Recorded hops: one row per request for a day, then summaries per hop and bucket.
+_HOP_RECORDING = (
+    """
+    CREATE TABLE IF NOT EXISTS hop_samples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER NOT NULL, timestamp REAL NOT NULL,
+        hop_index INTEGER NOT NULL, hop_ip TEXT, hop_host TEXT, rtt_ms REAL,
+        FOREIGN KEY (target_id) REFERENCES connection_targets(id) ON DELETE CASCADE
     )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hop_samples_target_ts ON hop_samples (target_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_hop_samples_ts ON hop_samples (timestamp)",
+    """
+    CREATE TABLE IF NOT EXISTS hop_buckets (
+        target_id INTEGER NOT NULL, timestamp REAL NOT NULL, bucket_seconds INTEGER NOT NULL,
+        hop_index INTEGER NOT NULL, sent INTEGER NOT NULL, answered INTEGER NOT NULL,
+        rtt_sum REAL NOT NULL, rtt_min REAL, rtt_max REAL, jitter_sum REAL NOT NULL,
+        jitter_pairs INTEGER NOT NULL, first_ms REAL, last_ms REAL, addresses TEXT NOT NULL,
+        PRIMARY KEY (target_id, timestamp, bucket_seconds, hop_index),
+        FOREIGN KEY (target_id) REFERENCES connection_targets(id) ON DELETE CASCADE
+    )
+    """,
+    # Aggregation reads one bucket size by age, retention all buckets by age.
+    "CREATE INDEX IF NOT EXISTS idx_hop_buckets_size_ts ON hop_buckets (bucket_seconds, timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_hop_buckets_ts ON hop_buckets (timestamp)",
+)
 
 
 MIGRATIONS = (
-    Migration("connection-monitor-0001-baseline", _apply_baseline, _baseline_applied),
-    Migration("connection-monitor-0002-demo-flag", _apply_demo, _demo_applied),
+    schema_baseline("connection-monitor-0001-baseline", _SCHEMA),
+    add_columns("connection-monitor-0002-demo-flag", [("connection_targets", DEMO_FLAG)]),
+    schema_baseline("connection-monitor-0003-hop-recording", _HOP_RECORDING),
 )

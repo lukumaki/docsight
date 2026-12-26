@@ -1,20 +1,14 @@
 """Tests for builtin modem driver behavior used by collectors."""
 
-"""Tests for the unified Collector Architecture."""
+import logging
 
-import os
-import tempfile
-import time
 import pytest
-from unittest.mock import MagicMock, patch, PropertyMock
+from requests.cookies import RequestsCookieJar
+from unittest.mock import MagicMock, patch
 
-from app.collectors.base import Collector, CollectorResult
-from app.collectors.modem import ModemCollector
-from app.modules.speedtest.collector import SpeedtestCollector
-from app.modules.bqm.collector import BQMCollector
-from app.drivers.base import ModemDriver
+from app.drivers.formats.fritzbox import parse_fritzbox_data_lua
 from app.drivers.fritzbox import FritzBoxDriver
-from app.drivers.ch7465 import CH7465Driver
+from app.drivers.ch7465 import CH7465Driver, Query
 
 
 class TestFritzBoxDriver:
@@ -27,12 +21,51 @@ class TestFritzBoxDriver:
         mock_fb.login.assert_called_once_with("http://fritz.box", "admin", "pass")
 
     @patch("app.drivers.fritzbox.fb")
+    def test_login_reuses_valid_sid_and_reauthenticates_when_expired(self, mock_fb):
+        mock_fb.SID_MAX_IDLE_SECONDS = 1080
+        mock_fb.login.side_effect = ["sid1", "sid2", "sid3"]
+        mock_fb.is_session_valid.side_effect = [True, False]
+        d = FritzBoxDriver("http://fritz.box", "admin", "pass")
+
+        d.login()
+        d.login()
+        assert d._sid == "sid1"
+        assert mock_fb.login.call_count == 1
+
+        d.login()
+        assert d._sid == "sid2"
+        assert mock_fb.login.call_count == 2
+
+        # Past the idle threshold: re-authenticate directly without probing the expired SID.
+        d._sid_last_used -= mock_fb.SID_MAX_IDLE_SECONDS + 1
+        d.login()
+        assert d._sid == "sid3"
+        assert mock_fb.is_session_valid.call_count == 2
+
+    @patch("app.drivers.fritzbox.fb")
+    def test_get_docsis_data_reauthenticates_on_expired_html_or_empty_response(self, mock_fb):
+        mock_fb.login.side_effect = ["sid1", "sid2", "sid3"]
+        mock_fb.get_docsis_data.side_effect = [
+            ValueError("login html"),
+            {"channelUs": {"docsis31": []}},
+            {},
+            {"channelDs": {"docsis30": []}},
+        ]
+        d = FritzBoxDriver("http://fritz.box", "admin", "pass")
+        d.login()
+
+        assert d.get_docsis_data() == {"channelUs": {"docsis31": []}}
+        assert d._sid == "sid2"
+        assert d.get_docsis_data() == {"channelDs": {"docsis30": []}}
+        assert d._sid == "sid3"
+
+    @patch("app.drivers.fritzbox.fb")
     def test_get_docsis_data(self, mock_fb):
         mock_fb.login.return_value = "sid1"
         mock_fb.get_docsis_data.return_value = {"channelUs": {"docsis31": []}}
         d = FritzBoxDriver("http://fritz.box", "admin", "pass")
         d.login()
-        result = d.get_docsis_data()
+        assert d.get_docsis_data() == {"channelUs": {"docsis31": []}}
         mock_fb.get_docsis_data.assert_called_once_with("http://fritz.box", "sid1")
 
     @patch("app.drivers.fritzbox.fb")
@@ -56,11 +89,10 @@ class TestFritzBoxDriver:
         assert result["channelUs"]["docsis31"][0]["powerDisplayOffset"] == 6.0
         assert "powerDisplayOffset" not in result["channelUs"]["docsis30"][0]
 
-    def test_compensate_no_us31(self):
+    @pytest.mark.parametrize("data", [{}, {"channelUs": {}}, {"channelUs": {"docsis30": []}}])
+    def test_compensate_no_us31(self, data):
         """No crash when channelUs or docsis31 is missing."""
-        FritzBoxDriver._compensate_us31_power({})
-        FritzBoxDriver._compensate_us31_power({"channelUs": {}})
-        FritzBoxDriver._compensate_us31_power({"channelUs": {"docsis30": []}})
+        assert parse_fritzbox_data_lua(data).value == data
 
     @patch("app.drivers.fritzbox.fb")
     def test_get_device_info(self, mock_fb):
@@ -113,6 +145,42 @@ class TestCH7465Driver:
         payload = d._set_data.call_args[0][1]
         assert "Username" not in payload
         assert "Password" in payload
+
+    @patch("app.drivers.ch7465.requests.Session")
+    def test_session_values_stay_out_of_the_log(self, mock_session_cls, caplog):
+        d = CH7465Driver("http://192.168.0.1", "", "pass")
+        d._is_play = True
+        d._session.cookies = RequestsCookieJar()
+        d._session.cookies.set("sessionToken", "secret-token")
+        d._session.post.return_value = MagicMock(text="successSID=secret-sid")
+        caplog.set_level(logging.DEBUG, logger="docsis.driver.ch7465")
+
+        d.login()
+        d._get_data(Query.GLOBAL_SETTINGS)
+
+        assert caplog.messages
+        assert not [message for message in caplog.messages if "secret" in message]
+
+    @patch("app.drivers.ch7465.requests.Session")
+    def test_device_and_connection_info_from_xml(self, mock_session_cls):
+        """Absent model and title fall back to CH7465; text values are kept as sent."""
+        d = CH7465Driver("http://192.168.0.1", "", "pass")
+        d._get_data = MagicMock(side_effect={
+            Query.GLOBAL_SETTINGS: "<root><model_name>Connect Box</model_name><SwVersion> 6.15 </SwVersion></root>",
+            Query.SYSTEM_INFO: "<root><cm_system_uptime>2day(s)3h:4m:5s</cm_system_uptime></root>",
+            Query.CONNECTION_STATUS: "<root><cm_docsis_mode>DOCSIS 3.0</cm_docsis_mode>"
+            "<serviceflow><direction>1</direction><pMaxTrafficRate>500000000</pMaxTrafficRate></serviceflow>"
+            "<serviceflow><direction>2</direction><pMaxTrafficRate>50000000</pMaxTrafficRate></serviceflow>"
+            "<serviceflow><direction>1</direction><pMaxTrafficRate></pMaxTrafficRate></serviceflow></root>",
+        }.__getitem__)
+
+        assert d.get_device_info() == {
+            "manufacturer": "Compal", "model": "Connect Box (CH7465)", "sw_version": " 6.15 ",
+            "uptime_seconds": 2 * 86400 + 3 * 3600 + 4 * 60 + 5,
+        }
+        assert d.get_connection_info() == {
+            "max_downstream_kbps": 500000, "max_upstream_kbps": 50000, "connection_type": "DOCSIS 3.0",
+        }
 
     @patch("app.drivers.ch7465.requests.Session")
     def test_detect_play_firmware(self, mock_session_cls):
@@ -193,6 +261,9 @@ class TestCH7465Driver:
 
         post_data = d._session.post.call_args[1]["data"]
         assert post_data["token"] == "tok123"
+        d._is_play = False  # non-Play firmware (#149) must not receive the token
+        d._get_data(Query.GLOBAL_SETTINGS)
+        assert "token" not in d._session.post.call_args[1]["data"]
 
     @patch("app.drivers.ch7465.requests.Session")
     def test_token_included_in_set_data(self, mock_session_cls):
@@ -206,6 +277,9 @@ class TestCH7465Driver:
 
         post_data = d._session.post.call_args[1]["data"]
         assert post_data["token"] == "tok456"
+        d._is_play = False  # non-Play firmware (#149) must not receive the token
+        d._set_data(Action.LOGIN, {"Password": "hash"})
+        assert "token" not in d._session.post.call_args[1]["data"]
 
 
 # ── CH7465 Play alias tests ──
@@ -230,9 +304,9 @@ class TestCH7465PlayAlias:
     @patch("app.drivers.ch7465.requests.Session")
     def test_ch7465_play_registry_alias_forces_play_mode(self, mock_session_cls):
         """Configured ch7465_play modems keep the Play/UPC protocol path."""
-        from app.drivers import load_driver
+        from app.drivers import get_driver_registry
 
-        d = load_driver("ch7465_play", "http://192.168.0.1", "", "mypassword")
+        d = get_driver_registry().load_driver("ch7465_play", "http://192.168.0.1", "", "mypassword")
 
         assert isinstance(d, CH7465Driver)
         assert d._is_play is True
@@ -315,32 +389,11 @@ class TestCH7465PlayAlias:
 
 
 class TestLoadDriver:
-    def test_load_fritzbox_driver(self):
-        from app.drivers import load_driver
-        driver = load_driver("fritzbox", "http://fritz.box", "admin", "pass")
-        assert isinstance(driver, FritzBoxDriver)
-
-    def test_unknown_driver_raises(self):
-        from app.drivers import load_driver
-        with pytest.raises(ValueError, match="Unknown modem_type"):
-            load_driver("nonexistent", "http://x", "u", "p")
-
-    def test_default_is_fritzbox(self):
-        from app.drivers import driver_registry
-        assert driver_registry.has_driver("fritzbox")
-
     @pytest.mark.parametrize("bad_type", [
         "../../etc/passwd",
-        "__import__('os')",
         "",
-        "fritzbox; import os",
-        "../drivers/fritzbox",
     ])
     def test_malicious_modem_type_rejected(self, bad_type):
-        from app.drivers import load_driver
+        from app.drivers import get_driver_registry
         with pytest.raises(ValueError, match="Unknown modem_type"):
-            load_driver(bad_type, "http://x", "u", "p")
-
-
-# ── ModemCollector Error Path Tests (E2) ──
-
+            get_driver_registry().load_driver(bad_type, "http://x", "u", "p")

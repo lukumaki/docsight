@@ -1,21 +1,21 @@
 {% from "partials/window_shift.html" import window_shift, window_past with context %}
 <div class="view-content cm-monitor" id="cm-detail-view"
-     data-l-remove="{{ t.get('docsight.connection_monitor.cm_remove', 'Remove') }}"
-     data-l-raw-log-download="{{ t.get('docsight.connection_monitor.cm_raw_log_download', 'Download raw log') }}">
+     data-l-remove="{{ t['docsight.connection_monitor.cm_remove'] }}"
+     data-l-raw-log-download="{{ t['docsight.connection_monitor.cm_raw_log_download'] }}">
     <div class="view-page-header cm-page-header">
         <div class="view-page-header-left">
-            <h2 class="view-page-title" tabindex="-1">{{ t.get('docsight.connection_monitor.cm_detail_title', 'Connection Monitor') }}</h2>
-            <span class="view-page-subtitle">{{ t.get('docsight.connection_monitor.connection_monitor_desc', 'Always-on latency monitoring for cable troubleshooting') }}</span>
+            <h2 class="view-page-title" tabindex="-1">{{ t['docsight.connection_monitor.cm_detail_title'] }}</h2>
+            <span class="view-page-subtitle">{{ t['docsight.connection_monitor.connection_monitor_desc'] }}</span>
         </div>
         <div class="view-page-actions cm-header-actions">
             <div id="cm-capability-info" class="cm-capability"
-                 data-method-icmp="{{ t.get('docsight.connection_monitor.cm_method_icmp', 'ICMP') }}"
-                 data-method-tcp="{{ t.get('docsight.connection_monitor.cm_method_tcp', 'TCP') }}"
-                 data-mode-badge="{{ t.get('docsight.connection_monitor.cm_mode_badge', '{method} mode') }}"
-                 data-hint-tcp="{{ t.get('docsight.connection_monitor.cm_method_hint_tcp', 'Using TCP probing. For more accurate ICMP probing, add cap_add: [NET_RAW] to your Docker Compose.') }}"
+                 data-method-icmp="{{ t['docsight.connection_monitor.cm_method_icmp'] }}"
+                 data-method-tcp="{{ t['docsight.connection_monitor.cm_method_tcp'] }}"
+                 data-mode-badge="{{ t['docsight.connection_monitor.cm_mode_badge'] }}"
+                 data-hint-tcp="{{ t['docsight.connection_monitor.cm_method_hint_tcp'] }}"
             ></div>
             {% call window_shift('cm') %}
-            <div class="segmented" data-pill-action="cmRangeTabSelected" id="cm-range-tabs" role="group" aria-label="{{ t.get('docsight.connection_monitor.cm_timerange', 'Time range') }}">
+            <div class="segmented" data-pill-action="cmRangeTabSelected" id="cm-range-tabs" role="group" aria-label="{{ t['docsight.connection_monitor.cm_timerange'] }}">
                 <button class="segmented-option active" data-cm-range="3600" aria-pressed="true">1h</button>
                 <button class="segmented-option" data-cm-range="21600" aria-pressed="false">6h</button>
                 <button class="segmented-option" data-cm-range="86400" aria-pressed="false">1d</button>
@@ -28,18 +28,22 @@
             {% endcall %}
             {# Downloads live in one menu; the page itself stays about the measurements. #}
             <details class="cm-more" id="cm-more" hidden>
-                <summary class="cm-more-toggle" aria-label="{{ t.get('more_actions', 'More actions') }}" title="{{ t.get('more_actions', 'More actions') }}">
+                <summary class="cm-more-toggle" aria-label="{{ t.more_actions }}" title="{{ t.more_actions }}">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                         <circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>
                     </svg>
                 </summary>
                 <div class="cm-more-menu">
-                    <p class="cm-more-heading" id="cm-raw-log-heading">{{ t.get('docsight.connection_monitor.cm_raw_log_download', 'Download raw log') }}</p>
+                    <p class="cm-more-heading" id="cm-raw-log-heading">{{ t['docsight.connection_monitor.cm_raw_log_download'] }}</p>
                     <div id="cm-raw-log-links" class="cm-more-items" role="group" aria-labelledby="cm-raw-log-heading"></div>
-                    <p class="cm-more-heading" id="cm-export-heading">{{ t.get('docsight.connection_monitor.cm_export_outages', 'Export outages (CSV)') }}</p>
+                    <p class="cm-more-heading" id="cm-export-heading">{{ t['docsight.connection_monitor.cm_export_outages'] }}</p>
                     <div id="cm-export-links" class="cm-more-items" role="group" aria-labelledby="cm-export-heading"></div>
                 </div>
             </details>
+            <button type="button" id="cm-expert-switch" class="cm-expert-switch" role="switch" aria-checked="false">
+                <span class="cm-switch-track" aria-hidden="true"></span>
+                <span>{{ t['docsight.connection_monitor.cm_expert_mode'] }}</span>
+            </button>
         </div>
     </div>
 
@@ -47,123 +51,128 @@
 
     <div id="cm-pinned-days-bar" class="cm-pinned-bar" hidden>
         <button id="cm-pin-day-btn" type="button" class="cm-pin-day-btn"
-                aria-label="{{ t.get('docsight.connection_monitor.cm_pin_this_day', 'Pin this day') }}" hidden>
+                aria-label="{{ t['docsight.connection_monitor.cm_pin_this_day'] }}" hidden>
             <i data-lucide="pin" aria-hidden="true"></i>
-            <span>{{ t.get('docsight.connection_monitor.cm_pin_this_day', 'Pin this day') }}</span>
+            <span>{{ t['docsight.connection_monitor.cm_pin_this_day'] }}</span>
         </button>
-        <span class="cm-pinned-label" id="cm-pinned-label" hidden>{{ t.get('docsight.connection_monitor.cm_pinned', 'Pinned') }}</span>
+        <span class="cm-pinned-label" id="cm-pinned-label" hidden>{{ t['docsight.connection_monitor.cm_pinned'] }}</span>
         <div id="cm-pinned-days" class="cm-pinned-days" aria-live="polite"></div>
     </div>
 
     <div id="cm-no-data" class="view-empty" hidden
-         data-empty-title="{{ t.get('docsight.connection_monitor.cm_empty_title', 'No targets enabled') }}"
-         data-empty-text="{{ t.get('docsight.connection_monitor.cm_no_data', 'No data yet. Enable the Connection Monitor in settings to start collecting.') }}"
-         data-empty-action="{{ t.get('docsight.connection_monitor.cm_empty_action', 'Open Connection Monitor settings') }}"
+         data-empty-title="{{ t['docsight.connection_monitor.cm_empty_title'] }}"
+         data-empty-text="{{ t['docsight.connection_monitor.cm_no_data'] }}"
+         data-empty-action="{{ t['docsight.connection_monitor.cm_empty_action'] }}"
          data-empty-href="{{ url_for('settings', _anchor='mod-docsight_connection_monitor') }}"
-         data-range-text="{{ t.get('docsight.connection_monitor.cm_empty_range_text', 'The enabled targets have no samples for this period yet.') }}"></div>
+         data-range-text="{{ t['docsight.connection_monitor.cm_empty_range_text'] }}"></div>
 
-    <div id="cm-target-chips" class="cm-target-chips" role="group"
-         aria-label="{{ t.get('docsight.connection_monitor.cm_targets_label', 'Targets: show or hide in the chart') }}"
-         data-l-loss="{{ t.get('docsight.connection_monitor.cm_chip_loss', '{value} loss') }}" hidden></div>
-
-    <div id="cm-charts-section" class="cm-workspace">
-        <section class="glass cm-panel cm-chart-panel">
-            <div class="cm-panel-header">
-                <div class="cm-panel-title">
-                    <i data-lucide="line-chart"></i>
-                    <h3>{{ t.get('docsight.connection_monitor.cm_latency_chart', 'Latency') }}</h3>
-                </div>
-                <div id="cm-resolution-indicator" class="cm-resolution"
-                     data-label-raw="{{ t.get('docsight.connection_monitor.cm_resolution_raw', 'Raw samples') }}"
-                     data-label-1min="{{ t.get('docsight.connection_monitor.cm_resolution_1min', '1-min averages') }}"
-                     data-label-5min="{{ t.get('docsight.connection_monitor.cm_resolution_5min', '5-min averages') }}"
-                     data-label-1hr="{{ t.get('docsight.connection_monitor.cm_resolution_1hr', '1-hour averages') }}"
-                ></div>
-                <button type="button" id="cm-spikes-toggle" class="cm-chip-btn" aria-pressed="false" hidden
-                        title="{{ t.get('docsight.connection_monitor.cm_show_spikes_hint', 'Scale the latency axis to the highest value, including short spikes') }}">
-                    {{ t.get('docsight.connection_monitor.cm_show_spikes', 'Show spikes') }}
-                </button>
+    <div id="cm-charts-section" class="cm-calm">
+        <div id="cm-target-numbers" class="cm-numbers" role="group"
+             aria-label="{{ t['docsight.connection_monitor.cm_targets_label'] }}"
+             data-l-loss="{{ t['docsight.connection_monitor.cm_chip_loss'] }}"
+             data-l-avg="{{ t['docsight.connection_monitor.cm_avg_unit'] }}"></div>
+        <div class="cm-chart">
+            <div id="cm-combined-chart" class="cm-chart-mount" role="region" tabindex="-1"
+                 aria-label="{{ t['docsight.connection_monitor.cm_latency_chart'] }}"></div>
+            <div class="cm-chart-foot">
+                <span id="cm-view-line" class="cm-view-line"
+                      data-l-hint="{{ t['docsight.connection_monitor.cm_zoom_hint'] }}"
+                      data-l-selection="{{ t['docsight.connection_monitor.cm_selection'] }}"
+                      data-l-clear="{{ t['docsight.connection_monitor.cm_selection_clear'] }}"></span>
+                <span id="cm-resolution-indicator" class="cm-resolution"
+                      data-label-raw="{{ t['docsight.connection_monitor.cm_resolution_raw'] }}"
+                      data-label-1min="{{ t['docsight.connection_monitor.cm_resolution_1min'] }}"
+                      data-label-5min="{{ t['docsight.connection_monitor.cm_resolution_5min'] }}"
+                      data-label-1hr="{{ t['docsight.connection_monitor.cm_resolution_1hr'] }}"></span>
             </div>
-            <div id="cm-combined-chart" class="cm-chart-mount"></div>
-        </section>
-
-        <section class="glass cm-panel">
-            <div class="cm-panel-header">
-                <div class="cm-panel-title">
-                    <i data-lucide="list-tree"></i>
-                    <h3>{{ t.get('docsight.connection_monitor.cm_per_target_title', 'Per-Target Statistics') }}</h3>
-                </div>
-            </div>
-            <div id="cm-per-target-stats"
-                 data-l-target="{{ t.get('docsight.connection_monitor.cm_outage_target', 'Target') }}"
-                 data-l-avg="{{ t.get('docsight.connection_monitor.cm_avg_latency', 'Avg') }}"
-                 data-l-p95="P95"
-                 data-l-loss="{{ t.get('docsight.connection_monitor.cm_packet_loss', 'Packet Loss') }}"
-                 data-l-samples="{{ t.get('docsight.connection_monitor.cm_per_target_samples', 'Samples') }}"
-            ></div>
-        </section>
+        </div>
     </div>
 
-    <div class="cm-log-grid">
-        <section id="cm-outage-panel" class="glass cm-panel">
-            <div class="cm-panel-header">
-                <div class="cm-panel-title">
-                    <i data-lucide="history"></i>
-                    <h3>{{ t.get('docsight.connection_monitor.cm_outage_log', 'Outage Log') }}</h3>
-                </div>
+    <section id="cm-outage-panel" class="cm-section" aria-labelledby="cm-outage-heading"
+             data-l-no-trace="{{ t['docsight.connection_monitor.cm_outage_no_trace'] }}">
+        <h3 class="cm-section-title" id="cm-outage-heading">{{ t['docsight.connection_monitor.cm_outage_log'] }}</h3>
+        <ul id="cm-outage-list" class="cm-outage-list"></ul>
+    </section>
+
+    <section id="cm-traceroute-panel" class="cm-section" aria-labelledby="cm-traceroute-heading" hidden>
+        {# Live per-hop measurement of the selected target, polled while expert mode is shown. #}
+        <div id="cm-hops" class="cm-hops"
+             data-l-title="{{ t['docsight.connection_monitor.traceroute.live_title'] }}"
+             data-l-status="{{ t['docsight.connection_monitor.traceroute.live_status'] }}"
+             data-l-failed="{{ t['docsight.connection_monitor.traceroute.live_failed'] }}"
+             data-l-unreached="{{ t['docsight.connection_monitor.traceroute.live_unreached'] }}"
+             data-l-no-answer="{{ t['docsight.connection_monitor.traceroute.no_answer'] }}">
+            <div class="cm-section-head">
+                <h3 class="cm-section-title" id="cm-hops-title"></h3>
+                <div id="cm-traceroute-target-select" class="cm-traceroute-targets"></div>
+            </div>
+            {# Live measures now; the shown period reads the recorded hops for the chart's range or zoom. #}
+            <div class="segmented" id="cm-hops-mode" role="group" aria-label="{{ t['docsight.connection_monitor.traceroute.mode_label'] }}">
+                <button type="button" class="segmented-option active" data-hops-mode="live" aria-pressed="true">{{ t['docsight.connection_monitor.traceroute.mode_live'] }}</button>
+                <button type="button" class="segmented-option" data-hops-mode="period" aria-pressed="false">{{ t['docsight.connection_monitor.traceroute.mode_period'] }}</button>
+            </div>
+            <p id="cm-hops-status" class="cm-hops-status"></p>
+            {# Only these notices are announced; the status line changes every few seconds. #}
+            <div role="status">
+                <p id="cm-hops-note" class="cm-hops-note" hidden>{{ t['docsight.connection_monitor.traceroute.live_unavailable'] }}</p>
+                <p id="cm-hops-unrecorded" class="cm-hops-note" hidden>
+                    {{ t['docsight.connection_monitor.traceroute.period_unrecorded'] }}
+                    <a class="notice-link" href="{{ url_for('settings', _anchor='mod-docsight_connection_monitor') }}">{{ t['docsight.connection_monitor.traceroute.period_settings'] }}</a>
+                </p>
+                <p id="cm-hops-period-empty" class="cm-hops-note" hidden>{{ t['docsight.connection_monitor.traceroute.period_empty'] }}</p>
+                <p id="cm-hops-ended" class="cm-hops-note" hidden>
+                    {{ t['docsight.connection_monitor.traceroute.live_ended'] }}
+                    <button type="button" class="cm-view-clear" id="cm-hops-continue">{{ t['docsight.connection_monitor.traceroute.live_continue'] }}</button>
+                </p>
             </div>
             <div class="cm-table-wrap">
-                <table class="data-table" id="cm-outage-table">
+                <table class="data-table data-table-compact" id="cm-hops-table" aria-labelledby="cm-hops-title" hidden>
                     <thead>
                         <tr>
-                            <th>{{ t.get('docsight.connection_monitor.cm_outage_target', 'Target') }}</th>
-                            <th>{{ t.get('docsight.connection_monitor.cm_outage_start', 'Start') }}</th>
-                            <th>{{ t.get('docsight.connection_monitor.cm_outage_end', 'End') }}</th>
-                            <th class="dt-num">{{ t.get('docsight.connection_monitor.cm_outage_duration', 'Duration') }}</th>
+                            <th scope="col" class="dt-num">{{ t['docsight.connection_monitor.traceroute.hop'] }}</th>
+                            <th scope="col">{{ t['docsight.connection_monitor.cm_target_host'] }}</th>
+                            <th scope="col" class="dt-num">{{ t['docsight.connection_monitor.traceroute.sent'] }}</th>
+                            <th scope="col" class="dt-num">{{ t['docsight.connection_monitor.traceroute.loss'] }}</th>
+                            <th scope="col" class="dt-num">{{ t['docsight.connection_monitor.traceroute.avg_ms'] }}</th>
+                            <th scope="col" class="dt-num">{{ t['docsight.connection_monitor.traceroute.jitter_ms'] }}</th>
+                            <th scope="col">{{ t['docsight.connection_monitor.traceroute.min_max'] }}</th>
                         </tr>
                     </thead>
-                    <tbody id="cm-outage-tbody"></tbody>
+                    <tbody id="cm-hops-tbody"></tbody>
                 </table>
             </div>
-        </section>
-
-        <section class="glass cm-panel">
-            <div class="cm-panel-header">
-                <div class="cm-panel-title">
-                    <i data-lucide="route"></i>
-                    <h3>{{ t.get('docsight.connection_monitor.traceroute.history', 'Traceroute History') }}</h3>
-                </div>
-                <div class="cm-traceroute-actions">
-                    <div id="cm-traceroute-target-select" class="cm-traceroute-targets"></div>
-                    <button id="cm-traceroute-btn" class="btn btn-secondary cm-traceroute-btn" data-action="cmRunTraceroute"
-                            data-running="{{ t.get('docsight.connection_monitor.traceroute.running', 'Running traceroute...') }}">
-                        <i data-lucide="play"></i>
-                        <span>{{ t.get('docsight.connection_monitor.traceroute.run_button', 'Run Traceroute') }}</span>
-                    </button>
-                </div>
+        </div>
+        <div class="cm-section-head">
+            <h3 class="cm-section-title" id="cm-traceroute-heading">{{ t['docsight.connection_monitor.traceroute.history'] }}</h3>
+            <div class="cm-traceroute-actions">
+                <button id="cm-traceroute-btn" class="btn btn-secondary cm-traceroute-btn" data-action="cmRunTraceroute"
+                        data-running="{{ t['docsight.connection_monitor.traceroute.running'] }}">
+                    <i data-lucide="play"></i>
+                    <span>{{ t['docsight.connection_monitor.traceroute.run_button'] }}</span>
+                </button>
             </div>
-            <div id="cm-traceroute-result" class="cm-traceroute-result"></div>
-            <div id="cm-traceroute-no-traces" class="cm-traceroute-empty">
-                {{ t.get('docsight.connection_monitor.traceroute.no_traces', 'No traceroutes recorded yet.') }}
-            </div>
-            <div id="cm-traceroute-history" class="cm-table-wrap">
-                <table class="data-table" id="cm-traceroute-table" hidden>
-                    <thead>
-                        <tr>
-                            <th>{{ t.get('docsight.connection_monitor.cm_outage_target', 'Target') }}</th>
-                            <th>{{ t.get('docsight.connection_monitor.cm_outage_start', 'Start') }}</th>
-                            <th class="dt-num">{{ t.get('docsight.connection_monitor.traceroute.hops', 'Hops') }}</th>
-                            <th>{{ t.get('docsight.connection_monitor.traceroute.fingerprint', 'Fingerprint') }}</th>
-                            <th>{{ t.get('docsight.connection_monitor.traceroute.reached', 'Target reached') }}</th>
-                            <th>{{ t.get('docsight.connection_monitor.traceroute.trigger', 'Trigger') }}</th>
-                        </tr>
-                    </thead>
-                    <tbody id="cm-traceroute-tbody"></tbody>
-                </table>
-            </div>
-        </section>
-    </div>
+        </div>
+        <div id="cm-traceroute-result" class="cm-traceroute-result"></div>
+        <div id="cm-traceroute-no-traces" class="cm-traceroute-empty">
+            {{ t['docsight.connection_monitor.traceroute.no_traces'] }}
+        </div>
+        <div id="cm-traceroute-history" class="cm-table-wrap">
+            <table class="data-table" id="cm-traceroute-table" hidden>
+                <thead>
+                    <tr>
+                        <th>{{ t['docsight.connection_monitor.cm_outage_target'] }}</th>
+                        <th>{{ t['docsight.connection_monitor.cm_outage_start'] }}</th>
+                        <th class="dt-num">{{ t['docsight.connection_monitor.traceroute.hops'] }}</th>
+                        <th>{{ t['docsight.connection_monitor.traceroute.fingerprint'] }}</th>
+                        <th>{{ t['docsight.connection_monitor.traceroute.reached'] }}</th>
+                        <th>{{ t['docsight.connection_monitor.traceroute.trigger'] }}</th>
+                    </tr>
+                </thead>
+                <tbody id="cm-traceroute-tbody"></tbody>
+            </table>
+        </div>
+    </section>
 </div>
 
-<script src="{{ module_static_url('docsight.connection_monitor', 'js/connection-monitor-charts.js', v=version) }}"></script>
-<script src="{{ module_static_url('docsight.connection_monitor', 'js/connection-monitor-detail.js', v=version) }}"></script>
+<script defer src="{{ module_static_url('docsight.connection_monitor', 'js/connection-monitor-charts.js', v=version) }}"></script>
+<script defer src="{{ module_static_url('docsight.connection_monitor', 'js/connection-monitor-detail.js', v=version) }}"></script>

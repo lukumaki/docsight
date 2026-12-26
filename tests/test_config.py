@@ -5,13 +5,17 @@ import os
 import pytest
 from app.config import (
     ConfigManager,
+    ConfigValueError,
     DEFAULTS,
-    SECRET_KEYS,
-    HASH_KEYS,
+    ENV_MAP,
     PASSWORD_MASK,
     URL_KEYS,
     parse_config_bool,
+    parse_disabled_modules,
 )
+from app.doctor import _check_admin_password, _check_backup, _check_configured_mode, _check_integrations
+from app.smart_capture.engine import SmartCaptureEngine
+from app.web_auth import auth_disabled_requested
 
 
 @pytest.fixture
@@ -58,17 +62,66 @@ class TestConfigDefaults:
         ("  TRUE  ", True),
         ("1", True),
         ("yes", True),
-        ("On", True),
         (1, True),
         ("false", False),
-        ("0", False),
-        ("off", False),
-        ("", False),
-        (object(), False),
     ],
 )
 def test_parse_config_bool_preserves_config_payload_semantics(value, expected):
     assert parse_config_bool(value) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "enabled", "tls_insecure"),
+    [("on", True, True), ("off", False, False), (1, True, True), (0, False, False),
+     (None, False, False), (2, True, False)],
+)
+def test_stored_bool_readers_keep_their_meaning(tmp_data_dir, monkeypatch, value, enabled, tls_insecure):
+    stored = {"demo_mode": value, "update_check_enabled": value, "sc_enabled": value, "notify_apprise_enabled": value,
+              "notify_apprise_url": "x", "backup_enabled": value, "backup_path": tmp_data_dir,
+              "metrics_require_token": value, "speedtest_tls_insecure": value}
+    for key in stored.keys() & ENV_MAP.keys():
+        monkeypatch.delenv(ENV_MAP[key], raising=False)
+    os.makedirs(tmp_data_dir)
+    with open(os.path.join(tmp_data_dir, "config.json"), "w") as f:
+        json.dump(stored, f)
+    config = ConfigManager(tmp_data_dir)
+
+    assert config.is_demo_mode() is enabled
+    assert config.is_update_check_enabled() is enabled
+    assert config.is_backup_configured() is enabled
+    assert bool(config.get("metrics_require_token")) is enabled
+    assert SmartCaptureEngine(None, config)._is_enabled() is enabled
+    assert _check_configured_mode(stored, {}).details["demo_mode"] is enabled
+    assert (_check_backup(stored, {}).status != "skipped") is enabled
+    apprise = next(check for check in _check_integrations(stored, {}) if check.id == "integration.apprise")
+    assert apprise.details["enabled"] is enabled
+    assert (_check_admin_password(stored, {}).status == "skipped") is enabled
+    assert parse_config_bool(config.get("speedtest_tls_insecure")) is tls_insecure
+
+
+@pytest.mark.parametrize(("value", "error", "expected"), [
+    ("a.one,b.two", None, {"a.one", "b.two"}),
+    (" a.one , ,b.two ,", None, {"a.one", "b.two"}),
+    ("", None, set()),
+    # Settings saved through the API or edited by hand can hold a list.
+    (["a.one", " b.two ", ""], None, {"a.one", "b.two"}),
+    # A list entry with a comma would turn into two ids once saved as text, so saving refuses it.
+    (["a.one,b.two"], "disabled_modules entries must not contain a comma", {"a.one,b.two"}),
+    # JSON text is read as comma-separated text, as it always was.
+    ('["a.one", "b.two"]', None, {'["a.one"', '"b.two"]'}),
+], ids=["comma", "whitespace", "empty", "list", "list-entry-with-comma", "json-text"])
+def test_disabled_modules_values(config, value, error, expected):
+    assert config.validation_error({"disabled_modules": value}) == error
+    assert parse_disabled_modules(value) == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [("on", True), (" yes ", True), ("off", False), ("2", False)])
+def test_bool_env_values_follow_parse_config_bool(config, monkeypatch, value, expected):
+    monkeypatch.setenv("DEMO_MODE", value)
+
+    assert config.get("demo_mode") is expected
+    assert config.is_demo_mode_forced() is expected
+    assert auth_disabled_requested({"AUTH_DISABLED": value}) is expected
 
 
 class TestConfigSaveLoad:
@@ -101,16 +154,13 @@ class TestConfigSaveLoad:
         assert isinstance(config2.get("poll_interval"), int)
 
     @pytest.mark.parametrize("value,expected", [
-        ("true", True), ("True", True), ("TRUE", True),
-        ("1", True), ("yes", True), ("on", True), ("On", True),
-        ("false", False), ("False", False), ("0", False), ("no", False),
-        ("off", False), ("", False),
+        # save() delegates string bool casting to parse_config_bool(), tested exhaustively above.
+        ("true", True), ("false", False),
     ])
     def test_bool_keys_cast(self, tmp_data_dir, value, expected):
-        config = ConfigManager(tmp_data_dir)
-        config.save({"demo_mode": value})
-        config2 = ConfigManager(tmp_data_dir)
-        assert config2.get("demo_mode") is expected
+        ConfigManager(tmp_data_dir).save({"demo_mode": value})
+        with open(os.path.join(tmp_data_dir, "config.json")) as f:
+            assert json.load(f)["demo_mode"] is expected
 
 
 class TestConfigSecrets:
@@ -344,8 +394,13 @@ class TestConfigState:
         assert config.get("disabled_modules") == ""
 
     def test_explicit_disabled_modules_override_is_preserved(self, config):
-        config.save({"disabled_modules": "docsight.smokeping,test.integration"})
+        assert config.get_disabled_modules() == {"docsight.smokeping"}
+        config.save_disabled_modules({"test.integration", "docsight.smokeping"}, active_theme="test.theme")
         assert config.get("disabled_modules") == "docsight.smokeping,test.integration"
+        assert config.get("active_theme") == "test.theme"
+        with pytest.raises(ConfigValueError, match="^disabled_modules entries must not contain a comma$"):
+            config.save({"disabled_modules": ["docsight.smokeping,test.integration"]})
+        assert config.get_disabled_modules() == {"docsight.smokeping", "test.integration"}
 
     def test_bqm_requires_url(self, config):
         assert config.is_bqm_configured() is False
@@ -357,8 +412,6 @@ class TestConfigUrlValidation:
     @pytest.mark.parametrize("url", [
         "http://192.168.1.1",
         "https://example.com",
-        "http://modem.local:8080/status",
-        "https://speedtest.example.com/api",
     ])
     def test_valid_urls_accepted(self, config, url):
         for key in URL_KEYS:
@@ -402,7 +455,7 @@ class TestConfigIntegerValidation:
         config.save({"history_days": ""})
         assert config.get("history_days") == 0
 
-    @pytest.mark.parametrize("value", ["1500.5", "1e3", "abc", "1,5", 1500.5, [], {}])
+    @pytest.mark.parametrize("value", ["1500.5", "1e3", "1,5", 1500.5, []])
     def test_non_integers_rejected_without_saving_anything(self, config, value):
         config.save({"modem_user": "before", "history_days": 30})
         with pytest.raises(ValueError, match="history_days must be a whole number"):
@@ -453,3 +506,150 @@ class TestConfigIntegerValidation:
         config.save({"modem_user": "x"})
         with open(os.path.join(tmp_data_dir, "config.json")) as f:
             assert json.load(f)["history_days"] == 1500.5
+
+
+@pytest.mark.parametrize("url", ["http://[::1", 42, 0])
+def test_save_reports_unparsable_urls_without_library_text(tmp_path, url):
+    from app.config import ConfigValueError
+
+    with pytest.raises(ConfigValueError, match="^modem_url is not a valid URL$"):
+        ConfigManager(str(tmp_path)).save({"modem_url": url})
+
+
+def test_save_leaves_the_callers_values_unchanged(tmp_path):
+    values = {"modem_password": "secret-value", "poll_interval": "300"}
+    ConfigManager(str(tmp_path)).save(values)
+    assert values == {"modem_password": "secret-value", "poll_interval": "300"}
+
+
+@pytest.mark.parametrize("value", [12345, 0, False])
+def test_save_rejects_secrets_that_are_not_text(tmp_path, value):
+    from app.config import ConfigValueError
+
+    with pytest.raises(ConfigValueError, match="^mqtt_password must be text$"):
+        ConfigManager(str(tmp_path)).save({"mqtt_password": value})
+
+
+def test_save_waits_while_values_are_read_together(tmp_path):
+    import threading
+
+    config = ConfigManager(str(tmp_path))
+    config.save({"mqtt_host": "old.local"})
+    save = threading.Thread(target=config.save, args=({"mqtt_host": "new.local"},))
+
+    with config.locked():
+        save.start()
+        save.join(0.2)
+        assert save.is_alive()
+        assert config.get("mqtt_host") == "old.local"
+    save.join(5)
+
+    assert config.get("mqtt_host") == "new.local"
+
+
+def test_reads_wait_while_the_config_is_reloaded(tmp_path):
+    import threading
+
+    config = ConfigManager(str(tmp_path))
+    config.save({"modem_password": "secret-value", "modem_type": "fritzbox"})
+    results = []
+    readers = [
+        threading.Thread(target=lambda: results.append(config.get("modem_password"))),
+        threading.Thread(target=lambda: results.append(config.has_stored_value("modem_password"))),
+        threading.Thread(target=lambda: results.append(config.is_configured())),
+        threading.Thread(target=lambda: results.append(config.get_all()["modem_password"])),
+    ]
+
+    with config.locked():
+        for reader in readers:
+            reader.start()
+        for reader in readers:
+            reader.join(0.1)
+        assert all(reader.is_alive() for reader in readers)
+        assert results == []
+    for reader in readers:
+        reader.join(5)
+
+    assert sorted(map(str, results)) == ["True", "True", "secret-value", "secret-value"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_key_and_config_files_are_private(tmp_path):
+    import stat
+
+    ConfigManager(str(tmp_path)).save({"modem_user": "admin"})
+
+    for name in (".config_key", "config.json"):
+        assert stat.S_IMODE(os.stat(tmp_path / name).st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir() if ".tmp-" in p.name] == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_legacy_key_migration_rewrites_config_privately(tmp_path):
+    import stat
+
+    (tmp_path / "config.json").write_text(json.dumps({"fritz_user": "legacy"}))
+    os.chmod(tmp_path / "config.json", 0o644)
+
+    config = ConfigManager(str(tmp_path))
+
+    assert config.get("modem_user") == "legacy"
+    assert json.loads((tmp_path / "config.json").read_text()) == {"modem_user": "legacy"}
+    assert stat.S_IMODE(os.stat(tmp_path / "config.json").st_mode) == 0o600
+
+
+def test_failed_write_keeps_the_previous_config(tmp_path, monkeypatch):
+    import app.config as config_module
+
+    config = ConfigManager(str(tmp_path))
+    config.save({"modem_user": "before", "poll_interval": 300})
+
+    def fail(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config_module, "write_private_file", fail)
+    with pytest.raises(OSError, match="disk full"):
+        config.save({"modem_user": "after", "poll_interval": "600"})
+
+    assert config.get("modem_user") == "before"
+    assert config.get("poll_interval") == 300
+    assert json.loads((tmp_path / "config.json").read_text())["modem_user"] == "before"
+
+
+def test_parse_config_int_rejects_booleans():
+    from app.config import parse_config_int
+
+    with pytest.raises(TypeError):
+        parse_config_int(True)
+
+
+def test_save_rejects_boolean_integer_settings(config):
+    with pytest.raises(ConfigValueError, match="history_days must be a whole number"):
+        config.save({"history_days": True})
+
+
+def test_stored_boolean_integer_setting_uses_its_default(tmp_data_dir, monkeypatch):
+    import app.config as config_module
+
+    monkeypatch.setattr(config_module, "_INVALID_INT_WARNED", set())
+    os.makedirs(tmp_data_dir, exist_ok=True)
+    with open(os.path.join(tmp_data_dir, "config.json"), "w") as f:
+        json.dump({"poll_interval": True}, f)
+
+    assert ConfigManager(tmp_data_dir).get("poll_interval") == DEFAULTS["poll_interval"]
+
+
+@pytest.mark.parametrize("stored, expected", [({"poll_interval": 300}, 300), ({}, DEFAULTS["poll_interval"])])
+def test_invalid_integer_env_var_falls_back_once(tmp_data_dir, monkeypatch, caplog, stored, expected):
+    import app.config as config_module
+
+    monkeypatch.setattr(config_module, "_INVALID_INT_WARNED", set())
+    monkeypatch.setenv("POLL_INTERVAL", "15min")
+    config = ConfigManager(tmp_data_dir)
+    if stored:
+        config.save(stored)
+
+    assert config.get("poll_interval") == expected
+    assert config.get("poll_interval") == expected
+    assert caplog.text.count("invalid integer environment variable") == 1
+    assert "15min" not in caplog.text

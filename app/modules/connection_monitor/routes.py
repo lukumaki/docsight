@@ -8,18 +8,25 @@ import math
 import os
 import re
 import time
+from collections.abc import Iterable
+from dataclasses import asdict
 from datetime import datetime, timezone
+from itertools import chain, islice
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, jsonify, request, Response
 
-from app.tz import local_date_to_utc_range, local_today, to_local_display, _parse_utc
+from app.tz import epoch_to_utc, local_today, to_local_display, valid_date
 from app.web_auth import require_auth
 from app.runtime import current_runtime
 
-from .collector import configured_probe_interval_ms
+from .collector import configured_probe_interval_ms, recorded_hop_target
+from . import hop_session
+from .hop_session import HopsUnavailable
 from .probe import ProbeEngine
-from .storage import ConnectionMonitorStorage
+from .storage import (
+    AGG_300S_MAX_AGE, AGG_60S_MAX_AGE, RAW_MAX_AGE, ConnectionMonitorStorage, p95_index, pinned_day_range,
+)
 from .traceroute_probe import TracerouteProbe
 
 logger = logging.getLogger(__name__)
@@ -37,39 +44,24 @@ def _no_cache_api(response):
 
 def _get_cm_storage():
     """Get ConnectionMonitorStorage. Uses DATA_DIR like collector."""
-    config_manager = current_runtime().config_manager
-    data_dir = config_manager.data_dir if config_manager else os.environ.get("DATA_DIR", "/data")
-    db_path = os.path.join(data_dir, "connection_monitor.db")
+    db_path = os.path.join(current_runtime().config_manager.data_dir, "connection_monitor.db")
     return current_runtime().derived_storage.get(
-        f"connection_monitor:{db_path}", lambda: ConnectionMonitorStorage(db_path)
+        (ConnectionMonitorStorage, db_path), lambda: ConnectionMonitorStorage(db_path)
     )
 
 
 def _get_probe_engine():
     """Get ProbeEngine for capability info using configured method."""
-    cfg = current_runtime().config_manager
-    method = cfg.get("connection_monitor_probe_method", "auto") if cfg else "auto"
-    return ProbeEngine(method=method)
+    method = current_runtime().config_manager.get("connection_monitor_probe_method", "auto")
+    return current_runtime().derived_storage.get((ProbeEngine, method), lambda: ProbeEngine(method=method))
 
 
 def _get_traceroute_probe():
-    return current_runtime().derived_storage.get(
-        "connection_monitor_traceroute_probe", TracerouteProbe
-    )
+    return current_runtime().derived_storage.get(hop_session.PROBE_KEY, TracerouteProbe)
 
 
-def _epoch_to_iso(ts):
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _hop_to_dict(hop):
-    return {
-        "hop_index": hop.hop_index,
-        "hop_ip": hop.hop_ip,
-        "hop_host": hop.hop_host,
-        "latency_ms": hop.latency_ms,
-        "probes_responded": hop.probes_responded,
-    }
+def _get_hop_session():
+    return hop_session.shared(current_runtime())
 
 
 # --- Targets ---
@@ -81,13 +73,58 @@ def api_get_targets():
     return jsonify(storage.get_targets())
 
 
+def _invalid_port(data):
+    port = data.get("tcp_port", 443)
+    return type(port) is not int or not 1 <= port <= 65535
+
+
+_PORT_ERROR = {"error": "tcp_port must be a whole number from 1 to 65535"}
+
+
+def _target_error(data):
+    """Return why the label or host is invalid, or None.
+
+    The host is handed to the setuid helpers as an argument, so it must not look like an option.
+    """
+    label = data.get("label")
+    if "label" in data and not (isinstance(label, str) and label.strip() and label.isprintable()):
+        return "label must be a non-empty string"
+    host = data.get("host", "")
+    if not isinstance(host, str):
+        return "host must be a string"
+    host = host.strip()
+    if host and (
+        host.startswith("-") or len(host) > 253 or any(c.isspace() or not c.isprintable() for c in host)
+    ):
+        return "invalid host"
+    return None
+
+
+def _time_range():
+    """Return the start and end query arguments, or None when either is not a finite number."""
+    start = request.args.get("start", type=float)
+    end = request.args.get("end", type=float)
+    if any(value is not None and not math.isfinite(value) for value in (start, end)):
+        return None
+    return start, end
+
+
+_RANGE_ERROR = {"error": "start and end must be finite numbers"}
+_MAX_SAMPLES = 50000
+
+
 @bp.route("/api/connection-monitor/targets", methods=["POST"])
 @require_auth
 def api_create_target():
     storage = _get_cm_storage()
-    data = request.get_json()
-    if not data or not data.get("label"):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data.get("label"):
         return jsonify({"error": "label required"}), 400
+    error = _target_error(data)
+    if error:
+        return jsonify({"error": error}), 400
+    if _invalid_port(data):
+        return jsonify(_PORT_ERROR), 400
     host = data.get("host", "").strip()
     tid = storage.create_target(
         label=data["label"],
@@ -104,13 +141,19 @@ def api_create_target():
 @require_auth
 def api_update_target(target_id):
     storage = _get_cm_storage()
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
         return jsonify({"error": "No data provided"}), 400
-    # Auto-enable target when a non-empty host is provided
-    host = data.get("host")
-    if host is not None and host.strip() and "enabled" not in data:
-        data["enabled"] = True
+    error = _target_error(data)
+    if error:
+        return jsonify({"error": error}), 400
+    if _invalid_port(data):
+        return jsonify(_PORT_ERROR), 400
+    if "host" in data:
+        data["host"] = data["host"].strip()
+        # Auto-enable target when a non-empty host is provided
+        if data["host"] and "enabled" not in data:
+            data["enabled"] = True
     storage.update_target(target_id, **data)
     return jsonify({"ok": True})
 
@@ -120,22 +163,14 @@ def api_update_target(target_id):
 def api_delete_target(target_id):
     storage = _get_cm_storage()
     storage.delete_target(target_id)
+    _get_hop_session().stop(target_id)
     return jsonify({"ok": True})
 
 
 # --- Pinned Days ---
 
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
 def _get_tz():
     return get_tz_name(current_runtime().config_manager)
-
-
-def _date_to_epoch_range(date_str, tz_name):
-    """Convert YYYY-MM-DD to (start_epoch, end_epoch) in the configured timezone."""
-    start_utc, end_utc = local_date_to_utc_range(date_str, tz_name)
-    return (_parse_utc(start_utc).timestamp(), _parse_utc(end_utc).timestamp())
 
 
 @bp.route("/api/connection-monitor/pinned-days", methods=["GET"])
@@ -143,41 +178,35 @@ def _date_to_epoch_range(date_str, tz_name):
 def api_get_pinned_days():
     storage = _get_cm_storage()
     tz = _get_tz()
-    days = storage.get_pinned_days()
-    for day in days:
-        start, end = _date_to_epoch_range(day["date"], tz)
-        day["utc_start"] = start
-        day["utc_end"] = end
+    days = []
+    for day in storage.get_pinned_days():
+        bounds = pinned_day_range(day["date"], tz)
+        if bounds:  # an unusable legacy row is left out
+            days.append({**day, "utc_start": bounds[0], "utc_end": bounds[1] - 1})
     return jsonify(days)
 
 
 @bp.route("/api/connection-monitor/pinned-days", methods=["POST"])
-@require_auth
+@require_auth(token_writes=True)
 def api_pin_day():
     storage = _get_cm_storage()
-    data = request.get_json()
-    if not data:
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
         return jsonify({"error": "date required"}), 400
 
     date_str = data.get("date")
-    if not date_str:
+    if date_str in (None, ""):
         # Derive date from timestamp using server timezone
         ts = data.get("timestamp")
         if ts is None:
             return jsonify({"error": "date or timestamp required"}), 400
         try:
-            ts = float(ts)
-        except (ValueError, TypeError):
+            date_str = to_local_display(epoch_to_utc(ts), _get_tz() or "UTC", fmt="%Y-%m-%d")
+        except (ValueError, TypeError, OverflowError, OSError):
             return jsonify({"error": "invalid timestamp"}), 400
-        tz = _get_tz()
-        utc_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        date_str = to_local_display(utc_str, tz, fmt="%Y-%m-%d")
 
-    if not _DATE_RE.match(date_str):
-        return jsonify({"error": "invalid date format, expected YYYY-MM-DD"}), 400
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-    except ValueError:
+    if (not isinstance(date_str, str) or not valid_date(date_str) or date_str < "1970-01-01"
+            or pinned_day_range(date_str, _get_tz()) is None):
         return jsonify({"error": "invalid date"}), 400
     today = local_today(_get_tz())
     if date_str > today:
@@ -205,33 +234,65 @@ _RESOLUTION_MAP = {
     "1hr": 3600,
 }
 
-_RAW_MAX_AGE = 7 * 86400
-_AGG_60S_MAX_AGE = 30 * 86400
-_AGG_300S_MAX_AGE = 90 * 86400
+
+def _finalize_bucket(bucket: dict, bucket_seconds: int) -> dict:
+    p95_values = bucket["p95_values"]
+    p95_values.sort()
+    return {
+        "timestamp": bucket["timestamp"],
+        "bucket_seconds": bucket_seconds,
+        "latency_ms": bucket["latency_sum"] / bucket["latency_count"] if bucket["latency_count"] else None,
+        "min_latency_ms": bucket["min_latency_ms"],
+        "max_latency_ms": bucket["max_latency_ms"],
+        "p95_latency_ms": p95_values[p95_index(len(p95_values))] if p95_values else None,
+        "packet_loss_pct": round(bucket["loss_weight"] / bucket["sample_count"], 2) if bucket["sample_count"] else 0.0,
+        "sample_count": bucket["sample_count"],
+    }
 
 
-def _compress_samples(samples: list[dict], start: float | None, end: float | None, max_points: int | None) -> list[dict]:
-    """Downsample chart samples to keep browser payloads bounded."""
-    if not max_points or max_points <= 0 or len(samples) <= max_points:
-        return samples
+def _compress_samples(samples: Iterable[dict], start: float | None, end: float | None, max_points: int | None) -> list[dict]:
+    """Downsample time-ordered chart samples to keep browser payloads bounded."""
+    if not max_points or max_points <= 0:
+        return list(samples)
 
-    range_start = start if start is not None else samples[0]["timestamp"]
-    range_end = end if end is not None else samples[-1]["timestamp"]
+    stream = iter(samples)
+    if start is None or end is None:
+        materialized = list(stream)
+        if len(materialized) <= max_points:
+            return materialized
+        range_start = start if start is not None else materialized[0]["timestamp"]
+        range_end = end if end is not None else materialized[-1]["timestamp"]
+        stream = iter(materialized)
+    else:
+        # Buffer at most max_points + 1 samples so sparse ranges stay uncompressed without materialising large streams.
+        head = list(islice(stream, max_points + 1))
+        if len(head) <= max_points:
+            return head
+        range_start, range_end = start, end
+        stream = chain(head, stream)
+
     bucket_seconds = max(1, math.ceil(max(range_end - range_start, 1) / max_points))
-    buckets: dict[int, dict] = {}
+    compressed: list[dict] = []
+    current_idx: int | None = None
+    bucket: dict | None = None
 
-    for sample in samples:
+    for sample in stream:
         bucket_idx = int((sample["timestamp"] - range_start) // bucket_seconds)
-        bucket = buckets.setdefault(bucket_idx, {
-            "timestamp": range_start + bucket_idx * bucket_seconds,
-            "sample_count": 0,
-            "loss_weight": 0.0,
-            "latency_sum": 0.0,
-            "latency_count": 0,
-            "min_latency_ms": None,
-            "max_latency_ms": None,
-            "p95_values": [],
-        })
+        if bucket_idx != current_idx:
+            # Flush finished buckets as we stream so only one bucket's p95 list stays in memory.
+            if bucket is not None:
+                compressed.append(_finalize_bucket(bucket, bucket_seconds))
+            current_idx = bucket_idx
+            bucket = {
+                "timestamp": range_start + bucket_idx * bucket_seconds,
+                "sample_count": 0,
+                "loss_weight": 0.0,
+                "latency_sum": 0.0,
+                "latency_count": 0,
+                "min_latency_ms": None,
+                "max_latency_ms": None,
+                "p95_values": [],
+            }
 
         sample_count = sample.get("sample_count") or 1
         loss_pct = sample.get("packet_loss_pct")
@@ -269,29 +330,8 @@ def _compress_samples(samples: list[dict], start: float | None, end: float | Non
         if p95_latency is not None:
             bucket["p95_values"].append(p95_latency)
 
-    compressed = []
-    for bucket in [buckets[idx] for idx in sorted(buckets)]:
-        latency_count = bucket["latency_count"]
-        avg_latency = None
-        if latency_count > 0:
-            avg_latency = bucket["latency_sum"] / latency_count
-
-        p95_latency = None
-        if bucket["p95_values"]:
-            bucket["p95_values"].sort()
-            p95_latency = bucket["p95_values"][math.floor(len(bucket["p95_values"]) * 0.95)]
-
-        compressed.append({
-            "timestamp": bucket["timestamp"],
-            "bucket_seconds": bucket_seconds,
-            "latency_ms": avg_latency,
-            "min_latency_ms": bucket["min_latency_ms"],
-            "max_latency_ms": bucket["max_latency_ms"],
-            "p95_latency_ms": p95_latency,
-            "packet_loss_pct": round(bucket["loss_weight"] / bucket["sample_count"], 2) if bucket["sample_count"] else 0.0,
-            "sample_count": bucket["sample_count"],
-        })
-
+    if bucket is not None:
+        compressed.append(_finalize_bucket(bucket, bucket_seconds))
     return compressed
 
 
@@ -300,27 +340,29 @@ def _exclusive_upper_bound(value: float) -> float:
     return math.nextafter(value, float("-inf"))
 
 
-def _append_raw_samples(samples: list[dict], raw_rows: list[dict]) -> int:
-    count = 0
-    for s in raw_rows:
-        samples.append({
-            "timestamp": s["timestamp"],
+def _iter_raw_samples(raw_rows, tiers_used: list[str]):
+    seen = False
+    for ts, latency_ms, timeout in raw_rows:
+        if not seen:
+            tiers_used.insert(0, "raw")
+            seen = True
+        yield {
+            "timestamp": ts,
             "bucket_seconds": None,
-            "latency_ms": s["latency_ms"],
+            "latency_ms": latency_ms,
             "min_latency_ms": None,
             "max_latency_ms": None,
             "p95_latency_ms": None,
-            "packet_loss_pct": 100.0 if s["timeout"] else 0.0,
+            "packet_loss_pct": 100.0 if timeout else 0.0,
             "sample_count": 1,
-        })
-        count += 1
-    return count
+        }
 
 
-def _append_aggregated_samples(samples: list[dict], agg_rows: list[dict]) -> int:
-    count = 0
+def _iter_aggregated_samples(agg_rows: list[dict], tier_name: str, tiers_used: list[str]):
+    if agg_rows:
+        tiers_used.insert(0, tier_name)
     for a in agg_rows:
-        samples.append({
+        yield {
             "timestamp": a["bucket_start"],
             "bucket_seconds": a["bucket_seconds"],
             "latency_ms": a["avg_latency_ms"],
@@ -329,34 +371,37 @@ def _append_aggregated_samples(samples: list[dict], agg_rows: list[dict]) -> int
             "p95_latency_ms": a["p95_latency_ms"],
             "packet_loss_pct": a["packet_loss_pct"],
             "sample_count": a["sample_count"],
-        })
-        count += 1
-    return count
+        }
+
 
 @bp.route("/api/connection-monitor/samples/<int:target_id>")
 @require_auth
 def api_get_samples(target_id):
     storage = _get_cm_storage()
-    start = request.args.get("start", type=float)
-    end = request.args.get("end", type=float)
+    bounds = _time_range()
+    if bounds is None:
+        return jsonify(_RANGE_ERROR), 400
+    start, end = bounds
+    # The charts send limit=0 for "all samples"; it is served as the cap instead of the whole table.
     limit = request.args.get("limit", 10000, type=int)
+    limit = _MAX_SAMPLES if limit <= 0 else min(limit, _MAX_SAMPLES)
     resolution = request.args.get("resolution", "auto")
     max_points = request.args.get("max_points", type=int)
     has_explicit_range = start is not None and end is not None
 
     time_range = (end - start) if has_explicit_range else 0
 
-    # Determine resolution. Raw samples are kept for _RAW_MAX_AGE, so a short
+    # Determine resolution. Raw samples are kept for RAW_MAX_AGE, so a short
     # window further back blends in the aggregated tiers like a long one.
     if resolution == "auto":
-        raw_kept = has_explicit_range and start >= time.time() - _RAW_MAX_AGE
+        raw_kept = has_explicit_range and start >= time.time() - RAW_MAX_AGE
         if not has_explicit_range or (time_range <= 86400 and raw_kept):
             res_name, bucket_seconds, blended = "raw", None, False
-        elif time_range <= _RAW_MAX_AGE:
+        elif time_range <= RAW_MAX_AGE:
             res_name, bucket_seconds, blended = "raw", None, True
-        elif time_range <= _AGG_60S_MAX_AGE:
+        elif time_range <= AGG_60S_MAX_AGE:
             res_name, bucket_seconds, blended = "1min", 60, True
-        elif time_range <= _AGG_300S_MAX_AGE:
+        elif time_range <= AGG_300S_MAX_AGE:
             res_name, bucket_seconds, blended = "5min", 300, True
         else:
             res_name, bucket_seconds, blended = "1hr", 3600, True
@@ -365,60 +410,46 @@ def api_get_samples(target_id):
         res_name = resolution
         blended = False
 
-    samples = []
+    # Uncap raw streaming when compressing so max_points covers the full range up to end.
+    raw_limit = 0 if max_points and max_points > 0 else limit
     tiers_used: list[str] = []
 
-    if resolution != "auto" or not has_explicit_range:
-        if bucket_seconds is None:
-            raw = storage.get_samples(target_id, start=start, end=end, limit=limit)
-            if _append_raw_samples(samples, raw):
-                tiers_used.append("raw")
-        else:
-            agg = storage.get_aggregated_samples(
-                target_id, bucket_seconds=bucket_seconds, start=start, end=end,
-            )
-            if _append_aggregated_samples(samples, agg):
-                tiers_used.append(res_name)
-    else:
+    def _stream_samples():
+        if resolution != "auto" or not has_explicit_range:
+            if bucket_seconds is None:
+                yield from _iter_raw_samples(
+                    storage.iter_samples(target_id, start=start, end=end, limit=raw_limit), tiers_used,
+                )
+            else:
+                agg = storage.get_aggregated_samples(
+                    target_id, bucket_seconds=bucket_seconds, start=start, end=end,
+                )
+                yield from _iter_aggregated_samples(agg, res_name, tiers_used)
+            return
+
         now_ts = time.time()
-        range_start = start if start is not None else float("-inf")
-        range_end = end if end is not None else now_ts
+        if start > end:
+            return
 
-        if range_start <= range_end:
-            raw_start = max(range_start, now_ts - _RAW_MAX_AGE)
-            if raw_start <= range_end:
-                raw = storage.get_samples(target_id, start=raw_start, end=end, limit=limit)
-                if _append_raw_samples(samples, raw):
-                    tiers_used.append("raw")
-
-            agg_60_start = max(range_start, now_ts - _AGG_60S_MAX_AGE)
-            agg_60_end = _exclusive_upper_bound(min(range_end, now_ts - _RAW_MAX_AGE))
-            if agg_60_start <= agg_60_end:
-                agg_60 = storage.get_aggregated_samples(
-                    target_id, bucket_seconds=60, start=agg_60_start, end=agg_60_end,
+        # Yield oldest-to-newest so the stream stays sorted; insert(0) keeps tiers_used in raw-first order.
+        for tier_name, tier_seconds, tier_start, tier_end in (
+            ("1hr", 3600, start, _exclusive_upper_bound(min(end, now_ts - AGG_300S_MAX_AGE))),
+            ("5min", 300, max(start, now_ts - AGG_300S_MAX_AGE), _exclusive_upper_bound(min(end, now_ts - AGG_60S_MAX_AGE))),
+            ("1min", 60, max(start, now_ts - AGG_60S_MAX_AGE), _exclusive_upper_bound(min(end, now_ts - RAW_MAX_AGE))),
+        ):
+            if (tier_seconds != 3600 or time_range > AGG_300S_MAX_AGE) and tier_start <= tier_end:
+                agg = storage.get_aggregated_samples(
+                    target_id, bucket_seconds=tier_seconds, start=tier_start, end=tier_end,
                 )
-                if _append_aggregated_samples(samples, agg_60):
-                    tiers_used.append("1min")
+                yield from _iter_aggregated_samples(agg, tier_name, tiers_used)
 
-            agg_300_start = max(range_start, now_ts - _AGG_300S_MAX_AGE)
-            agg_300_end = _exclusive_upper_bound(min(range_end, now_ts - _AGG_60S_MAX_AGE))
-            if agg_300_start <= agg_300_end:
-                agg_300 = storage.get_aggregated_samples(
-                    target_id, bucket_seconds=300, start=agg_300_start, end=agg_300_end,
-                )
-                if _append_aggregated_samples(samples, agg_300):
-                    tiers_used.append("5min")
+        raw_start = max(start, now_ts - RAW_MAX_AGE)
+        if raw_start <= end:
+            yield from _iter_raw_samples(
+                storage.iter_samples(target_id, start=raw_start, end=end, limit=raw_limit), tiers_used,
+            )
 
-            agg_3600_end = _exclusive_upper_bound(min(range_end, now_ts - _AGG_300S_MAX_AGE))
-            if time_range > _AGG_300S_MAX_AGE and range_start <= agg_3600_end:
-                agg_3600 = storage.get_aggregated_samples(
-                    target_id, bucket_seconds=3600, start=range_start, end=agg_3600_end,
-                )
-                if _append_aggregated_samples(samples, agg_3600):
-                    tiers_used.append("1hr")
-
-    samples.sort(key=lambda s: s["timestamp"])
-    samples = _compress_samples(samples, start=start, end=end, max_points=max_points)
+    samples = _compress_samples(_stream_samples(), start=start, end=end, max_points=max_points)
 
     return jsonify({
         "meta": {
@@ -438,8 +469,10 @@ def api_get_samples(target_id):
 @require_auth
 def api_get_range_stats():
     storage = _get_cm_storage()
-    start = request.args.get("start", type=float)
-    end = request.args.get("end", type=float)
+    bounds = _time_range()
+    if bounds is None:
+        return jsonify(_RANGE_ERROR), 400
+    start, end = bounds
     targets = storage.get_targets()
     stats = {}
     for t in targets:
@@ -459,12 +492,12 @@ def api_get_summary():
     cfg = current_runtime().config_manager
     # Demo data is seeded history without a running collector, so its summary
     # window ends at the newest stored sample instead of now.
-    demo = cfg is not None and cfg.is_demo_mode() is True
-    if cfg is not None and not demo and not cfg.get("connection_monitor_enabled", False):
+    demo = cfg.is_demo_mode() is True
+    if not demo and not cfg.get("connection_monitor_enabled", False):
         return jsonify({})
 
     # Cover at least three probes so slow intervals still produce a summary.
-    interval_s = (configured_probe_interval_ms(cfg) if cfg is not None else 5000) / 1000
+    interval_s = configured_probe_interval_ms(cfg) / 1000
     window_seconds = max(60, math.ceil(3 * interval_s))
     storage = _get_cm_storage()
     targets = storage.get_targets()
@@ -487,11 +520,12 @@ def api_get_summary():
 @require_auth
 def api_get_outages(target_id):
     storage = _get_cm_storage()
-    start = request.args.get("start", type=float)
-    end = request.args.get("end", type=float)
-    cfg = current_runtime().config_manager
-    default_threshold = int(cfg.get("connection_monitor_outage_threshold", 5)) if cfg else 5
-    threshold = request.args.get("threshold", default_threshold, type=int)
+    bounds = _time_range()
+    if bounds is None:
+        return jsonify(_RANGE_ERROR), 400
+    start, end = bounds
+    default_threshold = int(current_runtime().config_manager.get("connection_monitor_outage_threshold", 5))
+    threshold = max(1, request.args.get("threshold", default_threshold, type=int))
     outages = storage.get_outages(target_id, threshold=threshold, start=start, end=end)
     return jsonify(outages)
 
@@ -499,13 +533,8 @@ def api_get_outages(target_id):
 # --- Export ---
 
 
-def _csv_export_label(target: dict | None, target_id: int) -> str:
-    """Return the legacy CSV export label for backward-compatible filenames."""
-    return target["label"].replace(" ", "_") if target else str(target_id)
-
-
 def _safe_export_label(target: dict | None, target_id: int) -> str:
-    """Return a filesystem-friendly target label for new export filenames."""
+    """Return a filesystem-friendly target label for export filenames."""
     raw_label = target["label"] if target else str(target_id)
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_label).strip("_") or str(target_id)
 
@@ -576,7 +605,7 @@ def _export_pinglog(storage: ConnectionMonitorStorage, target_id: int, target: d
     return Response(
         "\n".join(lines) + "\n",
         mimetype="text/plain",
-        headers={"Content-Disposition": f"attachment; filename=connection_monitor_{label}_raw_ping.log"},
+        headers={"Content-Disposition": f'attachment; filename="connection_monitor_{label}_raw_ping.log"'},
     )
 
 
@@ -584,13 +613,15 @@ def _export_pinglog(storage: ConnectionMonitorStorage, target_id: int, target: d
 @require_auth
 def api_export_csv(target_id):
     storage = _get_cm_storage()
-    start = request.args.get("start", type=float)
-    end = request.args.get("end", type=float)
+    bounds = _time_range()
+    if bounds is None:
+        return jsonify(_RANGE_ERROR), 400
+    start, end = bounds
     resolution = request.args.get("resolution", "raw")
     export_format = request.args.get("format", "csv")
 
     target = storage.get_target(target_id)
-    label = _csv_export_label(target, target_id)
+    label = _safe_export_label(target, target_id)
 
     if export_format == "pinglog":
         return _export_pinglog(storage, target_id, target, start, end)
@@ -625,7 +656,7 @@ def api_export_csv(target_id):
     return Response(
         output.getvalue(),
         mimetype="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=connection_monitor_{label}.csv"},
+        headers={"Content-Disposition": f'attachment; filename="connection_monitor_{label}.csv"'},
     )
 
 
@@ -650,42 +681,92 @@ def api_run_traceroute(target_id):
 
     probe = _get_traceroute_probe()
     result = probe.run(target["host"])
+    hops = [asdict(h) for h in result.hops]
 
     trace_id = storage.save_trace(
         target_id=target_id,
         timestamp=time.time(),
         trigger_reason="manual",
-        hops=[{
-            "hop_index": h.hop_index, "hop_ip": h.hop_ip,
-            "hop_host": h.hop_host, "latency_ms": h.latency_ms,
-            "probes_responded": h.probes_responded,
-        } for h in result.hops],
+        hops=hops,
         route_fingerprint=result.route_fingerprint,
         reached_target=result.reached_target,
     )
 
     return jsonify({
         "trace_id": trace_id,
-        "timestamp": _epoch_to_iso(time.time()),
+        "timestamp": epoch_to_utc(time.time()),
         "trigger_reason": "manual",
         "reached_target": result.reached_target,
         "hop_count": len(result.hops),
         "route_fingerprint": result.route_fingerprint,
-        "hops": [_hop_to_dict(h) for h in result.hops],
+        "hops": hops,
     })
+
+
+# --- Live hops (expert mode) ---
+
+@bp.route("/api/connection-monitor/hops/<int:target_id>", methods=["POST"])
+@require_auth
+def api_hops(target_id):
+    """Keep the live hop measurement of this target running and return its per-hop summary.
+
+    ?restart=1 starts an ended measurement again."""
+    target = _get_cm_storage().get_target(target_id)
+    if not target:
+        return jsonify({"error": "Target not found"}), 404
+    if not target["host"].strip():
+        return jsonify({"error": "Target has no host"}), 400
+    try:
+        summary = _get_hop_session().poll(target_id, target["host"], restart=request.args.get("restart") == "1")
+    except HopsUnavailable:
+        return jsonify({"error": "unavailable"}), 409
+    summary["started"] = epoch_to_utc(summary["started"])
+    return jsonify(summary)
+
+
+@bp.route("/api/connection-monitor/hops/<int:target_id>", methods=["GET"])
+@require_auth
+def api_hop_history(target_id):
+    """Recorded per-hop summary of this target for [start, end), in the shape of the live one."""
+    start = request.args.get("start", type=float)
+    end = request.args.get("end", type=float)
+    if start is None or end is None or not (math.isfinite(start) and math.isfinite(end)) or end <= start:
+        return jsonify({"error": "start and end are required"}), 400
+    storage = _get_cm_storage()
+    if not storage.get_target(target_id):
+        return jsonify({"error": "Target not found"}), 404
+    hops, resolution = storage.hop_period(target_id, start, end)
+    recording = recorded_hop_target(current_runtime().config_manager) == target_id
+    return jsonify({
+        "target_id": target_id,
+        "recording": recording,
+        # A chosen target cannot be recorded without the helper.
+        "available": not recording or _get_hop_session().available(),
+        "resolution": resolution,
+        "hops": hops,
+    })
+
+
+@bp.route("/api/connection-monitor/hops/<int:target_id>", methods=["DELETE"])
+@require_auth
+def api_stop_hops(target_id):
+    _get_hop_session().stop(target_id)
+    return "", 204
 
 
 @bp.route("/api/connection-monitor/traces/<int:target_id>")
 @require_auth
 def api_get_traces(target_id):
     storage = _get_cm_storage()
-    start = request.args.get("start", type=float)
-    end = request.args.get("end", type=float)
+    bounds = _time_range()
+    if bounds is None:
+        return jsonify(_RANGE_ERROR), 400
+    start, end = bounds
     limit = request.args.get("limit", 100, type=int)
     limit = max(1, min(limit, 1000))
     traces = storage.get_traces(target_id, start=start, end=end, limit=limit)
     for t in traces:
-        t["timestamp"] = _epoch_to_iso(t["timestamp"])
+        t["timestamp"] = epoch_to_utc(t["timestamp"])
     return jsonify(traces)
 
 
@@ -697,6 +778,6 @@ def api_get_trace_detail(trace_id):
     if not trace:
         return jsonify({"error": "Trace not found"}), 404
     hops = storage.get_trace_hops(trace_id)
-    trace["timestamp"] = _epoch_to_iso(trace["timestamp"])
+    trace["timestamp"] = epoch_to_utc(trace["timestamp"])
     trace["hops"] = hops
     return jsonify(trace)

@@ -9,26 +9,29 @@ from .runtime import current_runtime
 
 def get_lang():
     """Get language from query param or config."""
-    _config_manager = current_runtime().config_manager
     lang = request.args.get("lang")
     if lang and lang in LANGUAGES:
         return lang
-    if _config_manager:
-        return _config_manager.get("language", "en")
-    return "en"
+    return _stored_lang(current_runtime().config_manager)
 
 
-def get_setup_lang():
-    """Resolve and persist the language for the unconfigured setup route."""
+def _stored_lang(config_manager):
+    """The stored language, or the default when it is not text."""
+    lang = config_manager.get("language", DEFAULTS["language"])
+    return lang if isinstance(lang, str) and lang else DEFAULTS["language"]
+
+
+def get_setup_lang(*, persist=True):
+    """Resolve the browser's language for setup pages, storing it unless persist is False."""
     _config_manager = current_runtime().config_manager
     lang = request.args.get("lang")
     if lang in LANGUAGES:
-        if _config_manager:
+        if persist:
             _config_manager.save({"language": lang})
         return lang
 
-    if _config_manager and _config_manager.has_stored_value("language"):
-        return _config_manager.get("language", DEFAULTS["language"])
+    if _config_manager.has_stored_value("language"):
+        return _stored_lang(_config_manager)
 
     inferred = DEFAULTS["language"]
     for requested, quality in request.accept_languages:
@@ -43,6 +46,6 @@ def get_setup_lang():
             inferred = base
             break
 
-    if _config_manager:
+    if persist:
         _config_manager.save({"language": inferred})
     return inferred

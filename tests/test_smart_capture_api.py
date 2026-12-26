@@ -1,12 +1,27 @@
 """Tests for Smart Capture API endpoints and data enrichment."""
 
 import json
+import sqlite3
+from unittest.mock import patch
 import pytest
+from bs4 import BeautifulSoup
+from flask import current_app
 
 from app.config import ConfigManager
 from app.storage import SnapshotStorage
 from app.smart_capture.types import ExecutionStatus
 from app.runtime import current_runtime
+
+pytestmark = pytest.mark.usefixtures("route_app")
+
+
+def configured_client(data_dir, storage=None, **config):
+    """Point the current test app at a fresh configured modem and return its client."""
+    manager = ConfigManager(str(data_dir))
+    manager.save({"modem_password": "test", "modem_type": "fritzbox", **config})
+    current_runtime().config_manager = manager
+    current_runtime().storage = storage
+    return current_app.test_client()
 
 
 @pytest.fixture
@@ -16,12 +31,7 @@ def storage(tmp_path):
 
 @pytest.fixture
 def client(tmp_path, storage):
-    config_mgr = ConfigManager(str(tmp_path / "config"))
-    config_mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
-    current_runtime().config_manager = config_mgr
-    current_runtime().storage = storage
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    with configured_client(tmp_path / "config", storage) as c:
         yield c
 
 
@@ -57,6 +67,17 @@ class TestExecutionsAPI:
         assert len(data["executions"]) == 1
         assert data["executions"][0]["status"] == "pending"
 
+    @pytest.mark.parametrize(("query", "limit", "offset"), [
+        ("limit=0&offset=-3", 1, 0),
+        ("limit=-1", 1, 0),
+        ("limit=99999&offset=4", 500, 4),
+    ])
+    def test_clamps_paging(self, storage, client, monkeypatch, query, limit, offset):
+        calls = []
+        monkeypatch.setattr(storage, "get_executions", lambda **kwargs: calls.append(kwargs) or [])
+        assert client.get(f"/api/smart-capture/executions?{query}").status_code == 200
+        assert (calls[0]["limit"], calls[0]["offset"]) == (limit, offset)
+
 
 class TestSpeedtestAnnotation:
     def test_annotates_linked_results(self, storage):
@@ -81,6 +102,14 @@ class TestSpeedtestAnnotation:
         results = [{"id": 1, "timestamp": "2026-03-16T10:00:00Z"}]
         _annotate_smart_capture(results, storage.db_path)
         assert results[0]["smart_capture"] is False
+
+    def test_unreadable_executions_are_logged_and_leave_results_unmarked(self, storage, caplog):
+        from app.modules.speedtest.routes import _annotate_smart_capture
+        results = [{"id": 1, "timestamp": "2026-03-16T10:00:00Z"}]
+        with patch("app.modules.speedtest.routes.open_read", side_effect=sqlite3.OperationalError("database is locked")):
+            _annotate_smart_capture(results, storage.db_path)
+        assert results[0]["smart_capture"] is False
+        assert [r.getMessage() for r in caplog.records] == ["Smart Capture annotation failed (OperationalError)"]
 
 
 class TestCorrelationCaptureSource:
@@ -181,6 +210,6 @@ class TestSmartCaptureSettingsRender:
         assert 'value="8QAM"' in html
 
     def test_settings_contains_packet_loss_hint(self, client):
-        resp = client.get("/settings")
-        html = resp.data.decode()
-        assert 'Connection Monitor' in html
+        soup = BeautifulSoup(client.get("/settings").data.decode(), "html.parser")
+        hint = soup.select_one('div.sc-trigger-card[data-trigger="sc_trigger_packet_loss"] .form-hint')
+        assert hint is not None and "Connection Monitor" in hint.get_text()

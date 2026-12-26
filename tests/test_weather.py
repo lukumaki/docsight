@@ -2,10 +2,11 @@
 
 import sys
 import os
-import json
 
 import pytest
-from unittest.mock import MagicMock, patch
+import requests
+from datetime import date, datetime, timedelta, timezone
+from unittest.mock import DEFAULT, MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -14,6 +15,16 @@ from app.modules.weather.collector import WeatherCollector
 from app.modules.weather.storage import WeatherStorage
 from app.config import ConfigManager
 from app.runtime import current_runtime
+
+HISTORY = [
+    {"timestamp": "2025-12-01 00:00:00Z", "temperature": -2.0},
+    {"timestamp": "2025-12-01 01:00:00Z", "temperature": -1.5},
+]
+CURRENT = [{"timestamp": "2026-02-27 10:00:00Z", "temperature": 5.0}]
+
+
+def archive_down(client, *_):
+    return patch.object(client, "get_historical", side_effect=Exception("archive down"))
 
 
 # ── OpenMeteoClient Tests ──
@@ -106,12 +117,11 @@ class TestWeatherStorage:
         assert results[0]["temperature"] == 6.1
         assert results[1]["temperature"] == 5.3
 
-    def test_save_ignores_duplicates(self, tmp_path):
+    def test_save_replaces_duplicates(self, tmp_path):
         storage = WeatherStorage(str(tmp_path / "test.db"))
-        records = [{"timestamp": "2026-02-27 10:00:00Z", "temperature": 5.3}]
-        storage.save_weather_data(records)
-        storage.save_weather_data(records)  # duplicate
-        assert storage.get_weather_count() == 1
+        storage.save_weather_data([{"timestamp": "2026-02-27 10:00:00Z", "temperature": 5.3}])
+        storage.save_weather_data([{"timestamp": "2026-02-27 10:00:00Z", "temperature": 6.0}])
+        assert storage.get_weather_data() == [{"timestamp": "2026-02-27 10:00:00Z", "temperature": 6.0}]
 
     def test_get_weather_in_range(self, tmp_path):
         storage = WeatherStorage(str(tmp_path / "test.db"))
@@ -145,18 +155,10 @@ class TestWeatherStorage:
 
     def test_wal_mode_enabled(self, tmp_path):
         """WeatherStorage connections use WAL journal mode."""
-        import sqlite3
         storage = WeatherStorage(str(tmp_path / "test.db"))
-        with storage._connect() as conn:
+        with storage._write() as conn:
             mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert mode == "wal"
-
-    def test_busy_timeout_set(self, tmp_path):
-        """WeatherStorage connections have busy_timeout configured."""
-        storage = WeatherStorage(str(tmp_path / "test.db"))
-        with storage._connect() as conn:
-            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-        assert timeout == WeatherStorage.BUSY_TIMEOUT_MS
 
     def test_concurrent_write_no_lock_error(self, tmp_path, caplog):
         """Two WeatherStorage instances writing to the same DB should not raise lock errors."""
@@ -218,9 +220,7 @@ class TestWeatherCollector:
     def test_collect_success(self, mock_client_cls, tmp_path):
         collector, storage, web = self._make_collector(tmp_path)
         mock_client = MagicMock()
-        mock_client.get_current.return_value = [
-            {"timestamp": "2026-02-27 10:00:00Z", "temperature": 5.0},
-        ]
+        mock_client.get_current.return_value = CURRENT
         mock_client_cls.return_value = mock_client
 
         result = collector.collect()
@@ -228,37 +228,143 @@ class TestWeatherCollector:
         assert storage.get_weather_count() == 1
         web.update_state.assert_called_once()
 
+    @pytest.mark.parametrize("failing", [None, "get_current", "get_historical"])
     @patch("app.modules.weather.collector.OpenMeteoClient")
-    def test_collect_failure(self, mock_client_cls, tmp_path):
-        collector, storage, web = self._make_collector(tmp_path)
-        mock_client = MagicMock()
-        mock_client.get_current.side_effect = Exception("API error")
-        mock_client_cls.return_value = mock_client
+    def test_coordinates_are_neither_logged_nor_reported(self, mock_client_cls, tmp_path, caplog, failing):
+        import logging
 
-        # Mark backfill done so it doesn't interfere
-        collector._backfilled = True
-        result = collector.collect()
+        collector, _, _ = self._make_collector(tmp_path)
+        client = mock_client_cls.return_value
+        client.get_current.return_value = CURRENT
+        if failing:  # request errors name the URL, which carries the coordinates
+            getattr(client, failing).side_effect = requests.HTTPError(
+                "500 Server Error for url: https://api.open-meteo.com/v1/forecast?latitude=52.52&longitude=13.41")
+
+        with caplog.at_level(logging.DEBUG, logger="docsis.collector.weather"):
+            result = collector.collect()
+
+        mock_client_cls.assert_called_once_with("52.52", "13.41")
+        assert result.success is (failing != "get_current")
+        assert caplog.records
+        assert "52.52" not in caplog.text + str(result.error)
+        assert "13.41" not in caplog.text + str(result.error)
+
+    @pytest.mark.parametrize("target, published", [("get_current", False), ("save_weather_data", True)],
+                             ids=["forecast-error", "current-write-error"])
+    @patch("app.modules.weather.collector.OpenMeteoClient")
+    def test_collect_failure(self, mock_client_cls, tmp_path, target, published):
+        collector, storage, web = self._make_collector(tmp_path)
+        client = mock_client_cls.return_value
+        client.get_current.return_value = CURRENT
+
+        with patch.object(client if target == "get_current" else storage, target, side_effect=Exception("API error")):
+            result = collector.collect()
         assert not result.success
         assert "API error" in result.error
+        # The fresh reading is published before the write, so a failed write does not leave it stale.
+        assert web.update_state.call_count == published
+
+    @pytest.mark.parametrize("first_current, emptied", [
+        (CURRENT, False), (Exception("forecast down"), False), (CURRENT, True),
+    ], ids=["complete", "current-failed", "retention-emptied"])
+    @patch("app.modules.weather.collector.OpenMeteoClient")
+    def test_backfill_runs_only_while_pending(self, mock_client_cls, tmp_path, first_current, emptied):
+        collector, storage, _ = self._make_collector(tmp_path)
+        client = mock_client_cls.return_value
+        client.get_historical.return_value = HISTORY
+        client.get_current.side_effect = [first_current, CURRENT]
+
+        assert collector.collect().success is (first_current is CURRENT)
+        client.get_historical.assert_called_once()  # also when the forecast request failed
+        if emptied:  # retention cleanup removed every row
+            with storage._write() as conn:
+                conn.execute("DELETE FROM weather_data")
+        else:  # restart: the pending mark must be cleared
+            collector, storage, _ = self._make_collector(tmp_path)
+        assert collector.collect().success
+        assert client.get_historical.call_count == 1 + emptied
+        assert storage.get_weather_count() == len(HISTORY) + len(CURRENT)
+
+    @pytest.mark.parametrize("restart", [False, True], ids=["same-process", "restart"])
+    @pytest.mark.parametrize("failing, first_ok", [
+        (archive_down, True),
+        # Only the history write fails; the current write goes through.
+        (lambda _, storage: patch.object(storage, "save_weather_data", wraps=storage.save_weather_data,
+                                         side_effect=[Exception("disk I/O error"), DEFAULT]), True),
+        # The pending check fails before anything is written, which fails the poll.
+        (lambda *_: patch.object(WeatherStorage, "backfill_pending", side_effect=Exception("database is locked")),
+         False),
+    ], ids=["archive-error", "history-write-error", "marker-error"])
+    @patch("app.modules.weather.collector.OpenMeteoClient")
+    def test_failed_backfill_retried_on_next_poll(self, mock_client_cls, tmp_path, failing, first_ok, restart):
+        collector, storage, web = self._make_collector(tmp_path)
+        client = mock_client_cls.return_value
+        client.get_historical.return_value = HISTORY
+        client.get_current.return_value = CURRENT
+
+        with failing(client, storage):
+            assert collector.collect().success is first_ok
+        assert web.update_state.call_count == first_ok
+        assert storage.get_weather_count() == (len(CURRENT) if first_ok else 0)
+
+        if restart:
+            collector, storage, _ = self._make_collector(tmp_path)
+        assert collector.collect().success
+        start, end = client.get_historical.call_args.args
+        assert date.fromisoformat(end) - date.fromisoformat(start) == timedelta(days=90)
+        assert storage.get_weather_count() == len(HISTORY) + len(CURRENT)
 
     @patch("app.modules.weather.collector.OpenMeteoClient")
-    def test_backfill_on_first_run(self, mock_client_cls, tmp_path):
+    def test_current_value_replaces_earlier_value_on_overlap(self, mock_client_cls, tmp_path):
+        collector, storage, _ = self._make_collector(tmp_path)
+        client = mock_client_cls.return_value
+        client.get_historical.return_value = [{**CURRENT[0], "temperature": -1.0}]
+        client.get_current.return_value = CURRENT
+
+        assert collector.collect().success
+        assert storage.get_weather_data() == [CURRENT[0]]
+
+    @patch("app.modules.weather.collector.OpenMeteoClient")
+    def test_forecast_hours_are_neither_published_nor_stored(self, mock_client_cls, tmp_path):
         collector, storage, web = self._make_collector(tmp_path)
-        mock_client = MagicMock()
-        mock_client.get_current.return_value = [
-            {"timestamp": "2026-02-27 10:00:00Z", "temperature": 5.0},
-        ]
-        mock_client.get_historical.return_value = [
-            {"timestamp": "2025-12-01 00:00:00Z", "temperature": -2.0},
-            {"timestamp": "2025-12-01 01:00:00Z", "temperature": -1.5},
-        ]
-        mock_client_cls.return_value = mock_client
+        storage.save_weather_data(HISTORY)
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        fmt = "%Y-%m-%d %H:00:00Z"
+        past = {"timestamp": (now - timedelta(hours=1)).strftime(fmt), "temperature": 3.0}
+        current = {"timestamp": now.strftime(fmt), "temperature": 4.0}
+        forecast = {"timestamp": (now + timedelta(hours=2)).strftime(fmt), "temperature": 9.0}
+        mock_client_cls.return_value.get_current.return_value = [past, current, forecast]
 
         result = collector.collect()
+
         assert result.success
-        # Backfill + current = 3 records
-        assert storage.get_weather_count() == 3
-        assert collector._backfilled is True
+        assert result.data == current
+        web.update_state.assert_called_once_with(weather_latest=current)
+        assert forecast["timestamp"] not in {r["timestamp"] for r in storage.get_weather_data()}
+
+    @patch("app.modules.weather.collector.OpenMeteoClient")
+    def test_coordinate_change_closes_previous_session(self, mock_client_cls, tmp_path):
+        collector, _, _ = self._make_collector(tmp_path)
+        first, second = MagicMock(), MagicMock()
+        mock_client_cls.side_effect = [first, second]
+
+        collector._ensure_client()
+        collector._config_mgr.get.side_effect = lambda key, default=None: {
+            "weather_latitude": "48.14",
+            "weather_longitude": "11.58",
+        }.get(key, default)
+        collector._ensure_client()
+
+        first.session.close.assert_called_once()
+        assert collector._client is second
+
+    @patch("app.modules.weather.collector.OpenMeteoClient", side_effect=ValueError("could not convert: '52,52'"))
+    def test_invalid_coordinates_fail_collect_result(self, _mock_client_cls, tmp_path):
+        collector, _, _ = self._make_collector(tmp_path)
+
+        result = collector.collect()
+
+        assert (result.success, result.error) == (False, "ValueError")
 
     @patch("app.modules.weather.collector.OpenMeteoClient")
     def test_no_backfill_when_data_exists(self, mock_client_cls, tmp_path):
@@ -266,9 +372,7 @@ class TestWeatherCollector:
         # Pre-populate some data
         storage.save_weather_data([{"timestamp": "2026-02-26 10:00:00Z", "temperature": 4.0}])
         mock_client = MagicMock()
-        mock_client.get_current.return_value = [
-            {"timestamp": "2026-02-27 10:00:00Z", "temperature": 5.0},
-        ]
+        mock_client.get_current.return_value = CURRENT
         mock_client_cls.return_value = mock_client
 
         result = collector.collect()
@@ -306,9 +410,8 @@ class TestWeatherConfig:
 
 class TestWeatherAPI:
     @pytest.fixture
-    def weather_client(self, tmp_path):
+    def weather_client(self, tmp_path, route_app):
         # Reset module-local storage
-        from app.modules.weather import routes as weather_routes
 
         data_dir = str(tmp_path / "data_w")
         mgr = ConfigManager(data_dir)
@@ -319,8 +422,7 @@ class TestWeatherAPI:
         storage = SnapshotStorage(str(tmp_path / "weather.db"))
         current_runtime().storage = storage
 
-        app.config["TESTING"] = True
-        with app.test_client() as client:
+        with route_app.test_client() as client:
             yield client, WeatherStorage(str(tmp_path / "weather.db"))
 
         # Cleanup module-local storage
@@ -357,6 +459,16 @@ class TestWeatherAPI:
         data = resp.get_json()
         assert data["temperature"] == 7.5
 
+    @patch("app.modules.weather.collector.OpenMeteoClient")
+    def test_api_weather_current_during_archive_outage(self, mock_client_cls, weather_client):
+        client, _ = weather_client
+        runtime = current_runtime()
+        runtime.state.reset_modem()
+        mock_client_cls.return_value.get_current.return_value = CURRENT
+        with archive_down(mock_client_cls.return_value):
+            assert WeatherCollector(runtime.config_manager, runtime.storage, runtime).collect().success
+        assert client.get("/api/weather/current").get_json() == CURRENT[-1]
+
     def test_api_weather_range(self, weather_client):
         client, storage = weather_client
         storage.save_weather_data([
@@ -375,14 +487,12 @@ class TestWeatherAPI:
         resp = client.get("/api/weather/range")
         assert resp.status_code == 400
 
-    def test_api_weather_not_configured(self, tmp_path):
-        from app.modules.weather import routes as weather_routes
+    def test_api_weather_not_configured(self, tmp_path, route_app):
         mgr = ConfigManager(str(tmp_path / "data_nc"))
         mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
         current_runtime().config_manager = mgr
         current_runtime().storage = None
-        app.config["TESTING"] = True
-        with app.test_client() as client:
+        with route_app.test_client() as client:
             resp = client.get("/api/weather")
             assert resp.status_code == 200
             assert resp.get_json() == []

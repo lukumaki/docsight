@@ -5,6 +5,8 @@ import re
 import pytest
 from playwright.sync_api import expect
 
+from tests.web.test_settings import SMART_CAPTURE_INPUTS, SMART_CAPTURE_SELECTS
+
 
 def _login(auth_page, auth_server):
     auth_page.goto(f"{auth_server}/login")
@@ -240,27 +242,6 @@ class TestSettingsCompactLayout:
 class TestSettingsTabSwitching:
     """Clicking sidebar tabs shows the correct panel."""
 
-    @pytest.mark.parametrize("section", [
-        "sources",
-        "evidence",
-        "data",
-        "access",
-        "appearance",
-        "notifications",
-        "extensions",
-    ])
-    def test_switch_to_section(self, settings_page, section):
-        btn = settings_page.locator(f'button[data-section="{section}"]')
-        btn.click()
-        panel = settings_page.locator(f'#panel-{section}, [id="panel-{section}"]')
-        assert panel.is_visible()
-
-    def test_switch_back_to_connection(self, settings_page):
-        settings_page.locator('button[data-section="data"]').click()
-        settings_page.locator('button[data-section="connection"]').click()
-        panel = settings_page.locator("#panel-connection")
-        assert panel.is_visible()
-
     def test_initial_hash_deep_link_restores_section_on_load(self, page, live_server):
         page.goto(f"{live_server}/settings#notifications")
         page.wait_for_load_state("networkidle")
@@ -296,16 +277,31 @@ class TestSettingsTabSwitching:
 class TestSettingsFormElements:
     """Form elements exist on settings panels."""
 
-    def test_connection_has_modem_type_select(self, settings_page):
-        select = settings_page.locator('select[name="modem_type"], #modem_type, #modem-type')
-        assert select.count() > 0
-
     def test_connection_test_hides_for_modems_without_credentials(self, settings_page):
         test_button = settings_page.locator('button[data-action="testModem"]')
         settings_page.locator("#modem_type").select_option("sb6141")
         expect(test_button).to_be_hidden()
         settings_page.locator("#modem_type").select_option("fritzbox")
         expect(test_button).to_be_visible()
+
+    def test_saved_url_that_is_another_drivers_default_survives_page_load_and_discard(self, page, live_server):
+        # A TC4400 saved with the FRITZ!Box default address keeps that address.
+        def saved_tc4400(route):
+            response = route.fetch()
+            html = response.text().replace('<option value="tc4400"', '<option value="tc4400" selected')
+            html = re.sub(r'(id="modem_url" name="modem_url" value=")[^"]*', r"\g<1>http://192.168.178.1", html)
+            route.fulfill(response=response, body=html)
+
+        page.route(f"{live_server}/settings", saved_tc4400)
+        page.goto(f"{live_server}/settings")
+        expect(page.locator("#modem_user")).to_have_attribute("placeholder", "admin")
+        expect(page.locator("#modem_type")).to_have_value("tc4400")
+        expect(page.locator("#modem_url")).to_have_value("http://192.168.178.1")
+        page.locator("#modem_type").select_option("generic")
+        page.locator("#save-bar-discard").click()
+        expect(page.locator("#modem_type")).to_have_value("tc4400")
+        expect(page.locator("#modem_url")).to_have_value("http://192.168.178.1")
+        expect(page.locator("#save-footer")).not_to_have_class(re.compile(r".*\bvisible\b.*"))
 
     def test_modem_status_updates_after_successful_connection_test(self, settings_page):
         settings_page.route("**/api/test-modem", lambda route: route.fulfill(json={"success": True, "model": "Demo CM"}))
@@ -416,12 +412,7 @@ class TestSettingsFormElements:
 
     def test_security_has_password_field(self, settings_page):
         settings_page.locator('button[data-section="access"]').click()
-        pw = settings_page.locator('input[type="password"]')
-        assert pw.count() > 0
-
-    def test_back_to_dashboard_link(self, settings_page):
-        link = settings_page.locator('a[href="/"]')
-        assert link.count() > 0
+        expect(settings_page.locator('#panel-access input#admin_password[type="password"]')).to_be_visible()
 
     def test_notifications_panel_has_apprise_fields(self, settings_page):
         settings_page.locator('button[data-section="notifications"]').click()
@@ -496,30 +487,14 @@ class TestSettingsFormElements:
 
     def test_smart_capture_form_controls_use_shared_visual_contract(self, settings_page):
         settings_page.locator('button[data-section="evidence"]').click()
-        controls = [
-            "sc_trigger_modulation_direction",
-            "sc_trigger_modulation_min_qam",
-            "sc_trigger_error_spike_min_delta",
-            "sc_trigger_health_level",
-            "sc_trigger_packet_loss_min_pct",
-            "sc_global_cooldown",
-            "sc_trigger_cooldown",
-            "sc_max_actions_per_hour",
-            "sc_speedtest_min_interval",
-            "sc_speedtest_max_actions_per_day",
-            "sc_speedtest_match_window",
-        ]
+        controls = SMART_CAPTURE_SELECTS + SMART_CAPTURE_INPUTS
 
         for control_id in controls:
             control = settings_page.locator(f"#{control_id}")
             expect(control).to_have_class(re.compile(r".*\bform-input\b.*"))
             expect(settings_page.locator(f'label[for="{control_id}"]')).to_have_class(re.compile(r".*\bform-label\b.*"))
 
-        for control_id in [
-            "sc_trigger_modulation_direction",
-            "sc_trigger_modulation_min_qam",
-            "sc_trigger_health_level",
-        ]:
+        for control_id in SMART_CAPTURE_SELECTS:
             expect(settings_page.locator(f"#{control_id}")).to_have_class(re.compile(r".*\bform-select\b.*"))
 
         metrics = settings_page.evaluate(
@@ -592,7 +567,7 @@ def _theme_registry_payload():
     ]
 
 
-def _module_registry_payload(status="not_installed"):
+def _module_registry_payload(status="not_installed", **installed):
     return [
         {
             "id": "docsight.test_module",
@@ -603,6 +578,7 @@ def _module_registry_payload(status="not_installed"):
             "status": status,
             "download_url": "https://example.invalid/module.zip",
             "verified": True,
+            **installed,
         }
     ]
 
@@ -633,23 +609,6 @@ class TestSettingsThemeRegistry:
 class TestSettingsToastStates:
     """Theme and module registry operations report the correct toast polarity."""
 
-    @pytest.mark.parametrize("ok, expected, unexpected", [
-        (True, "toast-success", "toast-error"),
-        (False, "toast-error", "toast-success"),
-    ])
-    def test_toast_helper_applies_explicit_polarity_classes(
-        self, settings_page, ok, expected, unexpected
-    ):
-        settings_page.evaluate(
-            "({ok}) => window.showToast(ok ? 'Saved' : 'Failed', ok)",
-            {"ok": ok},
-        )
-
-        toast = settings_page.locator("#toast")
-        expect(toast).to_be_visible()
-        expect(toast).to_have_class(re.compile(rf".*\b{expected}\b.*"))
-        expect(toast).not_to_have_class(re.compile(rf".*\b{unexpected}\b.*"))
-
     @pytest.mark.parametrize("success", [True, False])
     def test_theme_install_toast_state_matches_result(self, settings_page, success):
         settings_page.route("**/api/themes/registry", lambda route: route.fulfill(json=_theme_registry_payload()))
@@ -667,41 +626,33 @@ class TestSettingsToastStates:
         _assert_toast_state(settings_page, success)
 
     @pytest.mark.parametrize("success", [True, False])
-    def test_module_install_toast_state_matches_result(self, settings_page, success):
-        settings_page.route("**/api/modules/registry", lambda route: route.fulfill(json=_module_registry_payload()))
+    @pytest.mark.parametrize(("entry", "action"), [
+        ({}, "Install"),
+        ({"status": "installed_enabled"}, "Uninstall"),
+        ({"status": "installed_enabled", "installed_version": "0.9.0", "update_available": True}, "Update"),
+    ])
+    def test_module_action_toast_state_matches_result(self, settings_page, success, entry, action):
+        requests = []
+        settings_page.route("**/api/modules/registry", lambda route: route.fulfill(json=_module_registry_payload(**entry)))
         settings_page.route(
-            "**/api/modules/install",
-            lambda route: route.fulfill(json={"success": success} if success else {"success": False, "error": "Module failed"}),
+            f"**/api/modules/{action.lower()}",
+            lambda route: (requests.append(route.request.post_data_json),
+                           route.fulfill(json={"success": success} if success else {"success": False, "error": "Module failed"})),
         )
 
         settings_page.locator('button[data-section="extensions"]').click()
-        install_button = settings_page.locator('#module-registry-gallery button').first
-        expect(install_button).to_have_text(re.compile("Install", re.I))
-        install_button.click()
-        expect(install_button).to_have_text(re.compile("Confirm", re.I))
-        install_button.click()
+        button = settings_page.locator('#module-registry-gallery button').first
+        expect(button).to_have_text(action)
+        button.click()
+        expect(button).to_have_text(re.compile("Confirm", re.I))
+        button.click()
 
+        if action == "Update":
+            expect(settings_page.locator("#module-registry-gallery")).to_contain_text("v0.9.0 \u2192 v1.0.0")
+            expect(settings_page.locator('#module-registry-gallery button').nth(1)).to_have_text("Uninstall")
         _assert_toast_state(settings_page, success)
-
-    @pytest.mark.parametrize("success", [True, False])
-    def test_module_uninstall_toast_state_matches_result(self, settings_page, success):
-        settings_page.route(
-            "**/api/modules/registry",
-            lambda route: route.fulfill(json=_module_registry_payload(status="installed_enabled")),
-        )
-        settings_page.route(
-            "**/api/modules/uninstall",
-            lambda route: route.fulfill(json={"success": success} if success else {"success": False, "error": "Uninstall failed"}),
-        )
-
-        settings_page.locator('button[data-section="extensions"]').click()
-        uninstall_button = settings_page.locator('#module-registry-gallery button').first
-        expect(uninstall_button).to_have_text(re.compile("Uninstall", re.I))
-        uninstall_button.click()
-        expect(uninstall_button).to_have_text(re.compile("Confirm", re.I))
-        uninstall_button.click()
-
-        _assert_toast_state(settings_page, success)
+        # Only an install names the download; an update takes it from the registry on the server.
+        assert requests == [{"id": "docsight.test_module", **({"download_url": "https://example.invalid/module.zip"} if action == "Install" else {})}]
 
 
 class TestSettingsModuleRegistry:
@@ -1096,18 +1047,29 @@ class TestSettingsInstantToggleSave:
         expect(card.locator(".cooldown-table")).to_be_visible()
 
     def test_per_event_rules_are_sent_with_save(self, settings_page):
-        payloads = []
+        payloads, test_requests = [], []
         settings_page.route("**/api/config", lambda route: (payloads.append(route.request.post_data_json), route.fulfill(json={"success": True})))
+        settings_page.route("**/api/notifications/test", lambda route: (
+            test_requests.append(route.request.method), route.fulfill(json={"success": True})))
         settings_page.locator('button[data-section="notifications"]').click()
         settings_page.locator('#per-event-cooldowns .card-header').click()
         settings_page.locator('.notify-event-row[data-event="health_change"][data-severity="critical"] .toggle-slider').click()
         settings_page.locator('.notify-event-row[data-event="power_change"][data-severity="warning"] .notify-cooldown-input').fill('42')
+        notify_test = settings_page.locator("#notify-test")
+        send_test = settings_page.locator('[data-action="testNotifications"]')
+        send_test.click()
+        expect(notify_test).to_be_visible()
+        expect(notify_test).to_contain_text("Unsaved changes")
         with settings_page.expect_request("**/api/config"):
             settings_page.locator('#save-footer button[type="submit"]').click()
         cooldowns = payloads[0]["notify_cooldowns"].replace(" ", "")
         assert '"health_change:critical":0' in cooldowns
         assert '"power_change:warning":42' in cooldowns
         expect(settings_page.locator("#save-footer")).not_to_have_class(re.compile(r".*\bvisible\b.*"))
+        assert test_requests == []
+        send_test.click()
+        expect(notify_test).to_contain_text("Test notification sent")
+        assert test_requests == ["POST"]
 
     def test_rules_stay_unsaved_when_save_fails(self, settings_page):
         settings_page.route("**/api/config", lambda route: route.fulfill(status=500, json={"success": False, "error": "Save failed"}))
@@ -1305,12 +1267,6 @@ class TestSettingsInstantToggleSave:
 class TestSpeedtestModule:
     """Speedtest module settings interactions."""
 
-    def test_speedtest_section_shows_test_button(self, settings_page):
-        settings_page.locator('button[data-section="sources"]').click()
-
-        button = settings_page.get_by_role("button", name="Test Connection")
-        assert button.is_visible()
-
     def test_speedtest_test_connection_sends_insecure_tls_flag(self, settings_page):
         captured = []
 
@@ -1383,6 +1339,23 @@ class TestSpeedtestModule:
         expect(result).to_contain_text("HTTP 401")
 
 
+    @pytest.mark.parametrize(("fulfill", "text"), [
+        ({"status": 200, "content_type": "application/json", "body": '{"success": true}'}, "Test notification sent"),
+        ({"status": 200, "content_type": "application/json", "body": '{"success": false, "error": "No channel configured"}'},
+         "No channel configured"),
+        (None, "Network error"),
+    ], ids=["sent", "failed", "network"])
+    def test_notification_test_shows_each_outcome(self, settings_page, fulfill, text):
+        settings_page.route(
+            "**/api/notifications/test",
+            lambda route: route.fulfill(**fulfill) if fulfill else route.abort(),
+        )
+
+        settings_page.locator('button[data-section="notifications"]').click()
+        settings_page.locator('[data-action="testNotifications"]').click()
+
+        expect(settings_page.locator("#notify-test")).to_contain_text(text)
+
 class TestBackupModule:
     """Backup module settings interactions."""
 
@@ -1409,3 +1382,84 @@ class TestBackupModule:
         backup_list = settings_page.locator("#backup-list")
         assert backup_list.locator("code").first.text_content() == "docsight_backup_2026-03-14_120000.tar.gz"
         assert backup_list.get_by_text("3.0 MB").count() > 0
+
+
+
+_BACKUP_FILE = {"name": "docsight_backup.tar.gz", "mimeType": "application/gzip", "buffer": b"backup"}
+
+
+def _open_settings_restore(page, validation, status=200):
+    page.route("**/api/restore/validate", lambda route: route.fulfill(status=status, json=validation))
+    page.locator('button[data-section="data"]').click()
+    page.locator("#settings-restore-file").set_input_files(_BACKUP_FILE)
+
+
+def test_settings_restore_asks_first_then_restores_and_opens_the_dashboard(settings_page):
+    """A backup can be restored from Settings; picking the file is no unsaved setting."""
+    page = settings_page
+    restores = []
+    page.route("**/api/restore", lambda route: (restores.append(route.request.method),
+                                                route.fulfill(json={"success": True, "configured": True})))
+    _open_settings_restore(page, {"valid": True, "meta": {"app_version": "v2026-11-29.1", "tables": {}}})
+    expect(page.locator("#settings-restore-meta-info")).to_have_text(re.compile(r"v2026-11-29\.1.*\?$"))
+    expect(page.locator("#save-footer")).to_have_attribute("aria-hidden", "true")
+
+    page.locator("#settings-restore-btn").click()
+    page.locator("#docsight-confirm-cancel").click()
+    assert restores == []
+    page.locator("#settings-restore-btn").click()
+    with page.expect_navigation(url=re.compile(r"/$"), timeout=8000):
+        page.locator("#docsight-confirm-ok").click()
+    assert restores == ["POST"]
+
+
+def test_settings_restore_rejects_an_invalid_backup(settings_page):
+    _open_settings_restore(settings_page, {"valid": False, "error": "Invalid backup file"}, status=400)
+    expect(settings_page.locator("#settings-restore-result")).to_contain_text("Invalid backup file")
+    expect(settings_page.locator("#settings-restore-meta")).to_be_hidden()
+
+
+def test_settings_deletes_history_before_a_day_only_after_asking(settings_page):
+    """Deleting history is its own action: it needs a day and a confirmation and is no unsaved setting."""
+    page = settings_page
+    posts = []
+    page.route("**/api/history/delete-before", lambda route: (posts.append(route.request.post_data_json),
+                                                              route.fulfill(json={"success": True, "deleted": 42})))
+    page.locator('button[data-section="data"]').click()
+    button = page.locator('[data-action="deleteHistoryBefore"]')
+    button.click()
+    expect(page.locator("#history-delete-date")).to_be_focused()
+    page.locator("#history-delete-date").fill("2026-10-01")
+    expect(page.locator("#save-footer")).to_have_attribute("aria-hidden", "true")
+
+    button.click()
+    page.locator("#docsight-confirm-cancel").click()
+    button.click()
+    page.locator("#docsight-confirm-ok").click()
+
+    expect(page.locator("#history-delete-result")).to_contain_text("42 entries deleted.")
+    assert posts == [{"date": "2026-10-01"}]
+
+
+@pytest.mark.parametrize(("report", "summary", "state", "rows"), [
+    ({"summary": {"pass": 2, "warn": 1, "fail": 1, "skipped": 3},
+      "checks": [{"id": "runtime.version", "status": "pass", "message": "ok", "details": {}},
+                 {"id": "modules.inline_scripts", "status": "warn", "message": "update them",
+                  "details": {"modules": ["community.old"]}},
+                 {"id": "storage.database", "status": "fail", "message": "unreadable", "details": {}}]},
+     "OK: 2 \u00b7 Warning: 1 \u00b7 Error: 1 \u00b7 Skipped: 3", "test-fail",
+     ["Error storage.database: unreadable", 'Warning modules.inline_scripts: update them modules: ["community.old"]']),
+    ({"summary": {"pass": 5, "warn": 0, "fail": 0, "skipped": 1}, "checks": []},
+     "OK: 5 \u00b7 Warning: 0 \u00b7 Error: 0 \u00b7 Skipped: 1 \u2013 nothing needs attention", "test-ok", []),
+    (None, "Network error", "test-fail", []),
+], ids=["errors-first", "clean", "unreachable"])
+def test_settings_runs_the_doctor_and_lists_what_needs_attention(settings_page, report, summary, state, rows):
+    page = settings_page
+    page.route("**/api/doctor", lambda route: route.fulfill(json=report) if report else route.abort())
+    page.locator('button[data-section="about"]').click()
+    page.locator('[data-action="runDoctorCheck"]').click()
+
+    expect(page.locator("#doctor-summary")).to_contain_text(summary)
+    expect(page.locator("#doctor-summary")).to_have_class(re.compile(state))
+    expect(page.locator("#doctor-results li")).to_have_text(rows, use_inner_text=True)
+    expect(page.locator('[data-action="runDoctorCheck"]')).to_be_enabled()

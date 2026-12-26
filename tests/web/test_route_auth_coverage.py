@@ -18,8 +18,9 @@ PUBLIC_ENDPOINT_METHODS = {
     "health": {"GET"},  # container/runtime health probe
     "metrics_bp.metrics": {"GET"},  # Prometheus scrape endpoint
     "login": {"GET", "POST"},  # authentication entrypoint
+    "logout": {"POST"},  # signing out must also work after the session has expired
+    "password_setup": {"GET", "POST"},  # first admin password, only shortly after start
     "service_worker": {"GET"},  # PWA service-worker asset
-    "setup": {"GET"},  # first-run setup page
     "static": {"GET"},  # Flask static assets
     "web_app_manifest": {"GET"},  # public PWA installability asset
 }
@@ -49,7 +50,7 @@ _SAMPLE_VALUES = {
 
 
 @pytest.fixture
-def auth_client(tmp_path):
+def auth_client(tmp_path, app):
     """Unauthenticated client with admin auth enabled."""
 
     config = ConfigManager(str(tmp_path / "data"))
@@ -60,7 +61,6 @@ def auth_client(tmp_path):
     })
     current_runtime().config_manager = config
     current_runtime().storage = SnapshotStorage(str(tmp_path / "auth-routes.db"), max_days=7)
-    app.config["TESTING"] = True
     with app.test_client() as client:
         yield client
 
@@ -86,14 +86,17 @@ def _sample_value_for_rule(rule, argument: str):
     return "sample"
 
 
-def _path_for_rule(rule) -> str:
+def _path_for_rule(app, rule) -> str:
     values = {argument: _sample_value_for_rule(rule, argument) for argument in rule.arguments}
     with app.test_request_context():
         return url_for(rule.endpoint, **values)
 
 
-def _assert_auth_boundary(rule, response) -> None:
-    if response.status_code in {301, 302, 303, 307, 308}:
+def _assert_auth_boundary(rule, method, response) -> None:
+    # Only a page read proves the login redirect: a write such as POST /logout may
+    # itself redirect to /login without checking anything, and API paths always answer
+    # 401. A new protected page write therefore needs a deliberate decision here.
+    if method == "GET" and not rule.rule.startswith("/api/") and response.status_code in {301, 302, 303, 307, 308}:
         assert "/login" in response.headers.get("Location", "")
         return
 
@@ -103,24 +106,24 @@ def _assert_auth_boundary(rule, response) -> None:
         assert response.get_json().get("error") == "Authentication required"
 
 
-def test_routes_require_authentication_unless_explicitly_public(auth_client):
+def test_routes_require_authentication_unless_explicitly_public(auth_client, app):
     """All protected route methods should enforce auth when admin_password is set."""
 
     checked = []
     for rule in sorted(app.url_map.iter_rules(), key=lambda item: item.rule):
-        path = _path_for_rule(rule)
+        path = _path_for_rule(app, rule)
         for method in sorted(rule.methods - _IGNORED_METHODS):
             if _is_public_route_method(rule, method):
                 continue
 
             response = auth_client.open(path, method=method, follow_redirects=False)
-            _assert_auth_boundary(rule, response)
+            _assert_auth_boundary(rule, method, response)
             checked.append((method, rule.rule))
 
     assert checked, "auth coverage should exercise protected route methods"
 
 
-def test_public_route_allowlist_matches_current_route_surface():
+def test_public_route_allowlist_matches_current_route_surface(app):
     """Keep the intentional public surface explicit and easy to review."""
 
     public_rules = sorted(
@@ -140,9 +143,10 @@ def test_public_route_allowlist_matches_current_route_surface():
         ("desktop_runtime", "/desktop-runtime", ("GET",)),
         ("health", "/health", ("GET",)),
         ("login", "/login", ("GET", "POST")),
+        ("logout", "/logout", ("POST",)),
         ("metrics_bp.metrics", "/metrics", ("GET",)),
+        ("password_setup", "/password-setup", ("GET", "POST")),
         ("service_worker", "/sw.js", ("GET",)),
-        ("setup", "/setup", ("GET",)),
         ("static", "/static/<path:filename>", ("GET",)),
         ("web_app_manifest", "/static/manifest.json", ("GET",)),
     ]

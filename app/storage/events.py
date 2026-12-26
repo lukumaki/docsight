@@ -9,6 +9,27 @@ from ..tz import utc_cutoff
 from .sqlite import bulk_write
 
 
+def decode_details(raw):
+    """Parsed ``details`` JSON, or the stored text when it is empty or not JSON. Bytes are read as UTF-8 text."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    if not raw:
+        return raw
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _decode_events(rows) -> list[dict]:
+    return [{**r, "details": decode_details(r["details"])} for r in rows]
+
+
+def _like_prefix(prefix):
+    """A LIKE pattern matching ``prefix`` literally; use with ESCAPE '\\'."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 class EventMethods:
 
     def save_event(self, timestamp: str, severity: str, event_type: str, message: str, details: dict | None = None) -> int:
@@ -65,8 +86,8 @@ class EventMethods:
                 e["_id"] = row_id
         return ids
 
-    def get_events(self, limit: int = 200, offset: int = 0, severity: str | None = None, event_type: str | None = None, acknowledged: bool | None = None, exclude_operational: bool = False, event_prefix: str | None = None) -> list[dict]:
-        """Return list of event dicts, newest first, with optional filters."""
+    @staticmethod
+    def _events_query(severity: str | None = None, event_type: str | None = None, acknowledged: bool | None = None, exclude_operational: bool = False, event_prefix: str | None = None) -> tuple[str, list]:
         query = "SELECT id, timestamp, severity, event_type, message, details, acknowledged FROM events"
         conditions = []
         params = []
@@ -82,26 +103,28 @@ class EventMethods:
         if exclude_operational:
             conditions.append("event_type NOT IN ('monitoring_started', 'monitoring_stopped')")
         if event_prefix:
-            conditions.append("event_type LIKE ?")
-            params.append(event_prefix + '%')
+            conditions.append("event_type LIKE ? ESCAPE '\\'")
+            params.append(_like_prefix(event_prefix))
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
-        query += " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?"
-        params.extend([limit, offset])
-        with self._read() as conn:
-            rows = conn.execute(query, params).fetchall()
-        results = []
-        for r in rows:
-            event = dict(r)
-            if event["details"]:
-                try:
-                    event["details"] = json.loads(event["details"])
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            results.append(event)
-        return results
+        return query + " ORDER BY timestamp DESC, id DESC", params
 
-    def get_event_count(self, acknowledged=None, exclude_operational: bool = False, event_prefix: str | None = None, severity: str | None = None, severities: tuple[str, ...] | None = None, since: str | None = None):
+    def get_events(self, limit: int = 200, offset: int = 0, severity: str | None = None, event_type: str | None = None, acknowledged: bool | None = None, exclude_operational: bool = False, event_prefix: str | None = None) -> list[dict]:
+        """Return list of event dicts, newest first, with optional filters."""
+        query, params = self._events_query(severity, event_type, acknowledged, exclude_operational, event_prefix)
+        with self._read() as conn:
+            rows = conn.execute(query + " LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+        return _decode_events(rows)
+
+    def iter_event_batches(self, batch_size: int, **filters):
+        """Yield matching event batches, newest first, from one read cursor."""
+        query, params = self._events_query(**filters)
+        with self._read() as conn:
+            cursor = conn.execute(query, params)
+            while rows := cursor.fetchmany(batch_size):
+                yield _decode_events(rows)
+
+    def get_event_count(self, acknowledged=None, exclude_operational: bool = False, event_prefix: str | None = None, severity: str | None = None, severities: tuple[str, ...] | None = None, since: str | None = None, event_type: str | None = None):
         """Return event count, optionally filtered by status, type, severity or a UTC lower time bound."""
         query = "SELECT COUNT(*) FROM events"
         conditions = []
@@ -118,11 +141,14 @@ class EventMethods:
         if exclude_operational:
             conditions.append("event_type NOT IN ('monitoring_started', 'monitoring_stopped')")
         if event_prefix:
-            conditions.append("event_type LIKE ?")
-            params.append(event_prefix + '%')
+            conditions.append("event_type LIKE ? ESCAPE '\\'")
+            params.append(_like_prefix(event_prefix))
         if severity:
             conditions.append("severity = ?")
             params.append(severity)
+        if event_type:
+            conditions.append("event_type = ?")
+            params.append(event_type)
 
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
@@ -139,29 +165,16 @@ class EventMethods:
             ).rowcount
         return rowcount > 0
 
-    def acknowledge_events(self, event_ids) -> int:
-        """Acknowledge the given events. Returns how many were newly acknowledged."""
+    def set_events_acknowledged(self, event_ids, acknowledged: bool) -> int:
+        """Acknowledge the given events, or undo that. Returns how many changed."""
         ids = list(event_ids)
         if not ids:
             return 0
         with self._write() as conn:
             rowcount = conn.execute(
-                "UPDATE events SET acknowledged = 1 WHERE acknowledged = 0 AND id IN ("
+                "UPDATE events SET acknowledged = ? WHERE acknowledged = ? AND id IN ("
                 + ", ".join("?" * len(ids)) + ")",
-                ids,
-            ).rowcount
-        return rowcount
-
-    def unacknowledge_events(self, event_ids) -> int:
-        """Undo an acknowledgement of the given events. Returns how many changed."""
-        ids = list(event_ids)
-        if not ids:
-            return 0
-        with self._write() as conn:
-            rowcount = conn.execute(
-                "UPDATE events SET acknowledged = 0 WHERE acknowledged = 1 AND id IN ("
-                + ", ".join("?" * len(ids)) + ")",
-                ids,
+                [int(acknowledged), int(not acknowledged), *ids],
             ).rowcount
         return rowcount
 
@@ -182,27 +195,7 @@ class EventMethods:
                 "FROM events WHERE timestamp >= ? ORDER BY timestamp DESC",
                 (cutoff,),
             ).fetchall()
-        results = []
-        for r in rows:
-            event = dict(r)
-            if event["details"]:
-                try:
-                    event["details"] = json.loads(event["details"])
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            results.append(event)
-        return results
-
-    def delete_old_events(self, days):
-        """Delete events older than given days. Returns count deleted."""
-        if days <= 0:
-            return 0
-        cutoff = utc_cutoff(days=days)
-        with self._write() as conn:
-            deleted = self._delete_expired_unprotected_rows(  # type: ignore[attr-defined]
-                conn, "events", "timestamp", cutoff
-            )
-        return deleted
+        return _decode_events(rows)
 
     def get_latest_spike_timestamp(self):
         """Return timestamp of the most recent error_spike event, or None."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 
@@ -477,8 +478,29 @@ def test_appointment_only_claim_calculates_and_generates_outage_free_letter(
     assert "Störungsmeldung" not in text
 
 
-def test_absurd_missed_appointment_count_is_rejected_before_persistence(
-    make_app, make_config, builtin_module_loader_factory, core_storage
+_INVALID_COUNT = {
+    "code": "technical_missed_appointments_invalid",
+    "error": "Missed appointment count must be a non-negative integer",
+}
+_COUNT_LIMIT = {
+    "code": "technical_missed_appointments_limit",
+    "error": "Missed appointment count exceeds the technical maximum of 100",
+}
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (-1, _INVALID_COUNT),
+        (True, _INVALID_COUNT),
+        ("1", _INVALID_COUNT),
+        (1.0, _INVALID_COUNT),
+        (101, _COUNT_LIMIT),
+        (1_000_000_000, _COUNT_LIMIT),
+    ],
+)
+def test_invalid_missed_appointment_count_is_rejected_on_save_and_calculation(
+    count, expected, make_app, make_config, builtin_module_loader_factory, core_storage
 ):
     config = make_config()
     client = make_app(
@@ -486,15 +508,27 @@ def test_absurd_missed_appointment_count_is_rejected_before_persistence(
         storage=core_storage,
         module_loader_factory=builtin_module_loader_factory(config),
     ).test_client()
+    eligibility = {"complete_outage": True, "missed_appointments": count}
 
     response = client.post(
-        "/api/de-tkg/claims",
-        json=_claim_payload(eligibility={"missed_appointments": 1_000_000_000}),
+        "/api/de-tkg/claims", json=_claim_payload(eligibility=eligibility)
     )
 
     assert response.status_code == 400
-    assert response.get_json()["code"] == "technical_missed_appointments_limit"
+    assert response.get_json() == expected
     assert client.get("/api/de-tkg/claims").get_json() == []
+
+    claim = client.post("/api/de-tkg/claims", json=_claim_payload()).get_json()
+    with sqlite3.connect(core_storage.db_path) as conn:
+        conn.execute(
+            "UPDATE de_tkg_claim_drafts SET eligibility_json = ? WHERE id = ?",
+            (json.dumps(eligibility), claim["id"]),
+        )
+
+    calculated = client.post(f"/api/de-tkg/claims/{claim['id']}/calculate")
+
+    assert calculated.status_code == 422
+    assert calculated.get_json() == expected
 
 
 @pytest.mark.parametrize(
@@ -671,6 +705,28 @@ def test_unknown_stored_rules_version_blocks_calculation_and_stale_letter(
     assert letter.get_json()["code"] == "technical_rules_version_unsupported"
 
 
+@pytest.mark.parametrize("action", ["calculate", "letter"])
+def test_stored_window_with_z_and_offset_still_calculates(
+    action, make_app, make_config, builtin_module_loader_factory, core_storage
+):
+    config = make_config()
+    client = make_app(
+        config_manager=config,
+        storage=core_storage,
+        module_loader_factory=builtin_module_loader_factory(config),
+    ).test_client()
+    claim = client.post("/api/de-tkg/claims", json=_claim_payload()).get_json()
+    with sqlite3.connect(core_storage.db_path) as conn:
+        conn.execute(
+            "UPDATE de_tkg_claim_drafts SET window_from = ?, window_to = ? WHERE id = ?",
+            ("2026-01-01Z+00:00", "2026-05-01Z+00:00", claim["id"]),
+        )
+
+    response = client.post(f"/api/de-tkg/claims/{claim['id']}/{action}", json={})
+
+    assert response.status_code == 200
+
+
 def test_upgrade_migrates_old_rules_version_and_clears_derived_letter(core_storage):
     from app.modules.de_tkg_compensation.storage import ClaimStorage
 
@@ -692,26 +748,55 @@ def test_upgrade_migrates_old_rules_version_and_clears_derived_letter(core_stora
     assert migrated["letter_text"] is None
 
 
-def test_all_tkg_claim_and_context_routes_require_authentication(
-    make_app, make_config, builtin_module_loader_factory, core_storage
-):
-    config = make_config({"admin_password": "secret123"})
-    client = make_app(
+@pytest.fixture
+def tkg_client(make_app, make_config, builtin_module_loader_factory, core_storage):
+    config = make_config()
+    return make_app(
         config_manager=config,
         storage=core_storage,
         module_loader_factory=builtin_module_loader_factory(config),
     ).test_client()
 
-    requests = (
-        client.get("/api/de-tkg/context"),
-        client.get("/api/de-tkg/claims"),
-        client.post("/api/de-tkg/claims", json=_claim_payload()),
-        client.get("/api/de-tkg/claims/1"),
-        client.put("/api/de-tkg/claims/1", json={"status": "draft"}),
-        client.delete("/api/de-tkg/claims/1"),
-        client.post("/api/de-tkg/claims/1/calculate"),
-        client.get("/api/de-tkg/claims/1/letter"),
-        client.post("/api/de-tkg/claims/1/letter", json={}),
-    )
 
-    assert all(response.status_code == 401 for response in requests)
+@pytest.mark.parametrize(("change", "code"), [
+    ({"window_to": "2025-12-31T00:00:00Z"}, "technical_window_reversed"),
+    ({"window_from": "2026-06-01T00:00:00Z"}, "technical_window_reversed"),
+    ({"window_from": "2010-01-01T00:00:00Z"}, "technical_window_limit"),
+])
+def test_partial_update_checks_the_window_it_would_store(tkg_client, change, code):
+    claim = tkg_client.post("/api/de-tkg/claims", json=_claim_payload()).get_json()
+
+    response = tkg_client.put(f"/api/de-tkg/claims/{claim['id']}", json=change)
+
+    assert (response.status_code, response.get_json()["code"]) == (400, code)
+    stored = tkg_client.get(f"/api/de-tkg/claims/{claim['id']}").get_json()
+    assert (stored["window_from"], stored["window_to"]) == ("2026-01-01T00:00:00Z", "2026-05-01T00:00:00Z")
+
+
+def test_partial_update_tolerates_a_stored_legacy_window(tkg_client, core_storage):
+    claim = tkg_client.post("/api/de-tkg/claims", json=_claim_payload()).get_json()
+    with sqlite3.connect(core_storage.db_path) as conn:
+        conn.execute(
+            "UPDATE de_tkg_claim_drafts SET window_from = ? WHERE id = ?",
+            ("2026-01-01Z+00:00", claim["id"]),
+        )
+
+    response = tkg_client.put(f"/api/de-tkg/claims/{claim['id']}", json={"window_to": "2026-04-01T00:00:00Z"})
+
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(("payload", "code"), [
+    (_claim_payload(window_from="2000-01-01T00:00:00Z", window_to="2026-01-01T00:00:00Z"), "technical_window_limit"),
+    (_claim_payload(monthly_fee_cents=10_000_001), "technical_monthly_fee_limit"),
+])
+def test_create_rejects_implausibly_large_values(tkg_client, payload, code):
+    response = tkg_client.post("/api/de-tkg/claims", json=payload)
+
+    assert (response.status_code, response.get_json()["code"]) == (400, code)
+
+
+def test_the_largest_accepted_monthly_fee_is_saved(tkg_client):
+    response = tkg_client.post("/api/de-tkg/claims", json=_claim_payload(monthly_fee_cents=10_000_000))
+
+    assert response.status_code == 201

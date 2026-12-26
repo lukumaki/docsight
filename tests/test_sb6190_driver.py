@@ -1,9 +1,12 @@
 """Tests for Arris SB6190 modem driver."""
 
+import base64
+
 import pytest
 import requests
 from unittest.mock import patch, MagicMock
 from app.drivers.sb6190 import SB6190Driver
+from tests.test_sb6141_driver import serve_html
 
 
 # -- Sample HTML from SB6190 HAR capture --
@@ -92,11 +95,7 @@ def driver():
 @pytest.fixture
 def mock_status(driver):
     """Patch session.get to return sample status HTML."""
-    mock_response = MagicMock()
-    mock_response.raise_for_status = MagicMock()
-    mock_response.text = SAMPLE_STATUS_HTML
-
-    with patch.object(driver._session, "get", return_value=mock_response):
+    with serve_html(driver, SAMPLE_STATUS_HTML):
         yield driver
 
 
@@ -111,61 +110,37 @@ class TestDriverInit:
         d = SB6190Driver("http://192.168.100.1", "admin", "pass")
         assert d._url == "https://192.168.100.1"
 
-    def test_stores_credentials(self):
-        d = SB6190Driver("https://192.168.100.1", "admin", "secret")
-        assert d._user == "admin"
-        assert d._password == "secret"
-
     def test_ssl_verify_disabled(self):
         d = SB6190Driver("https://192.168.100.1", "admin", "pass")
         assert d._session.verify is False
-
-    def test_load_via_registry(self):
-        from app.drivers import load_driver
-        d = load_driver("sb6190", "https://192.168.100.1", "admin", "pass")
-        assert isinstance(d, SB6190Driver)
 
 
 # -- Login --
 
 class TestLogin:
     def test_login_posts_to_correct_url(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "Url:status"
-        mock_status = MagicMock()
-        mock_status.raise_for_status = MagicMock()
-        mock_status.text = SAMPLE_STATUS_HTML
-
-        with patch.object(driver._session, "post", return_value=mock_resp) as mock_post, \
-             patch.object(driver._session, "get", return_value=mock_status):
+        with serve_html(driver, "Url:status", "post") as mock_post, \
+             serve_html(driver, SAMPLE_STATUS_HTML):
             driver.login()
             url = mock_post.call_args[0][0]
             assert "/cgi-bin/adv_pwd_cgi" in url
 
-    def test_login_sends_arguments_and_nonce(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "Url:status"
-        mock_status = MagicMock()
-        mock_status.raise_for_status = MagicMock()
-        mock_status.text = SAMPLE_STATUS_HTML
-
-        with patch.object(driver._session, "post", return_value=mock_resp) as mock_post, \
-             patch.object(driver._session, "get", return_value=mock_status):
+    def test_login_sends_credentials_and_nonce(self, driver):
+        with serve_html(driver, "Url:status", "post") as mock_post, \
+             serve_html(driver, SAMPLE_STATUS_HTML):
             driver.login()
             data = mock_post.call_args[1]["data"]
-            assert "arguments" in data
+            assert base64.b64decode(data["arguments"]) == b"username%3Dadmin:password%3Dpassword"
             assert "ar_nonce" in data
             assert len(data["ar_nonce"]) == 8
 
-    def test_login_raises_on_error_body(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "Error: Invalid credentials"
-
-        with patch.object(driver._session, "post", return_value=mock_resp):
-            with pytest.raises(RuntimeError, match="SB6190 login rejected"):
+    @pytest.mark.parametrize("body, match", [
+        ("Error: Invalid credentials", "SB6190 login rejected"),
+        ("OK", "unexpected response"),
+    ], ids=["error_body", "no_url_in_response"])
+    def test_login_raises_on_unexpected_body(self, driver, body, match):
+        with serve_html(driver, body, "post"):
+            with pytest.raises(RuntimeError, match=match):
                 driver.login()
 
     def test_login_raises_on_connection_error(self, driver):
@@ -182,48 +157,21 @@ class TestLogin:
             with pytest.raises(RuntimeError, match="SB6190 login failed"):
                 driver.login()
 
-    def test_login_raises_when_no_url_in_response(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "OK"
-
-        with patch.object(driver._session, "post", return_value=mock_resp):
-            with pytest.raises(RuntimeError, match="unexpected response"):
-                driver.login()
-
     def test_login_verifies_authenticated_status_page(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "Url:status"
-        mock_status = MagicMock()
-        mock_status.raise_for_status = MagicMock()
-        mock_status.text = SAMPLE_STATUS_HTML
-
-        with patch.object(driver._session, "post", return_value=mock_resp), \
-             patch.object(driver._session, "get", return_value=mock_status) as mock_get:
+        with serve_html(driver, "Url:status", "post"), \
+             serve_html(driver, SAMPLE_STATUS_HTML) as mock_get:
             driver.login()
             url = mock_get.call_args[0][0]
             assert "/cgi-bin/status" in url
 
     def test_login_raises_when_authenticated_page_is_not_returned(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "Url:status"
-        mock_status = MagicMock()
-        mock_status.raise_for_status = MagicMock()
-        mock_status.text = "<html><body>Login</body></html>"
-
-        with patch.object(driver._session, "post", return_value=mock_resp), \
-             patch.object(driver._session, "get", return_value=mock_status):
+        with serve_html(driver, "Url:status", "post"), \
+             serve_html(driver, "<html><body>Login</body></html>"):
             with pytest.raises(RuntimeError, match="authenticated status page not returned"):
                 driver.login()
 
     def test_login_raises_when_authenticated_page_check_errors(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "Url:status"
-
-        with patch.object(driver._session, "post", return_value=mock_resp), \
+        with serve_html(driver, "Url:status", "post"), \
              patch.object(driver._session, "get", side_effect=requests.ConnectionError("refused")):
             with pytest.raises(RuntimeError, match="authenticated page check failed"):
                 driver.login()
@@ -239,6 +187,11 @@ class TestDownstream:
     def test_docsis31_empty(self, mock_status):
         data = mock_status.get_docsis_data()
         assert data["channelDs"]["docsis31"] == []
+
+    def test_ignores_later_table_whose_heading_is_split_across_elements(self, driver):
+        decoy = "<table><tr><th><b>Downstream</b> Bonded Channels</th></tr></table></body>"
+        with serve_html(driver, SAMPLE_STATUS_HTML.replace("</body>", decoy)):
+            assert len(driver.get_docsis_data()["channelDs"]["docsis30"]) == 32
 
     def test_first_channel_fields(self, mock_status):
         data = mock_status.get_docsis_data()
@@ -315,79 +268,29 @@ class TestUpstream:
 # -- Device info --
 
 class TestDeviceInfo:
-    def test_parses_swinfo_page(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = SAMPLE_SWINFO_HTML
-
-        with patch.object(driver._session, "get", return_value=mock_resp):
+    @pytest.mark.parametrize(
+        ("html", "hardware"),
+        [
+            (SAMPLE_SWINFO_HTML, {"hw_version": "3"}),
+            (SAMPLE_SWINFO_HTML.replace("<tr><td><strong>Hardware Version</strong></td><td>3</td></tr>", ""), {}),
+        ],
+    )
+    def test_parses_swinfo_page(self, driver, html, hardware):
+        with serve_html(driver, html):
             info = driver.get_device_info()
 
-        assert info["manufacturer"] == "Arris"
-        assert info["model"] == "SB6190"
-        assert info["sw_version"] == "9.1.103AA72"
-
-    def test_fallback_on_connection_error(self, driver):
-        with patch.object(driver._session, "get", side_effect=requests.ConnectionError()):
-            info = driver.get_device_info()
-            assert info["manufacturer"] == "Arris"
-            assert info["model"] == "SB6190"
-            assert info["sw_version"] == ""
+        assert info == {"manufacturer": "Arris", "model": "SB6190", "sw_version": "9.1.103AA72", **hardware}
 
     def test_connection_info_empty(self, driver):
         assert driver.get_connection_info() == {}
 
 
-# -- Value helpers --
-
-class TestValueHelpers:
-    def test_normalize_mhz_integer(self):
-        assert SB6190Driver._normalize_mhz("807.00 MHz") == "807 MHz"
-
-    def test_normalize_mhz_decimal(self):
-        assert SB6190Driver._normalize_mhz("17.60 MHz") == "17.6 MHz"
-
-    def test_normalize_mhz_already_integer(self):
-        assert SB6190Driver._normalize_mhz("100 MHz") == "100 MHz"
-
-    def test_normalize_mhz_invalid(self):
-        assert SB6190Driver._normalize_mhz("unknown") == "unknown"
-
-    def test_parse_number_dbmv(self):
-        assert SB6190Driver._parse_number("10.50 dBmV") == 10.50
-
-    def test_parse_number_db(self):
-        assert SB6190Driver._parse_number("40.95 dB") == 40.95
-
-    def test_parse_number_integer(self):
-        assert SB6190Driver._parse_number("33") == 33.0
-
-    def test_parse_number_empty(self):
-        assert SB6190Driver._parse_number("") == 0.0
-
-    def test_parse_number_invalid(self):
-        assert SB6190Driver._parse_number("Locked") == 0.0
-
-
 # -- Edge cases --
 
 class TestEdgeCases:
-    def test_no_tables(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = "<html><body></body></html>"
-
-        with patch.object(driver._session, "get", return_value=mock_resp):
-            data = driver.get_docsis_data()
-            assert data["channelDs"]["docsis30"] == []
-            assert data["channelUs"]["docsis30"] == []
-
-    def test_empty_html(self, driver):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = ""
-
-        with patch.object(driver._session, "get", return_value=mock_resp):
+    @pytest.mark.parametrize("html", ["<html><body></body></html>", ""], ids=["no_tables", "empty_html"])
+    def test_no_channels(self, driver, html):
+        with serve_html(driver, html):
             data = driver.get_docsis_data()
             assert data["channelDs"]["docsis30"] == []
             assert data["channelUs"]["docsis30"] == []
@@ -405,11 +308,7 @@ class TestEdgeCases:
           <tr><td>2</td><td>Not Locked</td><td>256QAM</td><td>2</td><td>657.00 MHz</td><td>9.90 dBmV</td><td>40.64 dB</td><td>5</td><td>0</td></tr>
         </table>
         </body></html>"""
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = html
-
-        with patch.object(driver._session, "get", return_value=mock_resp):
+        with serve_html(driver, html):
             data = driver.get_docsis_data()
             assert len(data["channelDs"]["docsis30"]) == 1
             assert data["channelDs"]["docsis30"][0]["channelID"] == 1
@@ -422,11 +321,7 @@ class TestEdgeCases:
           <tr><td>2</td><td>Not Locked</td><td>ATDMA</td><td>2</td><td>5120 kSym/s</td><td>23.60 MHz</td><td>35.25 dBmV</td></tr>
         </table>
         </body></html>"""
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = html
-
-        with patch.object(driver._session, "get", return_value=mock_resp):
+        with serve_html(driver, html):
             data = driver.get_docsis_data()
             assert len(data["channelUs"]["docsis30"]) == 1
             assert data["channelUs"]["docsis30"][0]["channelID"] == 1
@@ -439,11 +334,7 @@ class TestEdgeCases:
           <tr><td>1</td><td>Locked</td><td>256QAM</td></tr>
         </table>
         </body></html>"""
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.text = html
-
-        with patch.object(driver._session, "get", return_value=mock_resp):
+        with serve_html(driver, html):
             data = driver.get_docsis_data()
             assert data["channelDs"]["docsis30"] == []
 

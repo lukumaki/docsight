@@ -7,7 +7,7 @@ types so unrelated support cohorts are never combined.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Mapping, Sequence
 
 
@@ -22,16 +22,6 @@ class CounterCoverage:
     comparable_channels: int
     partial_channels: int
     unsupported_channels: int
-
-    def as_dict(self) -> dict[str, int]:
-        return {
-            "total_channels": self.total_channels,
-            "correctable_channels": self.correctable_channels,
-            "uncorrectable_channels": self.uncorrectable_channels,
-            "comparable_channels": self.comparable_channels,
-            "partial_channels": self.partial_channels,
-            "unsupported_channels": self.unsupported_channels,
-        }
 
 
 @dataclass(frozen=True)
@@ -50,9 +40,9 @@ class ErrorCounterAggregate:
 
     def coverage_dict(self) -> dict[str, object]:
         return {
-            **self.coverage.as_dict(),
+            **asdict(self.coverage),
             "families": {
-                family: coverage.as_dict()
+                family: asdict(coverage)
                 for family, coverage in sorted(self.family_coverage.items())
             },
         }
@@ -79,13 +69,25 @@ class ErrorCounterGrowth:
         return self.comparable_counter_reset or self.raw_uncorrectable_counter_reset
 
 
-def _counter(value: object) -> Counter:
-    if value is None:
+def to_counter(value: object) -> Counter:
+    """Return a counter as int, or ``None`` when it is missing, not a whole non-negative number or not finite."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         return None
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return number if number >= 0 else None
+
+
+def uncorrectable_channels(summary: Mapping[str, object]) -> object:
+    """Number of channels behind a stored summary's uncorrectable total, or ``None`` when not recorded.
+
+    Totals over a different number of channels are not comparable, so views compare
+    this between snapshots before they show new errors.
+    """
+    coverage = summary.get("error_counter_coverage")
+    return coverage.get("uncorrectable_channels") if isinstance(coverage, Mapping) else None
 
 
 def _channel_key(channel: Mapping[str, object]) -> str:
@@ -96,16 +98,16 @@ def _channel_key(channel: Mapping[str, object]) -> str:
 
 
 def _coverage(channels: Sequence[Mapping[str, object]]) -> CounterCoverage:
-    correctable = sum(_counter(channel.get("correctable_errors")) is not None for channel in channels)
-    uncorrectable = sum(_counter(channel.get("uncorrectable_errors")) is not None for channel in channels)
+    correctable = sum(to_counter(channel.get("correctable_errors")) is not None for channel in channels)
+    uncorrectable = sum(to_counter(channel.get("uncorrectable_errors")) is not None for channel in channels)
     comparable = sum(
-        _counter(channel.get("correctable_errors")) is not None
-        and _counter(channel.get("uncorrectable_errors")) is not None
+        to_counter(channel.get("correctable_errors")) is not None
+        and to_counter(channel.get("uncorrectable_errors")) is not None
         for channel in channels
     )
     unsupported = sum(
-        _counter(channel.get("correctable_errors")) is None
-        and _counter(channel.get("uncorrectable_errors")) is None
+        to_counter(channel.get("correctable_errors")) is None
+        and to_counter(channel.get("uncorrectable_errors")) is None
         for channel in channels
     )
     return CounterCoverage(
@@ -120,8 +122,8 @@ def _coverage(channels: Sequence[Mapping[str, object]]) -> CounterCoverage:
 
 def aggregate_error_counters(channels: Sequence[Mapping[str, object]]) -> ErrorCounterAggregate:
     """Aggregate raw totals and the cohort with both downstream counters."""
-    corr_values = [_counter(channel.get("correctable_errors")) for channel in channels]
-    uncorr_values = [_counter(channel.get("uncorrectable_errors")) for channel in channels]
+    corr_values = [to_counter(channel.get("correctable_errors")) for channel in channels]
+    uncorr_values = [to_counter(channel.get("uncorrectable_errors")) for channel in channels]
     comparable = [
         (channel, corr, uncorr)
         for channel, corr, uncorr in zip(channels, corr_values, uncorr_values)
@@ -155,7 +157,7 @@ def uncorrectable_percentage(
     if correctable is None or uncorrectable is None:
         return None
     total = correctable + uncorrectable
-    if total < min_codewords:
+    if total <= 0 or total < min_codewords:
         return 0.0
     return round((uncorrectable / total) * 100, 2)
 
@@ -187,9 +189,9 @@ def calculate_error_counter_growth(
         or current.comparable_channel_keys != baseline_keys
     )
 
-    base_corr = _counter(baseline.get("ds_comparable_correctable_baseline"))
-    base_uncorr = _counter(baseline.get("ds_comparable_uncorrectable_baseline"))
-    base_raw_uncorr = _counter(baseline.get("ds_raw_uncorrectable_baseline"))
+    base_corr = to_counter(baseline.get("ds_comparable_correctable_baseline"))
+    base_uncorr = to_counter(baseline.get("ds_comparable_uncorrectable_baseline"))
+    base_raw_uncorr = to_counter(baseline.get("ds_raw_uncorrectable_baseline"))
     if base_corr is None:
         base_corr = previous.comparable_correctable
     if base_uncorr is None:

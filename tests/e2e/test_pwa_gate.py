@@ -3,6 +3,7 @@
 from app.version import get_app_version
 from urllib.parse import urlsplit
 
+import pytest
 from playwright.sync_api import Error as PlaywrightError, expect
 
 
@@ -133,14 +134,33 @@ def test_static_js_and_css_requests_include_app_version(page, live_server):
     )
 
     assert offenders == []
+    # Module files also carry the module version, so a module update replaces their cached copies.
+    module_versions = page.evaluate(r"""() => Array.from(document.querySelectorAll('script[src], link[rel="stylesheet"][href]'))
+        .map((el) => new URL(el.getAttribute('src') || el.getAttribute('href'), window.location.origin))
+        .filter((url) => url.origin === window.location.origin && url.pathname.startsWith('/modules/'))
+        .map((url) => url.searchParams.get('m'))""")
+    assert module_versions and all(module_versions)
 
 
+@pytest.mark.allow_browser_errors("offline, the signal API fetch fails on purpose; the hero chart logs the handled failure")
 def test_offline_cached_shell_is_explicitly_read_only(
-    page, context, path_prefix_servers
+    page, context, path_prefix_servers, browser_errors
 ):
-    """Offline reload should show cached shell state without pretending live data is current."""
+    """Online the shell records its time; offline, in the page and after a reload from the worker cache, it is read-only."""
+    # Isolated runs report navigator.onLine === false; this page-scoped getter gives the page its online state
+    # only once the test switches it on; the in-page 'online'/'offline' events are dispatched, the reload below is real.
+    page.add_init_script("Object.defineProperty(navigator, 'onLine', {configurable: true, get: () => window.__testOnline === true});")
+    page.clock.set_fixed_time("2026-10-02T12:00:00Z")
+    # At this width the English last-known line wraps only once it carries the timestamp.
+    page.set_viewport_size({"width": 1246, "height": 720})
     _open_authenticated_pwa(page, path_prefix_servers)
     page.evaluate("() => navigator.serviceWorker.ready")
+    banner = page.locator("#offline-status-banner")
+    page.evaluate("() => { window.__testOnline = true; window.dispatchEvent(new Event('online')); }")
+    expect(banner).to_be_hidden()
+    stored = page.evaluate("() => localStorage.getItem('docsight:last-known-dashboard-shell')")
+    assert stored == "2026-10-02T12:00:00.000Z"
+    last_known = "Last-known shell: " + page.evaluate("value => new Date(value).toLocaleString()", stored)
     # The shell's own scripts come from the worker's cache, not from what the browser happens to keep.
     cached_scripts = page.evaluate(
         """async () => {
@@ -152,14 +172,58 @@ def test_offline_cached_shell_is_explicitly_read_only(
     )
     assert any(path.endswith("/static/js/dashboard.js") for path in cached_scripts), cached_scripts
 
+    page.evaluate("() => { window.__testOnline = false; window.dispatchEvent(new Event('offline')); }")
+    expect(page.locator("#offline-last-known")).to_have_text(last_known)
+    # The sticky top bar and toasts sit below the banner, measured with its final text.
+    assert page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--offline-banner-height')") == f"{banner.bounding_box()['height']}px"
     context.set_offline(True)
     try:
         page.reload(wait_until="domcontentloaded")
-        banner = page.locator("#offline-status-banner")
         expect(banner).to_be_visible()
         expect(banner).to_contain_text("Offline")
         expect(banner).to_contain_text("read-only")
-        expect(banner).to_contain_text("last-known")
+        expect(page.locator("#offline-last-known")).to_have_text(last_known)
         assert page.locator("#refresh-btn").is_disabled()
+    finally:
+        context.set_offline(False)
+    unexpected = [e for e in browser_errors.errors if "[HeroChart] Failed to load data" not in e]
+    assert unexpected == []
+
+
+SHELL_ENTRIES = """async () => {
+    const names = (await caches.keys()).filter(name => name.includes('-shell-'));
+    let count = 0;
+    for (const name of names) count += (await (await caches.open(name)).keys()).length;
+    return count;
+}"""
+
+
+def test_logout_drops_the_cached_dashboard_shell(page, context, path_prefix_servers):
+    """After logout neither the worker cache nor an offline reload shows the signed-in dashboard."""
+    app_url = _open_authenticated_pwa(page, path_prefix_servers)
+    page.evaluate("() => navigator.serviceWorker.ready")
+    assert page.evaluate(SHELL_ENTRIES) > 0
+    with page.expect_navigation():
+        page.evaluate("() => document.querySelector('form[action$=\"/logout\"]').submit()")
+    assert urlsplit(page.url).path.endswith("/login")
+    assert page.evaluate(SHELL_ENTRIES) == 0
+    context.set_offline(True)
+    try:
+        with pytest.raises(PlaywrightError):
+            page.goto(f"{app_url}/", wait_until="domcontentloaded")
+    finally:
+        context.set_offline(False)
+
+
+def test_an_offline_login_page_never_shows_the_cached_dashboard(page, context, path_prefix_servers):
+    """Reaching the login page offline, as after a dropped logout, shows no dashboard and drops the cached one."""
+    app_url = _open_authenticated_pwa(page, path_prefix_servers)
+    page.evaluate("() => navigator.serviceWorker.ready")
+    assert page.evaluate(SHELL_ENTRIES) > 0
+    context.set_offline(True)
+    try:
+        for path in ("/login", "/"):
+            with pytest.raises(PlaywrightError):
+                page.goto(f"{app_url}{path}", wait_until="domcontentloaded")
     finally:
         context.set_offline(False)

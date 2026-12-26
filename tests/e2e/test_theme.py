@@ -6,6 +6,9 @@ from playwright.sync_api import expect
 from tests.e2e.conftest import AUTH_PROFILE, AUTH_TEST_CREDENTIAL, SETUP_PROFILE, _new_target
 from tests.e2e.support.lifecycle import running_processes
 
+# Requests the test makes itself, outside the page, carry the header DOCSight's pages send.
+_PAGE = {"X-DOCSight-Request": "1"}
+
 
 @pytest.fixture
 def fresh_theme_servers(tmp_path):
@@ -21,13 +24,14 @@ def fresh_theme_servers(tmp_path):
 class TestTheme:
     """Theme attribute on <html> element."""
 
-    def test_default_theme_is_dark(self, demo_page):
-        theme = demo_page.locator("html").get_attribute("data-theme")
-        assert theme == "dark"
-
-    def test_settings_has_theme_attribute(self, settings_page):
-        theme = settings_page.locator("html").get_attribute("data-theme")
-        assert theme in ("dark", "light")
+    def test_native_controls_follow_the_active_mode(self, demo_page):
+        """color-scheme sits on the page, so native controls and scrollbars match the theme."""
+        scheme = "el => getComputedStyle(el).colorScheme"
+        assert demo_page.locator("html").evaluate(scheme) == "dark"
+        assert demo_page.locator("body").evaluate(scheme) == "dark"
+        demo_page.evaluate("document.documentElement.setAttribute('data-theme', 'light')")
+        assert demo_page.locator("html").evaluate(scheme) == "light"
+        assert demo_page.locator("body").evaluate(scheme) == "light"
 
     def test_builtin_theme_preview_resolves_alias_tokens(self, settings_page):
         """Previewing canonical theme tokens should update legacy compatibility aliases."""
@@ -112,11 +116,6 @@ class TestTheme:
         setup_page.reload()
         expect(setup_page.locator("html")).to_have_attribute("data-theme", "light")
 
-    def test_login_page_has_theme(self, auth_page, auth_server):
-        auth_page.goto(f"{auth_server}/login")
-        theme = auth_page.locator("html").get_attribute("data-theme")
-        assert theme in ("dark", "light")
-
     @pytest.mark.parametrize("leave_section", [False, True])
     def test_changing_previews_restores_original_colors(self, settings_page, leave_section):
         settings_page.locator('button[data-section="appearance"]').click()
@@ -143,7 +142,7 @@ class TestTheme:
         try:
             self._preview_follows_color_mode(settings_page)
         finally:
-            assert settings_page.request.post(f"{live_server}/api/config", data={"theme": "dark"}).ok
+            assert settings_page.request.post(f"{live_server}/api/config", data={"theme": "dark"}, headers=_PAGE).ok
 
     def _preview_follows_color_mode(self, settings_page):
         settings_page.locator('button[data-section="appearance"]').click()
@@ -178,7 +177,7 @@ class TestTheme:
         expected = card.evaluate("el => JSON.parse(el.dataset.themeDark)['--bg']")
         try:
             if preview_first:
-                response = page.request.post(f'{live_server}/api/modules/docsight.theme_amber_terminal/enable')
+                response = page.request.post(f'{live_server}/api/modules/docsight.theme_amber_terminal/enable', headers=_PAGE)
                 assert response.ok
                 page.reload()
                 card.locator('.theme-preview-btn').click()
@@ -198,5 +197,5 @@ class TestTheme:
             page.locator('.topnav-brand').click()
             assert page.locator('html').evaluate("el => getComputedStyle(el).getPropertyValue('--bg').trim()") == expected
         finally:
-            response = page.request.post(f'{live_server}/api/modules/{original}/enable')
+            response = page.request.post(f'{live_server}/api/modules/{original}/enable', headers=_PAGE)
             assert response.ok

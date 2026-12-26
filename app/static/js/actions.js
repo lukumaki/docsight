@@ -20,11 +20,38 @@
 
     var NESTED_CONTROLS = 'a[href], button, input, select, textarea, .glossary-hint';
 
+    /* A click on a modal's backdrop lands on the <dialog> itself, but so does
+       one that started inside the panel, e.g. a text selection released
+       outside. Only a press that also began on the backdrop dismisses. */
+    var pressTarget = null;
+    document.addEventListener('pointerdown', function(event) { pressTarget = event.target; }, true);
+    window.docsightBackdropClick = function(event, dialog) {
+        return event.target === dialog && pressTarget === dialog;
+    };
+
+    /* Only the page's own global functions: browser built-ins such as open,
+       fetch, eval or setTimeout are never reachable from markup. */
+    function resolveHandler(name) {
+        if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(window, name)) return null;
+        var fn = window[name];
+        if (typeof fn !== 'function') return null;
+        if (/\[native code\]/.test(Function.prototype.toString.call(fn))) return null;
+        return fn;
+    }
+
     function callNamed(el, attr) {
-        var fn = window[el.getAttribute(attr)];
-        if (typeof fn !== 'function') return;
-        var args = el.getAttribute('data-action-args');
-        args = args ? JSON.parse(args) : [];
+        var fn = resolveHandler(el.getAttribute(attr));
+        if (!fn) return;
+        var raw = el.getAttribute('data-action-args');
+        var args = [];
+        if (raw) {
+            try {
+                args = JSON.parse(raw);
+            } catch (e) {
+                return;
+            }
+            if (!Array.isArray(args)) return;
+        }
         if (el.getAttribute('data-action-pass') === 'element') args.unshift(el);
         fn.apply(null, args);
     }
@@ -38,14 +65,14 @@
         if (!(target instanceof Element)) return;
 
         var dialog = target.closest('dialog[data-dialog-close]');
-        if (dialog && target === dialog) {
+        if (dialog && window.docsightBackdropClick(event, dialog)) {
             callNamed(dialog, 'data-dialog-close');
             return;
         }
 
         var tab = target.closest('[data-pill-action] > .segmented-option');
         if (tab) {
-            window.selectPill(tab, window[tab.parentElement.getAttribute('data-pill-action')]);
+            window.selectPill(tab, resolveHandler(tab.parentElement.getAttribute('data-pill-action')));
             return;
         }
 

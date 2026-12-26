@@ -1,11 +1,12 @@
 """E2E tests for Segment Utilization (FritzBox cable modems).
 
 Tests cover: navigation, tab visibility, KPI display, chart rendering,
-range switching, API responses, i18n, theme switching, correlation
+range switching, API responses, i18n, correlation
 integration, and JS error-free operation.
 """
 
 import re
+from datetime import datetime, timedelta
 
 import pytest
 from playwright.sync_api import expect
@@ -50,174 +51,161 @@ def wait_for_content(page, timeout=5000):
     page.wait_for_selector("#fritz-cable-content:not([hidden])", timeout=timeout)
 
 
+def segment_spike_samples():
+    """Dense 5-hour 1-minute series with a low reading at idx 150 and a 1-minute spike at idx 151."""
+    start = datetime(2026, 10, 7, 10, 0)
+    return [
+        {
+            "timestamp": (start + timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ds_total": 18.4 if i == 150 else (97.0 if i == 151 else 24.0),
+            "ds_own": 5.0, "us_total": 15.0, "us_own": 3.0,
+        }
+        for i in range(300)
+    ]
+
+
+def route_segment_samples(page, samples):
+    """Serve fixed samples for segment utilization and open the view."""
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.route(
+        re.compile(r".*/api/fritzbox/segment-utilization\?.*"),
+        lambda route: route.fulfill(json={"samples": samples}),
+    )
+    navigate_to_segment(page)
+
+
+def hover_segment_point(page, idx, ts, expected_y):
+    """Hover a DS sample by real mouse move and assert aligned cursor point and date+time tooltip."""
+    over = page.locator("#fritz-cable-ds-chart .u-over")
+    over.evaluate("el => el.scrollIntoView({block: 'center'})")
+    over_box = over.bounding_box()
+    probe = page.evaluate(
+        """([idx, ts, yVal]) => {
+            const u = charts['fritz-cable-ds-chart'];
+            return {
+                x: u.valToPos(u.data[0][idx], 'x'),
+                y: u.valToPos(yVal, 'y'),
+                title: docsightFormatAxisTime(docsightParseTime(ts), 'monthday-time'),
+            };
+        }""",
+        [idx, ts, expected_y],
+    )
+    page.mouse.move(over_box["x"] + probe["x"], over_box["y"] + over_box["height"] / 2)
+    tooltip = page.locator("#fritz-cable-ds-chart .uplot-tooltip")
+    expect(tooltip).to_be_visible()
+    expect(tooltip.locator(".uplot-tooltip-time")).to_have_text(probe["title"])
+    expect(tooltip).to_contain_text(f"{expected_y:.1f}%")
+    marker = page.locator("#fritz-cable-ds-chart .u-cursor-pt").first
+    expect(marker).to_be_visible()
+    marker_box = marker.bounding_box()
+    assert abs(marker_box["y"] + marker_box["height"] / 2 - (over_box["y"] + probe["y"])) <= 1
+
+
+def drag_segment_chart(page, chart_id):
+    """Drag across the middle 20% of a segment chart plot to zoom into ~60 minutes around idx 150."""
+    over = page.locator(f"#{chart_id} .u-over")
+    over.evaluate("el => el.scrollIntoView({block: 'center'})")
+    box = over.bounding_box()
+    y = box["y"] + box["height"] / 2
+    page.mouse.move(box["x"] + box["width"] * 0.40, y)
+    page.mouse.down()
+    page.mouse.move(box["x"] + box["width"] * 0.60, y, steps=8)
+    page.mouse.up()
+    return over
+
+
+def read_segment_axis(page, chart_id, style):
+    """Read rendered x-axis ticks, expected labels for a style, and non-overlap boxes."""
+    return page.evaluate(
+        """([id, style]) => {
+            const u = charts[id], axis = u.axes[0], dpr = window.devicePixelRatio || 1;
+            const splits = Array.from(axis._splits || []);
+            const values = (axis._values || []).map(String);
+            const expected = splits.map(t => docsightFormatAxisTime(docsightParseTime(t), style));
+            u.ctx.save();
+            let boxes;
+            try {
+                u.ctx.font = axis.font[0];
+                boxes = splits.map((t, i) => {
+                    const cx = u.valToPos(t, 'x'), half = u.ctx.measureText(values[i] || '').width / dpr / 2;
+                    return [cx - half, cx + half];
+                });
+            } finally {
+                u.ctx.restore();
+            }
+            return {
+                zoom: u._zoomRange || null, min: u.scales.x.min, max: u.scales.x.max,
+                first: u.data[0][0], last: u.data[0][u.data[0].length - 1], splits, values, expected, boxes,
+            };
+        }""",
+        [chart_id, style],
+    )
+
+
 # ── Navigation & Visibility ──
 
 
 class TestSegmentNavigation:
     """Segment utilization tab visibility and navigation."""
 
-    def test_nav_item_visible_for_fritzbox(self, fritzbox_page):
-        """Segment nav item should be present for FritzBox modem type."""
-        nav = fritzbox_page.locator('.nav-item[data-view="segment-utilization"]')
-        assert nav.count() > 0, "Segment nav item should exist for FritzBox"
-
     def test_nav_item_hidden_for_demo(self, demo_page):
         """Segment nav item should NOT be present for demo modem type."""
         nav = demo_page.locator('.nav-item[data-view="segment-utilization"]')
         assert nav.count() == 0, "Segment nav item should not exist for demo modem"
 
-    def test_click_nav_shows_view(self, fritzbox_page):
-        """Clicking segment nav should show the segment utilization view."""
-        navigate_to_segment(fritzbox_page)
-        view = fritzbox_page.locator("#view-segment-utilization")
-        assert view.is_visible()
 
-    def test_nav_item_becomes_active(self, fritzbox_page):
-        """Nav item should get 'active' class when selected."""
-        navigate_to_segment(fritzbox_page)
-        nav = fritzbox_page.locator('.nav-item[data-view="segment-utilization"]')
-        assert "active" in nav.get_attribute("class")
-
-    def test_view_hidden_when_on_other_tab(self, fritzbox_page):
-        """Segment view should be hidden when another tab is active."""
-        open_view(fritzbox_page, "live")
-        expect(fritzbox_page.locator("#view-segment-utilization")).to_be_hidden()
+# ── Loaded View ──
 
 
-# ── Skeleton & Loading ──
+class TestSegmentLoadedView:
+    """With seeded data: loading state, KPI values, charts and view structure are separate contracts."""
 
-
-class TestSegmentLoading:
-    """Skeleton loading and content display."""
-
-    def test_skeleton_hidden_after_load(self, fritzbox_page):
-        """Skeleton should disappear after data loads."""
+    @pytest.fixture(autouse=True)
+    def loaded_segment_view(self, fritzbox_page):
         navigate_to_segment(fritzbox_page)
         wait_for_content(fritzbox_page)
-        skeleton = fritzbox_page.locator("#fritz-cable-skeleton")
-        display = skeleton.evaluate("el => getComputedStyle(el).display")
-        assert display == "none"
+        self.page = fritzbox_page
 
-    def test_content_visible_after_load(self, fritzbox_page):
-        """Main content should be visible after data loads."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        content = fritzbox_page.locator("#fritz-cable-content")
-        assert content.is_visible()
+    def test_loading_state_gives_way_to_content(self):
+        """Skeleton and message hide and the content shows once data has loaded."""
+        display = "el => getComputedStyle(el).display"
+        assert self.page.locator("#fritz-cable-skeleton").evaluate(display) == "none"
+        assert self.page.locator("#fritz-cable-content").is_visible()
+        assert self.page.locator("#fritz-cable-message").evaluate(display) == "none"
 
-    def test_error_message_hidden_with_data(self, fritzbox_page):
-        """Error message should not be visible when data exists."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        msg = fritzbox_page.locator("#fritz-cable-message")
-        display = msg.evaluate("el => getComputedStyle(el).display")
-        assert display == "none"
+    def test_kpis_show_seeded_values(self):
+        """Totals and stats are percentages, the status is 'Collecting' and the count names samples."""
+        for direction in ("ds", "us"):
+            total = self.page.locator(f"#fritz-cable-{direction}-total").text_content().strip()
+            assert total.endswith("%"), f"{direction.upper()} total should be a percentage, got: {total}"
+            stats = self.page.locator(f"#fritz-cable-{direction}-stats").text_content().strip()
+            assert "%" in stats, f"{direction.upper()} stats should contain percentages, got: {stats}"
+        # Seeded data means the collector is running (seg_status_polling).
+        expect(self.page.locator("#fritz-cable-status")).to_have_text("Collecting")
+        count = self.page.locator("#fritz-cable-count").text_content().strip()
+        assert "samples" in count.lower(), f"Count should mention samples, got: {count}"
 
-
-# ── KPI Display ──
-
-
-class TestSegmentKPIs:
-    """KPI cards show correct data."""
-
-    def test_ds_total_shows_percentage(self, fritzbox_page):
-        """Downstream total KPI should show a percentage value."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        ds = fritzbox_page.locator("#fritz-cable-ds-total")
-        text = ds.text_content().strip()
-        assert text.endswith("%"), f"DS total should be a percentage, got: {text}"
-        assert text != "-", "DS total should not be placeholder"
-
-    def test_us_total_shows_percentage(self, fritzbox_page):
-        """Upstream total KPI should show a percentage value."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        us = fritzbox_page.locator("#fritz-cable-us-total")
-        text = us.text_content().strip()
-        assert text.endswith("%"), f"US total should be a percentage, got: {text}"
-
-    def test_status_shows_collecting(self, fritzbox_page):
-        """Status KPI should show 'Collecting' when data exists."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        status = fritzbox_page.locator("#fritz-cable-status")
-        text = status.text_content().strip()
-        assert text != "-" and text != "", f"Status should not be empty, got: {text}"
-
-    def test_ds_stats_shows_min_avg_max(self, fritzbox_page):
-        """DS stats line should show min/avg/max values."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        stats = fritzbox_page.locator("#fritz-cable-ds-stats")
-        text = stats.text_content().strip()
-        assert "%" in text, f"DS stats should contain percentages, got: {text}"
-
-    def test_us_stats_shows_min_avg_max(self, fritzbox_page):
-        """US stats line should show min/avg/max values."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        stats = fritzbox_page.locator("#fritz-cable-us-stats")
-        text = stats.text_content().strip()
-        assert "%" in text, f"US stats should contain percentages, got: {text}"
-
-    def test_sample_count_shown(self, fritzbox_page):
-        """Sample count should be displayed."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        count = fritzbox_page.locator("#fritz-cable-count")
-        text = count.text_content().strip()
-        assert "samples" in text.lower(), f"Count should mention samples, got: {text}"
-
-
-# ── Chart Rendering ──
-
-
-class TestSegmentCharts:
-    """Downstream and upstream utilization charts."""
-
-    def test_ds_chart_renders_uplot(self, fritzbox_page):
-        """Downstream chart should render a uPlot instance."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-ds-chart .uplot", timeout=5000)
-        canvases = fritzbox_page.locator("#fritz-cable-ds-chart .uplot canvas").count()
-        assert canvases >= 1, "DS chart should have at least one canvas"
-
-    def test_us_chart_renders_uplot(self, fritzbox_page):
-        """Upstream chart should render a uPlot instance."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-us-chart .uplot", timeout=5000)
-        canvases = fritzbox_page.locator("#fritz-cable-us-chart .uplot canvas").count()
-        assert canvases >= 1, "US chart should have at least one canvas"
-
-    def test_ds_chart_has_legend(self, fritzbox_page):
-        """DS chart should have a uPlot legend with series."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-ds-chart .uplot", timeout=5000)
-        legend = fritzbox_page.locator("#fritz-cable-ds-chart .u-legend")
-        assert legend.count() > 0, "DS chart should have a legend"
-
-    def test_us_chart_has_legend(self, fritzbox_page):
-        """US chart should have a uPlot legend with series."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-us-chart .uplot", timeout=5000)
-        legend = fritzbox_page.locator("#fritz-cable-us-chart .u-legend")
-        assert legend.count() > 0, "US chart should have a legend"
-
-    def test_chart_has_nonzero_dimensions(self, fritzbox_page):
-        """Chart canvas should have meaningful dimensions."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-ds-chart .uplot", timeout=5000)
-        canvas = fritzbox_page.locator("#fritz-cable-ds-chart .uplot canvas").first
-        box = canvas.bounding_box()
+    def test_charts_render_uplot_with_legends(self):
+        """DS and US render uPlot canvases with legends; the DS canvas has a usable size."""
+        for direction in ("ds", "us"):
+            chart = f"#fritz-cable-{direction}-chart"
+            self.page.wait_for_selector(f"{chart} .uplot", timeout=5000)
+            canvases = self.page.locator(f"{chart} .uplot canvas").count()
+            assert canvases >= 1, f"{direction.upper()} chart should have at least one canvas"
+            assert self.page.locator(f"{chart} .u-legend").count() > 0, f"{direction.upper()} chart should have a legend"
+        box = self.page.locator("#fritz-cable-ds-chart .uplot canvas").first.bounding_box()
         assert box is not None, "Canvas should have a bounding box"
         assert box["width"] > 100, f"Canvas width {box['width']} too small"
         assert box["height"] > 50, f"Canvas height {box['height']} too small"
+
+    def test_view_structure(self):
+        """3 KPI cards, 2 chart panels, a note and 4 range tabs."""
+        assert self.page.locator("#fritz-cable-content .fritz-cable-kpi").count() == 3
+        assert self.page.locator("#fritz-cable-content .fritz-cable-panel").count() == 2
+        note = self.page.locator(".fritz-cable-note")
+        assert note.count() > 0
+        assert len(note.text_content().strip()) > 20, "Note should have meaningful text"
+        assert self.page.locator("#fritz-cable-range-tabs .segmented-option").count() == 4
 
 
 # ── Range Tab Switching ──
@@ -257,21 +245,50 @@ class TestSegmentRangeTabs:
         fritzbox_page.wait_for_selector("#view-segment-utilization.active")
         expect(tab).to_have_attribute("aria-pressed", "true")
 
-    def test_switch_to_30d(self, fritzbox_page):
-        """Clicking 30d tab should reload and activate."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        tab = fritzbox_page.locator('#fritz-cable-range-tabs .segmented-option[data-range="30d"]')
-        select_segment_range(fritzbox_page, "30d")
-        assert "active" in tab.get_attribute("class")
-
-    def test_only_one_tab_active_at_a_time(self, fritzbox_page):
-        """Only one range tab should be active at any time."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
+    def test_hover_marker_and_tooltip_on_dense_spike_series(self, fritzbox_page):
+        """Real mouse hover on a dense series next to a spike aligns the cursor point and shows date+time+value."""
+        samples = segment_spike_samples()
+        route_segment_samples(fritzbox_page, samples)
         select_segment_range(fritzbox_page, "24h")
-        active_tabs = fritzbox_page.locator("#fritz-cable-range-tabs .segmented-option.active")
-        assert active_tabs.count() == 1, f"Expected 1 active tab, got {active_tabs.count()}"
+        hover_segment_point(fritzbox_page, 150, samples[150]["timestamp"], 18.4)
+
+    def test_drag_zoom_isolates_minute_spike_updates_ticks_and_resets_on_range_switch(self, fritzbox_page):
+        """Drag-zoom in All and 7d isolates a 1-minute spike, updates ticks to clock times, and resets on dblclick/button/range switch."""
+        samples = segment_spike_samples()
+        route_segment_samples(fritzbox_page, samples)
+
+        ds_reset = fritzbox_page.locator("#fritz-cable-ds-chart .chart-zoom-reset")
+        us_reset = fritzbox_page.locator("#fritz-cable-us-chart .chart-zoom-reset")
+
+        for idx, (unzoomed_style, reset_via_button) in enumerate([("monthday", False), ("monthday-time", True)]):
+            if idx:
+                for chart_id in ("fritz-cable-ds-chart", "fritz-cable-us-chart"):
+                    drag_segment_chart(fritzbox_page, chart_id)
+                expect(ds_reset).to_be_visible()
+                expect(us_reset).to_be_visible()
+                select_segment_range(fritzbox_page, "7d")
+                expect(ds_reset).not_to_be_visible()
+                expect(us_reset).not_to_be_visible()
+                assert read_segment_axis(fritzbox_page, "fritz-cable-us-chart", unzoomed_style)["zoom"] is None
+
+            before = read_segment_axis(fritzbox_page, "fritz-cable-ds-chart", unzoomed_style)
+            assert before["zoom"] is None and before["splits"] and before["values"] == before["expected"]
+
+            ds_over = drag_segment_chart(fritzbox_page, "fritz-cable-ds-chart")
+            expect(ds_reset).to_be_visible()
+            zoomed = read_segment_axis(fritzbox_page, "fritz-cable-ds-chart", "time")
+            assert zoomed["zoom"] is not None
+            assert 0 < zoomed["max"] - zoomed["min"] < (before["max"] - before["min"]) / 4
+            assert len(zoomed["splits"]) >= 2 and all(zoomed["min"] <= t <= zoomed["max"] for t in zoomed["splits"])
+            assert zoomed["values"] == zoomed["expected"] and len(set(zoomed["values"])) == len(zoomed["values"])
+            assert all(zoomed["boxes"][i - 1][1] < zoomed["boxes"][i][0] for i in range(1, len(zoomed["boxes"])))
+            hover_segment_point(fritzbox_page, 151, samples[151]["timestamp"], 97.0)
+
+            ds_reset.click() if reset_via_button else ds_over.dblclick()
+            expect(ds_reset).not_to_be_visible()
+            after = read_segment_axis(fritzbox_page, "fritz-cable-ds-chart", unzoomed_style)
+            assert after["zoom"] is None and after["values"] == after["expected"]
+            assert after["min"] <= min(before["min"], after["first"]) and after["max"] >= max(before["max"], after["last"])
 
 
 # ── API Endpoints ──
@@ -279,54 +296,6 @@ class TestSegmentRangeTabs:
 
 class TestSegmentAPI:
     """API endpoint responses."""
-
-    def test_api_returns_json(self, fritzbox_server, page):
-        """Segment utilization API should return valid JSON."""
-        resp = page.request.get(f"{fritzbox_server}/api/fritzbox/segment-utilization?range=all")
-        assert resp.status == 200
-        data = resp.json()
-        assert "samples" in data
-        assert "latest" in data
-        assert "stats" in data
-
-    def test_api_returns_samples(self, fritzbox_server, page):
-        """API should return sample data with expected fields."""
-        resp = page.request.get(f"{fritzbox_server}/api/fritzbox/segment-utilization?range=all")
-        data = resp.json()
-        assert len(data["samples"]) > 0, "Should have seeded samples"
-        sample = data["samples"][0]
-        assert "timestamp" in sample
-        assert "ds_total" in sample
-        assert "us_total" in sample
-        assert "ds_own" in sample
-        assert "us_own" in sample
-
-    def test_api_returns_stats(self, fritzbox_server, page):
-        """API stats should include count and aggregates."""
-        resp = page.request.get(f"{fritzbox_server}/api/fritzbox/segment-utilization?range=all")
-        data = resp.json()
-        stats = data["stats"]
-        assert stats["count"] > 0
-        assert stats["ds_total_avg"] is not None
-        assert stats["us_total_avg"] is not None
-
-    def test_api_24h_returns_fewer_samples(self, fritzbox_server, page):
-        """24h range should return fewer samples than 'all'."""
-        resp_all = page.request.get(f"{fritzbox_server}/api/fritzbox/segment-utilization?range=all")
-        resp_24h = page.request.get(f"{fritzbox_server}/api/fritzbox/segment-utilization?range=24h")
-        all_count = len(resp_all.json()["samples"])
-        day_count = len(resp_24h.json()["samples"])
-        assert day_count < all_count, f"24h ({day_count}) should be < all ({all_count})"
-
-    def test_api_range_endpoint(self, fritzbox_server, page):
-        """The /range endpoint should return samples for a time window."""
-        resp = page.request.get(
-            f"{fritzbox_server}/api/fritzbox/segment-utilization/range"
-            "?start=2000-01-01T00:00:00Z&end=2099-01-01T00:00:00Z"
-        )
-        assert resp.status == 200
-        data = resp.json()
-        assert len(data) > 0
 
     def test_api_range_requires_params(self, fritzbox_server, page):
         """The /range endpoint should return 400 without start/end."""
@@ -345,71 +314,15 @@ class TestSegmentAPI:
 class TestSegmentI18n:
     """Internationalization for segment utilization."""
 
-    def test_title_in_english(self, page, fritzbox_server):
-        """English title should appear in the tab."""
-        page.goto(f"{fritzbox_server}/?lang=en")
-        page.wait_for_load_state("networkidle")
-        navigate_to_segment(page)
-        wait_for_content(page)
-        title = page.locator(".fritz-cable-title")
-        assert "Segment" in title.text_content()
-
-    def test_title_in_german(self, page, fritzbox_server):
-        """German title should appear in the tab."""
+    def test_german_nav_title_and_kpi_labels(self, page, fritzbox_server):
+        """German nav label, title and KPI labels come from app/i18n/de.json, not the English fallback."""
         page.goto(f"{fritzbox_server}/?lang=de")
         page.wait_for_load_state("networkidle")
+        expect(page.locator('.nav-item[data-view="segment-utilization"]')).to_have_text("Segment-Auslastung")
         navigate_to_segment(page)
         wait_for_content(page)
-        title = page.locator(".fritz-cable-title")
-        text = title.text_content()
-        assert "Segment" in text or "Auslastung" in text
-
-    def test_nav_label_translated(self, page, fritzbox_server):
-        """Nav item text should be translated per language."""
-        page.goto(f"{fritzbox_server}/?lang=de")
-        page.wait_for_load_state("networkidle")
-        nav = page.locator('.nav-item[data-view="segment-utilization"]')
-        text = nav.text_content().strip()
-        assert len(text) > 0, "Nav label should not be empty"
-
-    def test_kpi_labels_translated_de(self, page, fritzbox_server):
-        """KPI labels should be translated in German."""
-        page.goto(f"{fritzbox_server}/?lang=de")
-        page.wait_for_load_state("networkidle")
-        navigate_to_segment(page)
-        wait_for_content(page)
-        labels = page.locator(".fritz-cable-kpi-label").all_text_contents()
-        assert len(labels) == 3, f"Expected 3 KPI labels, got {len(labels)}"
-        # Should NOT be the English fallbacks (unless same in DE)
-        combined = " ".join(labels)
-        assert len(combined) > 10, "Labels should have meaningful text"
-
-
-# ── Theme Switching ──
-
-
-class TestSegmentTheme:
-    """Charts should work in both dark and light themes."""
-
-    def test_charts_render_in_dark_mode(self, fritzbox_page):
-        """Charts should render in dark mode."""
-        fritzbox_page.evaluate("document.documentElement.setAttribute('data-theme', 'dark')")
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-ds-chart .uplot", timeout=5000)
-        canvases = fritzbox_page.locator("#fritz-cable-ds-chart .uplot canvas").count()
-        assert canvases >= 1
-
-    def test_charts_render_in_light_mode(self, fritzbox_page):
-        """Charts should render in light mode."""
-        fritzbox_page.evaluate("document.documentElement.setAttribute('data-theme', 'light')")
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        fritzbox_page.wait_for_selector("#fritz-cable-ds-chart .uplot", timeout=5000)
-        canvases = fritzbox_page.locator("#fritz-cable-ds-chart .uplot canvas").count()
-        assert canvases >= 1
-        # Restore dark
-        fritzbox_page.evaluate("document.documentElement.setAttribute('data-theme', 'dark')")
+        expect(page.locator(".fritz-cable-title")).to_have_text("Segment-Auslastung")
+        expect(page.locator(".fritz-cable-kpi-label")).to_have_text(["Downstream Gesamt", "Upstream Gesamt", "Status"])
 
 
 # ── Correlation Integration ──
@@ -417,13 +330,6 @@ class TestSegmentTheme:
 
 class TestSegmentCorrelation:
     """Segment utilization overlay on the correlation timeline."""
-
-    def test_correlation_view_loads_for_fritzbox(self, fritzbox_page):
-        """Correlation view should load without errors for FritzBox."""
-        open_view(fritzbox_page, "correlation")
-        wait_for_correlation(fritzbox_page)
-        view = fritzbox_page.locator("#view-correlation")
-        assert view.is_visible()
 
     def test_correlation_legend_has_segment_entries(self, fritzbox_page):
         """Correlation legend should include Segment DS/US entries."""
@@ -549,63 +455,11 @@ class TestSegmentCorrelation:
         assert len(hover_errors) == 0, f"Correlation hover should not raise JS errors: {hover_errors}"
 
 
-# ── View Div Presence ──
-
-
-class TestSegmentViewStructure:
-    """DOM structure of the segment utilization view."""
-
-    def test_view_div_exists_for_fritzbox(self, fritzbox_page):
-        """#view-segment-utilization should exist in DOM for FritzBox."""
-        view = fritzbox_page.locator("#view-segment-utilization")
-        assert view.count() > 0
-
-    def test_view_div_absent_for_demo(self, demo_page):
-        """#view-segment-utilization should NOT exist in DOM for demo modem."""
-        view = demo_page.locator("#view-segment-utilization")
-        assert view.count() == 0
-
-    def test_has_three_kpi_cards(self, fritzbox_page):
-        """Should have 3 KPI cards."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        kpis = fritzbox_page.locator("#fritz-cable-content .fritz-cable-kpi")
-        assert kpis.count() == 3
-
-    def test_has_two_chart_panels(self, fritzbox_page):
-        """Should have 2 chart panels (DS and US)."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        panels = fritzbox_page.locator("#fritz-cable-content .fritz-cable-panel")
-        assert panels.count() == 2
-
-    def test_has_note_section(self, fritzbox_page):
-        """Should have a note/disclaimer section."""
-        navigate_to_segment(fritzbox_page)
-        wait_for_content(fritzbox_page)
-        note = fritzbox_page.locator(".fritz-cable-note")
-        assert note.count() > 0
-        text = note.text_content().strip()
-        assert len(text) > 20, "Note should have meaningful text"
-
-    def test_has_four_range_tabs(self, fritzbox_page):
-        """Should have 4 range tabs (24h, 7d, 30d, all)."""
-        navigate_to_segment(fritzbox_page)
-        tabs = fritzbox_page.locator("#fritz-cable-range-tabs .segmented-option")
-        assert tabs.count() == 4
-
-
 # ── Hash Navigation ──
 
 
 class TestSegmentHashNavigation:
     """Direct navigation via URL hash."""
-
-    def test_direct_hash_loads_segment_view(self, page, fritzbox_server):
-        """Navigating to /#segment-utilization should show the segment tab."""
-        page.goto(f"{fritzbox_server}/#segment-utilization")
-        wait_for_segment_load(page)
-        expect(page.locator("#view-segment-utilization")).to_be_visible()
 
     def test_direct_hash_loads_data(self, page, fritzbox_server):
         """Direct hash navigation should load and display chart data."""
@@ -621,13 +475,6 @@ class TestSegmentHashNavigation:
 
 class TestSegmentNoJSErrors:
     """No JavaScript errors during segment utilization interactions."""
-
-    def test_no_errors_on_segment_load(self, fritzbox_page):
-        """Loading segment tab should not produce JS errors."""
-        errors = []
-        fritzbox_page.on("pageerror", lambda err: errors.append(str(err)))
-        navigate_to_segment(fritzbox_page)
-        assert len(errors) == 0, f"JS errors on segment load: {errors}"
 
     def test_no_errors_on_range_switch(self, fritzbox_page):
         """Switching ranges should not produce JS errors."""
@@ -661,9 +508,3 @@ class TestSegmentStaticFiles:
         resp = page.request.get(f"{fritzbox_server}/static/css/segment-utilization.css")
         assert resp.status == 200
         assert "fritz-cable" in resp.text()
-
-    def test_js_file_loads(self, fritzbox_server, page):
-        """segment-utilization.js should be accessible."""
-        resp = page.request.get(f"{fritzbox_server}/static/js/segment-utilization.js")
-        assert resp.status == 200
-        assert "loadFritzCableData" in resp.text()

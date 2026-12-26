@@ -1,34 +1,13 @@
 """Tests for analyzer health classification and summary behavior."""
 
 import pytest
-from unittest.mock import patch
-from app import analyzer
-from app.analyzer import analyze, _parse_float, _parse_qam_order, _resolve_modulation, _channel_bitrate_mbps, _metric_healths
+from app.analyzer import analyze
 from tests.analyzer.factories import (
     make_data as _make_data,
     make_ds30 as _make_ds30,
     make_ds31 as _make_ds31,
     make_us30 as _make_us30,
 )
-
-
-# -- parse_float --
-
-class TestParseFloat:
-    def test_normal(self):
-        assert _parse_float("3.5") == 3.5
-
-    def test_negative(self):
-        assert _parse_float("-7.2") == -7.2
-
-    def test_none(self):
-        assert _parse_float(None) is None
-
-    def test_empty_string(self):
-        assert _parse_float("") is None
-
-    def test_custom_default(self):
-        assert _parse_float("bad", default=-1.0) == -1.0
 
 
 # -- Health assessment: good --
@@ -189,14 +168,6 @@ class TestHealthCritical:
                 ),
             },
             {
-                "label": "us power critical low",
-                "expected_issue": "us_power_critical_low",
-                "data": _make_data(
-                    ds30=[_make_ds30(1, power=2.0, mse="-35")],
-                    us30=[_make_us30(1, power=33.0)],
-                ),
-            },
-            {
                 "label": "snr critical",
                 "expected_issue": "snr_critical",
                 "data": _make_data(
@@ -219,7 +190,7 @@ class TestHealthCritical:
         )
         result = analyze(data)
         assert "uncorr_errors_high" in result["summary"]["health_issues"]
-        assert result["summary"]["health"] in ("tolerated", "marginal", "critical")
+        assert result["summary"]["health"] == "tolerated"
 
     def test_uncorrectable_percent_requires_both_error_counter_types(self):
         """Partial counter support must not be scored as 100% uncorrectable."""
@@ -249,6 +220,153 @@ class TestHealthCritical:
         assert "us_power_critical_high" in issues
         assert "snr_critical" in issues
         assert "uncorr_errors_critical" in issues
+
+
+class TestLowUpstreamPowerAlone:
+    """Low upstream power is outside the nominal window but does not hurt the link.
+
+    The specification defines no lower upstream limit, so low power on its own
+    is rated at most marginal. Low OFDMA power is not rated, because the
+    specification gives no OFDM level range at all. High upstream power stays
+    critical.
+    """
+
+    def _make_ofdma(self, power):
+        return {
+            "channelID": 9,
+            "frequency": "30-60 MHz",
+            "powerLevel": str(power),
+            "type": "OFDMA",
+            "modulation": "OFDMA",
+            "profile_modulation": "1024QAM",
+        }
+
+    def test_only_low_sc_qam_power_is_marginal(self):
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us30=[_make_us30(1, power=33.0), _make_us30(2, power=44.0)],
+        ))
+
+        assert result["summary"]["health"] == "marginal"
+        assert result["summary"]["health_issues"] == ["us_power_marginal_low"]
+        low = result["us_channels"][0]
+        assert low["health"] == "warning"
+        assert low["power_health"] == "warning"
+        assert low["health_detail"] == "power warning low"
+
+    @pytest.mark.parametrize("power", [17.0, 30.0, 35.0, 40.0, 44.0])
+    def test_low_ofdma_power_is_not_rated(self, power):
+        """The specification defines no OFDM level range, so low OFDMA power is not a finding."""
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us31=[self._make_ofdma(power)],
+        ))
+
+        assert result["summary"]["health"] == "good"
+        assert result["summary"]["health_issues"] == []
+        channel = result["us_channels"][0]
+        assert channel["health"] == "good"
+        assert "power_health" not in channel
+        assert channel["health_detail"] == ""
+
+    @pytest.mark.parametrize("power", [0.0, 16.9])
+    def test_implausible_ofdma_power_is_not_good(self, power):
+        """Below P1.6min no modem transmits, so the value is a warning, not good."""
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us31=[self._make_ofdma(power)],
+        ))
+
+        assert result["summary"]["health"] == "marginal"
+        assert result["summary"]["health_issues"] == ["us_power_marginal_low"]
+        assert result["us_channels"][0]["health_detail"] == "power warning low"
+
+    @pytest.mark.parametrize(
+        "power, health, issues",
+        [
+            (49.0, "marginal", ["us_power_marginal_high"]),
+            (51.0, "critical", ["us_power_critical_high"]),
+        ],
+    )
+    def test_high_ofdma_power_is_still_rated(self, power, health, issues):
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us31=[self._make_ofdma(power)],
+        ))
+
+        assert result["summary"]["health"] == health
+        assert result["summary"]["health_issues"] == issues
+
+    def test_low_ofdma_power_with_reduced_profile_modulation_is_marginal(self):
+        """On OFDMA the line quality shows in the profile modulation, not the level."""
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us31=[{**self._make_ofdma(35.0), "profile_modulation": "64QAM"}],
+        ))
+
+        assert result["summary"]["health"] == "marginal"
+        assert result["summary"]["health_issues"] == ["us_modulation_marginal"]
+        assert result["us_channels"][0]["health_detail"] == "modulation warning"
+
+    def test_low_ofdma_and_low_sc_qam_power_rate_only_the_sc_qam_channel(self):
+        """The FRITZ!Box line from Discussion #1108: SC-QAM below 37.1 stays marginal."""
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us30=[_make_us30(1, power=34.8), _make_us30(2, power=37.5)],
+            us31=[self._make_ofdma(35.0)],
+        ))
+
+        assert result["summary"]["health"] == "marginal"
+        assert result["summary"]["health_issues"] == ["us_power_marginal_low"]
+        by_id = {ch["channel_id"]: ch for ch in result["us_channels"]}
+        assert by_id[1]["health"] == "warning"
+        assert by_id[9]["health"] == "good"
+
+    def test_low_power_is_never_good(self):
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us30=[_make_us30(1, power=10.0)],
+        ))
+
+        assert result["summary"]["health"] == "marginal"
+        assert result["us_channels"][0]["health"] == "warning"
+
+    def test_only_high_power_stays_critical(self):
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us30=[_make_us30(1, power=55.0)],
+        ))
+
+        assert result["summary"]["health"] == "critical"
+        assert result["summary"]["health_issues"] == ["us_power_critical_high"]
+        assert result["us_channels"][0]["health"] == "critical"
+        assert result["us_channels"][0]["health_detail"] == "power critical high"
+
+    def test_low_and_high_channels_stay_critical(self):
+        result = analyze(_make_data(
+            ds30=[_make_ds30(1, power=2.0, mse="-35")],
+            us30=[_make_us30(1, power=33.0), _make_us30(2, power=55.0)],
+        ))
+
+        assert result["summary"]["health"] == "critical"
+        assert result["summary"]["health_issues"] == ["us_power_critical_high", "us_power_marginal_low"]
+
+    @pytest.mark.parametrize(
+        "ds_channel, us_channel, critical_issue",
+        [
+            (_make_ds30(1, power=2.0, mse="-27"), _make_us30(1, power=33.0), "snr_critical"),
+            (_make_ds30(1, power=21.0, mse="-35"), _make_us30(1, power=33.0), "ds_power_critical"),
+            (_make_ds30(1, power=2.0, mse="-35"), _make_us30(1, power=33.0, modulation="QPSK"), "us_modulation_critical"),
+            (_make_ds30(1, power=2.0, mse="-35", corr=9000, uncorr=1000), _make_us30(1, power=33.0), "uncorr_errors_critical"),
+        ],
+    )
+    def test_low_power_with_another_critical_finding_stays_critical(self, ds_channel, us_channel, critical_issue):
+        result = analyze(_make_data(ds30=[ds_channel], us30=[us_channel]))
+
+        assert result["summary"]["health"] == "critical"
+        assert critical_issue in result["summary"]["health_issues"]
+        assert "us_power_marginal_low" in result["summary"]["health_issues"]
+        assert "us_power_critical_low" not in result["summary"]["health_issues"]
 
 
 # -- Channel parsing --

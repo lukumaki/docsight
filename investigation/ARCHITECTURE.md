@@ -56,5 +56,5 @@ This proposal is not implemented. It preserves the built-in `CH7465Driver` sourc
 - `app/collectors/__init__.py`, `app/collectors/base.py`, `app/main.py` — module collector construction and scheduling.
 - `app/storage/schema.py`, `app/storage/events.py`, `app/storage/migrations.py` — event schema, writes, and migrations.
 - `app/smart_capture/engine.py`, `app/main.py` — event evaluation and current Smart Capture wiring.
-- `docs/PROJECT_LOG.md` — phase chronology and status.
+- `investigation/PROJECT_LOG.md` — phase chronology and status.
 - Workspace-level historical reports, currently outside this Git clone: `PHASE4_DOCSIGHT_FORK_AUDIT.md` and `STEP2_GIT_CONNECTION_AUDIT.md`.

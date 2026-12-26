@@ -9,15 +9,14 @@ from typing import Any
 
 import requests
 
-from ...config import parse_config_bool
-from ...tz import utc_now
+from ...modules.speedtest.client import RUN_ACCEPTED, SpeedtestClient, public_error
+from ...tz import UTC_FMT, parse_iso_utc, utc_now
 from ...types import EventDict
 from ..types import CAPTURE_ACTION_TYPE, ExecutionStatus
 
 log = logging.getLogger("docsis.smart_capture.adapters.speedtest")
 
 DEFAULT_MATCH_WINDOW_SECONDS = 900  # 15 minutes
-_ACCEPTED_STATUS_CODES = {200, 201, 202, 204}
 
 
 class SpeedtestAdapter:
@@ -27,18 +26,8 @@ class SpeedtestAdapter:
         self.action_type = CAPTURE_ACTION_TYPE
         self._storage = storage
         self._config = config_mgr
-        url = config_mgr.get("speedtest_tracker_url", "").rstrip("/")
-        token = config_mgr.get("speedtest_tracker_token", "")
-        tls_insecure = parse_config_bool(config_mgr.get("speedtest_tls_insecure", False))
-        self._run_url = f"{url}/api/v1/speedtests/run"
-        self._results_url = f"{url}/api/v1/results"
-        self._verify_tls = not tls_insecure
+        self._client = SpeedtestClient.from_config(config_mgr)
         self._execute_lock = threading.Lock()
-        self._session = requests.Session()
-        self._session.headers.update({
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-        })
 
     def execute(self, execution_id: int, event: EventDict) -> tuple[bool, str | None]:
         """POST to STT run endpoint after speedtest-specific safety preflight."""
@@ -49,7 +38,8 @@ class SpeedtestAdapter:
             return self._execute_locked(execution_id, event)
 
     def _execute_locked(self, execution_id: int, event: EventDict) -> tuple[bool, str | None]:
-        reference_ts = self._parse_timestamp(event.get("timestamp", ""))
+        self._client = SpeedtestClient.from_config(self._config, self._client)  # settings can change at runtime
+        reference_ts = parse_iso_utc(event.get("timestamp"))
         if reference_ts is None:
             reference_ts = datetime.now(timezone.utc)
 
@@ -65,13 +55,13 @@ class SpeedtestAdapter:
             return False, suppression_reason
 
         try:
-            resp = self._session.post(self._run_url, timeout=15, verify=self._verify_tls)
-            if resp.status_code in _ACCEPTED_STATUS_CODES:
+            resp = self._client.run(timeout=15)
+            if resp.status_code in RUN_ACCEPTED:
                 self._mark_fired(execution_id, event)
                 log.info("Smart Capture: triggered STT run (execution #%d)", execution_id)
                 return True, None
 
-            error = f"STT returned {resp.status_code}: {resp.text[:200]}"
+            error = f"STT returned {resp.status_code}"
             self._storage.update_execution(
                 execution_id,
                 status=ExecutionStatus.EXPIRED,
@@ -89,16 +79,16 @@ class SpeedtestAdapter:
             log.warning("Smart Capture: STT trigger timeout for #%d; awaiting result import",
                         execution_id)
             return True, None
-        except Exception as e:
-            error = str(e)
+        except Exception as exc:
+            error = public_error(exc)
             self._storage.update_execution(
                 execution_id,
                 status=ExecutionStatus.EXPIRED,
                 last_error=error,
                 attempt_count=1,
             )
-            log.warning("Smart Capture: STT trigger error for #%d: %s",
-                        execution_id, error)
+            log.warning("Smart Capture: STT trigger error for #%d: %s (%s)",
+                        execution_id, error, type(exc).__name__)
             return False, error
 
     def _mark_fired(self, execution_id: int, event: EventDict,
@@ -138,9 +128,7 @@ class SpeedtestAdapter:
             if reason:
                 return reason
 
-            latest_fire_ts = self._parse_timestamp(
-                self._storage.get_latest_smart_capture_fire(self.action_type) or ""
-            )
+            latest_fire_ts = parse_iso_utc(self._storage.get_latest_smart_capture_fire(self.action_type))
             reason = self._interval_reason(
                 latest_fire_ts,
                 reference_ts,
@@ -164,9 +152,7 @@ class SpeedtestAdapter:
 
     def _latest_tracker_result_timestamp(self) -> datetime | None:
         timestamps = []
-        cached_ts = self._parse_timestamp(
-            self._storage.get_latest_speedtest_result_timestamp() or ""
-        )
+        cached_ts = parse_iso_utc(self._storage.get_latest_speedtest_result_timestamp())
         if cached_ts is not None:
             timestamps.append(cached_ts)
 
@@ -177,23 +163,13 @@ class SpeedtestAdapter:
         return max(timestamps) if timestamps else None
 
     def _fetch_latest_remote_result_timestamp(self) -> datetime | None:
-        try:
-            resp = self._session.get(
-                self._results_url,
-                params={"per_page": 1},
-                timeout=5,
-                verify=self._verify_tls,
-            )
-            if resp.status_code != 200:
-                return None
-            payload = resp.json()
-            data = payload.get("data", []) if isinstance(payload, dict) else []
-            if not data:
-                return None
-            first = data[0] if isinstance(data[0], dict) else {}
-            return self._parse_timestamp(str(first.get("timestamp", "")))
-        except Exception:
-            return None
+        latest, _ = self._client.get_latest_with_error(1)
+        # Tracker times without an offset are taken as UTC, as the result import does.
+        ts = latest[0]["timestamp"] if latest else None
+        parsed = parse_iso_utc(ts)
+        if latest and parsed is None:
+            log.debug("Smart Capture: latest STT result has no readable time")
+        return parsed
 
     @staticmethod
     def _interval_reason(previous_ts: datetime | None, reference_ts: datetime,
@@ -228,10 +204,12 @@ class SpeedtestAdapter:
         if not fired:
             return
 
-        # Parse all result timestamps upfront
+        # Parse all result timestamps upfront; skip failed/incomplete results without both speeds
         parsed_results = []
         for result in results:
-            result_ts = self._parse_timestamp(result.get("timestamp", ""))
+            if result.get("download_mbps") is None or result.get("upload_mbps") is None:
+                continue
+            result_ts = parse_iso_utc(result.get("timestamp"))
             if result_ts is not None:
                 parsed_results.append((result, result_ts))
 
@@ -242,7 +220,7 @@ class SpeedtestAdapter:
         match_window = self._match_window_seconds()
 
         for execution in fired:
-            fired_ts = self._parse_timestamp(execution.get("fired_at", ""))
+            fired_ts = parse_iso_utc(execution.get("fired_at"))
             if fired_ts is None:
                 continue
 
@@ -275,27 +253,4 @@ class SpeedtestAdapter:
 
     @staticmethod
     def _format_utc(dt: datetime) -> str:
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    @staticmethod
-    def _parse_timestamp(ts: str) -> datetime | None:
-        """Parse ISO-8601 timestamp to UTC datetime via fromisoformat().
-
-        Handles Z-suffix, offset-bearing timestamps (+00:00, +02:00),
-        and fractional seconds. All results are converted to UTC.
-        """
-        if not ts:
-            return None
-        try:
-            # fromisoformat handles offsets and fractional seconds natively
-            # but needs Z replaced with +00:00 on Python < 3.11
-            normalized = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-            dt = datetime.fromisoformat(normalized)
-            # Convert to UTC if offset-aware
-            if dt.tzinfo is not None:
-                dt = dt.astimezone(timezone.utc)
-            else:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt
-        except (ValueError, TypeError):
-            return None
+        return dt.astimezone(timezone.utc).strftime(UTC_FMT)

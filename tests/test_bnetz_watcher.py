@@ -1,13 +1,13 @@
 """Tests for BNetzA file watcher collector."""
 
-import os
-import tempfile
-import pytest
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from app.modules.bnetz.collector import BnetzWatcherCollector, _read_marker, _append_marker
 
 
+@pytest.mark.usefixtures("class_mock_storage")
 class TestBnetzWatcherEnabled:
     def _make_collector(self, watch_configured=True):
         config_mgr = MagicMock()
@@ -15,9 +15,7 @@ class TestBnetzWatcherEnabled:
         config_mgr.get.side_effect = lambda k, *a: {
             "bnetz_watch_dir": "/data/bnetz",
         }.get(k, a[0] if a else None)
-        storage = MagicMock()
-        storage.db_path = os.path.join(tempfile.mkdtemp(), "test.db")
-        return BnetzWatcherCollector(config_mgr=config_mgr, storage=storage), config_mgr, storage
+        return BnetzWatcherCollector(config_mgr=config_mgr, storage=self.storage), config_mgr, self.storage
 
     def test_is_enabled_true(self):
         c, *_ = self._make_collector(watch_configured=True)
@@ -36,6 +34,7 @@ class TestBnetzWatcherEnabled:
         assert c.poll_interval_seconds == 300
 
 
+@pytest.mark.usefixtures("class_mock_storage")
 class TestBnetzWatcherCollect:
     def _make_collector(self, watch_dir):
         config_mgr = MagicMock()
@@ -43,9 +42,7 @@ class TestBnetzWatcherCollect:
         config_mgr.get.side_effect = lambda k, *a: {
             "bnetz_watch_dir": watch_dir,
         }.get(k, a[0] if a else None)
-        storage = MagicMock()
-        storage.db_path = os.path.join(tempfile.mkdtemp(), "test.db")
-        return BnetzWatcherCollector(config_mgr=config_mgr, storage=storage), config_mgr, storage
+        return BnetzWatcherCollector(config_mgr=config_mgr, storage=self.storage), config_mgr, self.storage
 
     def test_missing_dir_returns_failure(self):
         c, *_ = self._make_collector("/nonexistent/path/12345")
@@ -176,16 +173,40 @@ class TestBnetzWatcherCollect:
         assert marker.exists()
         assert "test.pdf" in marker.read_text()
 
+    @patch("app.modules.bnetz.collector.BnetzWatcherCollector._import_pdf")
+    def test_skips_a_directory_named_like_a_measurement(self, mock_import, tmp_path):
+        (tmp_path / "folder.pdf").mkdir()
+
+        c, *_ = self._make_collector(str(tmp_path))
+        result = c.collect()
+
+        assert result.data == {"imported": 0, "errors": 0}
+        mock_import.assert_not_called()
+        assert not (tmp_path / ".imported").exists()
+
+    @patch("app.modules.bnetz.collector.shutil.move", side_effect=OSError("read-only"))
+    @patch("app.modules.bnetz.collector.BnetzWatcherCollector._import_pdf")
+    def test_a_stored_file_that_cannot_be_moved_is_not_imported_again(self, mock_import, mock_move, tmp_path):
+        (tmp_path / "test.pdf").write_bytes(b"%PDF-test")
+
+        c, *_ = self._make_collector(str(tmp_path))
+        result = c.collect()
+
+        assert result.success is True
+        assert result.data == {"imported": 1, "errors": 0}
+        assert "test.pdf" in (tmp_path / ".imported").read_text()
+        assert (tmp_path / "test.pdf").exists()
+        assert c.collect().data == {"imported": 0, "errors": 0}
+        mock_import.assert_called_once()
+
     def test_get_status_includes_watch_dir(self):
         config_mgr = MagicMock()
         config_mgr.is_bnetz_watch_configured.return_value = True
         config_mgr.get.side_effect = lambda k, *a: {
             "bnetz_watch_dir": "/data/bnetz",
         }.get(k, a[0] if a else None)
-        storage = MagicMock()
-        storage.db_path = os.path.join(tempfile.mkdtemp(), "test.db")
 
-        c = BnetzWatcherCollector(config_mgr=config_mgr, storage=storage)
+        c = BnetzWatcherCollector(config_mgr=config_mgr, storage=self.storage)
         status = c.get_status()
 
         assert status["name"] == "bnetz_watcher"
@@ -197,6 +218,12 @@ class TestMarkerHelpers:
     def test_read_marker_nonexistent(self, tmp_path):
         result = _read_marker(str(tmp_path / "nonexistent"))
         assert result == set()
+
+    def test_read_marker_raises_when_the_marker_cannot_be_read(self, tmp_path):
+        # Treating an unreadable marker as empty would import every file again.
+        # Opening a directory raises IsADirectoryError, or PermissionError on Windows.
+        with pytest.raises((IsADirectoryError, PermissionError)):
+            _read_marker(str(tmp_path))
 
     def test_read_marker_with_content(self, tmp_path):
         marker = tmp_path / ".imported"

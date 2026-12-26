@@ -7,6 +7,8 @@ import pytest
 from pypdf import PdfReader
 from unittest.mock import Mock, patch
 from app.analyzer import analyze
+from app.config import ConfigManager
+from app.tz import parse_utc
 from app.threshold_profiles import BUILTIN_THRESHOLD_PROFILES
 
 
@@ -112,9 +114,11 @@ class TestReportHelpers:
         assert _format_optional_count(None) == "N/A"
         assert _format_optional_count(0) == "0"
         assert _format_optional_count(1234) == "1,234"
+        # Older snapshots can hold a driver's counters as text.
+        assert [_format_optional_count(value) for value in ("1234", "bad", "inf")] == ["1,234", "N/A", "N/A"]
 
     def test_diagnostic_notes_trust_analyzer_metric_health(self):
-        from app.modules.reports.report import _build_diagnostic_notes
+        from app.modules.reports.report import _aggregate_report_period
 
         analysis = {
             "analysis_meta": _add_builtin_analysis_meta({})["analysis_meta"],
@@ -142,13 +146,13 @@ class TestReportHelpers:
             ],
         }
 
-        notes = _build_diagnostic_notes(analysis)
+        notes = _aggregate_report_period([analysis])[0]["diagnostic_notes"]
 
         assert [note["type"] for note in notes] == ["us_power_high"]
         assert notes[0]["channel_type"] == "OFDMA"
 
     def test_ofdm_good_analyzer_metric_health_produces_no_diagnostic_note(self):
-        from app.modules.reports.report import _build_diagnostic_notes
+        from app.modules.reports.report import _aggregate_report_period
 
         analysis = _add_builtin_analysis_meta(_analyze_downstream_channel(
             docsis="3.1",
@@ -163,10 +167,10 @@ class TestReportHelpers:
         assert channel["power_health"] == "good"
         assert channel["snr_health"] == "good"
 
-        assert _build_diagnostic_notes(analysis) == []
+        assert _aggregate_report_period([analysis])[0]["diagnostic_notes"] == []
 
     def test_ofdm_legacy_metric_health_fallback_uses_ofdm_thresholds(self):
-        from app.modules.reports.report import _build_diagnostic_notes
+        from app.modules.reports.report import _aggregate_report_period
 
         analysis = _add_builtin_analysis_meta(_analyze_downstream_channel(
             docsis="3.1",
@@ -178,10 +182,10 @@ class TestReportHelpers:
         assert "power_health" not in analysis["ds_channels"][0]
         assert "snr_health" not in analysis["ds_channels"][0]
 
-        assert _build_diagnostic_notes(analysis) == []
+        assert _aggregate_report_period([analysis])[0]["diagnostic_notes"] == []
 
     def test_bad_ofdm_values_produce_notes_with_ofdm_limits(self):
-        from app.modules.reports.report import _build_diagnostic_notes
+        from app.modules.reports.report import _aggregate_report_period
 
         analysis = _add_builtin_analysis_meta(_analyze_downstream_channel(
             docsis="3.1",
@@ -191,14 +195,14 @@ class TestReportHelpers:
             channel_type="OFDM",
         ))
 
-        notes = _build_diagnostic_notes(analysis)
+        notes = _aggregate_report_period([analysis])[0]["diagnostic_notes"]
 
         assert [note["type"] for note in notes] == ["ds_power_low", "snr_low"]
         assert notes[0]["spec_min"] == -15.0
         assert notes[1]["spec_min"] == 24.5
 
     def test_sc_qam_diagnostic_thresholds_remain_unchanged(self):
-        from app.modules.reports.report import _build_diagnostic_notes
+        from app.modules.reports.report import _aggregate_report_period
 
         analysis = _add_builtin_analysis_meta(_analyze_downstream_channel(
             docsis="3.0",
@@ -208,7 +212,7 @@ class TestReportHelpers:
             channel_type="SC-QAM",
         ))
 
-        notes = _build_diagnostic_notes(analysis)
+        notes = _aggregate_report_period([analysis])[0]["diagnostic_notes"]
 
         assert [note["type"] for note in notes] == ["ds_power_low", "snr_low"]
         assert notes[0]["spec_min"] == -8.0
@@ -305,7 +309,7 @@ class TestReportHelpers:
 
 
 class TestComplaintRoutes:
-    def test_api_report_passes_customer_details_to_pdf_generator(self):
+    def test_api_report_passes_customer_details_to_pdf_generator(self, app):
         from app.modules.reports import routes
 
         storage = Mock()
@@ -327,6 +331,7 @@ class TestComplaintRoutes:
             with patch.object(routes.current_runtime(), "storage", storage), \
                  patch.object(routes.current_runtime(), "config_manager", config_manager), \
                  patch.object(routes.current_runtime(), "get_state", return_value={"analysis": analysis, "connection_info": {}}), \
+                 patch.object(routes, "_report_evidence", return_value={}), \
                  patch.object(routes, "generate_report", return_value=pdf_bytes) as generate_report:
                 response = getattr(routes.api_report, "__wrapped__")()
 
@@ -337,7 +342,7 @@ class TestComplaintRoutes:
         assert generate_report.call_args.kwargs["customer_number"] == "KD-123456"
         assert generate_report.call_args.kwargs["customer_address"] == "Musterstraße 1\n12345 Musterstadt"
 
-    def test_api_incident_timeline_loads_only_the_sources_the_case_view_plots(self):
+    def test_api_incident_timeline_loads_only_the_sources_the_case_view_plots(self, app):
         from app.modules.journal import routes
 
         storage = Mock()
@@ -349,13 +354,14 @@ class TestComplaintRoutes:
 
         with app.test_request_context("/api/incidents/7/timeline"):
             with patch.object(routes, "_get_journal_storage", return_value=storage), \
-                 patch.object(routes.current_runtime(), "storage", core):
+                 patch.object(routes.current_runtime(), "storage", core), \
+                 patch.object(routes, "BnetzStorage", **{"return_value.get_bnetz_in_range.return_value": []}):
                 response = getattr(routes.api_incident_timeline, "__wrapped__")(7)
 
         assert response.status_code == 200
         assert core.get_correlation_timeline.call_args.kwargs["sources"] == {"modem", "speedtest", "events"}
 
-    def test_api_incident_report_passes_customer_details_to_pdf_generator(self):
+    def test_api_incident_report_passes_customer_details_to_pdf_generator(self, app):
         from app.modules.journal import routes
 
         storage = Mock()
@@ -393,7 +399,7 @@ class TestComplaintRoutes:
         assert generate_incident_report.call_args.kwargs["customer_number"] == "KD-123456"
         assert generate_incident_report.call_args.kwargs["customer_address"] == "Musterstraße 1\n12345 Musterstadt"
 
-    def test_get_comparison_data_helper(self):
+    def test_get_comparison_data_helper(self, app):
         from app.modules.reports.routes import _get_comparison_data
 
         comparison_data = {
@@ -413,3 +419,39 @@ class TestComplaintRoutes:
                 result = _get_comparison_data(object())
 
         assert result == comparison_data
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_report_evidence_comes_from_the_enabled_modules_inside_the_window(app, tmp_path, enabled, sample_bnetz_parsed):
+    from app.modules.bnetz.storage import BnetzStorage
+    from app.modules.connection_monitor.storage import ConnectionMonitorStorage
+    from app.modules.journal.storage import JournalStorage
+    from app.modules.reports import routes
+    from app.modules.speedtest.storage import SpeedtestStorage
+    from app.storage import SnapshotStorage
+
+    runtime = routes.current_runtime()
+    runtime.config_manager = ConfigManager(str(tmp_path))
+    runtime.config_manager.save({"timezone": "Europe/Berlin", "bnetz_enabled": enabled})
+    runtime.storage = SnapshotStorage(str(tmp_path / "docsis_history.db"))
+    journal = JournalStorage(runtime.storage.db_path)
+    for day in ("2026-04-30", "2026-05-01"):  # the window starts at local midnight of May 1
+        journal.save_entry(day, f"Note {day}", "")
+    SpeedtestStorage(runtime.storage.db_path).save_speedtest_results([
+        {"id": 1, "timestamp": "2026-05-01T08:00:00Z", "download_mbps": 90.0, "upload_mbps": 9.0,
+         "download_human": "90 Mbps", "upload_human": "9 Mbps", "ping_ms": 10.0, "jitter_ms": 1.0, "packet_loss_pct": 0.0}])
+    monitor = ConnectionMonitorStorage(str(tmp_path / "connection_monitor.db"))
+    target = monitor.create_target("Gateway", "192.0.2.1")
+    monitor.save_samples([{"target_id": target, "timestamp": parse_utc("2026-05-01T08:00:00Z").timestamp(),
+                           "latency_ms": 12.0, "timeout": False, "probe_method": "tcp"}])
+    chosen = BnetzStorage(runtime.storage.db_path).save_bnetz_measurement(sample_bnetz_parsed)
+    modules = {"docsight.speedtest", "docsight.connection_monitor", "docsight.journal"} if enabled else set()
+
+    with app.test_request_context(f"/api/report?bnetz_id={chosen}"), \
+            patch.object(routes, "_enabled_module_ids", return_value=modules):
+        evidence = routes._report_evidence("2026-04-30T22:00:00Z", "2026-05-01T21:59:59Z")
+
+    assert [entry["title"] for entry in evidence["entries"]] == (["Note 2026-05-01"] if enabled else [])
+    assert [test["download_mbps"] for test in evidence["speedtests"]] == ([90.0] if enabled else [])
+    assert [(t["label"], t["sample_count"]) for t in evidence["cm_targets"]] == ([("Gateway", 1)] if enabled else [])
+    assert [m["id"] for m in evidence["bnetz_list"]] == ([chosen] if enabled else [])

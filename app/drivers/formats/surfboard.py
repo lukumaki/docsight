@@ -3,23 +3,24 @@
 from __future__ import annotations
 
 from ...types import DocsisDataFritz, RawChannel
-from .contract import ParseDiagnostic, ParseResult, diagnostic, docsis_split
-from .primitives import hz_to_mhz
+from .contract import ParseDiagnostic, ParseResult, diagnostic, docsis_split, ofdm_downstream
+from .primitives import hz_to_mhz, parse_finite_float
 
 
 _DOWNSTREAM_FIELDS = 9
 _UPSTREAM_FIELDS = 7
 
 
-def normalize_surfboard_modulation(value: str) -> str:
-    return value.strip() if value else ""
+def _entries(raw: object) -> list[str]:
+    """Split an HNAP channel string; a non-string payload yields no entries."""
+    return raw.split("|+|") if isinstance(raw, str) else []
 
 
 def parse_surfboard_downstream(raw: str) -> ParseResult[tuple[list[RawChannel], list[RawChannel]]]:
     docsis30: list[RawChannel] = []
     docsis31: list[RawChannel] = []
     diagnostics: list[ParseDiagnostic] = []
-    for index, entry in enumerate((raw or "").split("|+|")):
+    for index, entry in enumerate(_entries(raw)):
         if not entry.strip():
             continue
         fields = entry.strip().split("^")
@@ -28,19 +29,15 @@ def parse_surfboard_downstream(raw: str) -> ParseResult[tuple[list[RawChannel], 
         if len(fields) < _DOWNSTREAM_FIELDS or fields[1].strip() != "Locked":
             continue
         try:
-            modulation = normalize_surfboard_modulation(fields[2])
+            modulation = fields[2].strip()
             channel_id = int(fields[3])
             frequency = hz_to_mhz(int(fields[4]))
-            power = float(fields[5].strip())
-            snr = float(fields[6].strip())
+            power = parse_finite_float(fields[5])
+            snr = parse_finite_float(fields[6])
             corrected = int(fields[7])
             uncorrected = int(fields[8])
             if "OFDM" in modulation.upper():
-                docsis31.append({
-                    "channelID": channel_id, "type": "OFDM", "frequency": frequency,
-                    "powerLevel": power, "mer": snr, "mse": None,
-                    "corrErrors": corrected, "nonCorrErrors": uncorrected,
-                })
+                docsis31.append(ofdm_downstream(channel_id, frequency, power, snr, corrected, uncorrected))
             else:
                 docsis30.append({
                     "channelID": channel_id, "frequency": frequency, "powerLevel": power,
@@ -59,7 +56,7 @@ def parse_surfboard_upstream(raw: str) -> ParseResult[tuple[list[RawChannel], li
     docsis30: list[RawChannel] = []
     docsis31: list[RawChannel] = []
     diagnostics: list[ParseDiagnostic] = []
-    for index, entry in enumerate((raw or "").split("|+|")):
+    for index, entry in enumerate(_entries(raw)):
         if not entry.strip():
             continue
         fields = entry.strip().split("^")
@@ -68,10 +65,10 @@ def parse_surfboard_upstream(raw: str) -> ParseResult[tuple[list[RawChannel], li
         if len(fields) < _UPSTREAM_FIELDS or fields[1].strip() != "Locked":
             continue
         try:
-            channel_type = normalize_surfboard_modulation(fields[2])
+            channel_type = fields[2].strip()
             channel_id = int(fields[3])
             frequency = hz_to_mhz(int(fields[5]))
-            power = float(fields[6].strip())
+            power = parse_finite_float(fields[6])
             if "OFDMA" in channel_type.upper():
                 docsis31.append({
                     "channelID": channel_id, "type": "OFDMA", "frequency": frequency,

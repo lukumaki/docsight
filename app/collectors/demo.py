@@ -10,22 +10,22 @@ import random
 
 from app.storage.sqlite import bulk_write
 import struct
+import threading
 import time
 import zlib
 from datetime import datetime, timedelta, timezone
 
-from .base import Collector, CollectorResult
+from .base import CollectorResult
+from .modem import AnalysisCollector
 from ..analyzer import (
     _assess_us_channel,
-    _build_signal_family_summary,
     _channel_bitrate_mbps,
+    _channel_health,
     _metric_healths,
-    _recent_spike_active,
-    apply_cumulative_error_baseline,
-    apply_spike_suppression,
+    _signal_family_fields,
 )
 from ..event_detector import EventDetector
-from ..gaming_index import compute_gaming_index
+from ..tz import UTC_FMT
 
 log = logging.getLogger("docsis.collector.demo")
 
@@ -131,6 +131,9 @@ class _DemoErrorCounters:
             self._values[key] = [0, 0]
 
 
+_SEED_LOCK = threading.Lock()
+
+
 @functools.lru_cache(maxsize=1)
 def _load_base_data():
     """Load channel definitions from demo_channels.json (once)."""
@@ -139,27 +142,22 @@ def _load_base_data():
         return json.load(handle)
 
 
-class DemoCollector(Collector):
+class DemoCollector(AnalysisCollector):
     """Generates realistic DOCSIS data with slight random variation per poll.
 
     Uses the real analyzer pipeline — only the data source is simulated.
     """
 
     name = "demo"
+    _log = log
+    _events_message = "Demo: detected %d event(s)"
 
     def __init__(self, analyzer_fn, event_detector, storage, mqtt_pub, web, poll_interval, notifier=None, smart_capture=None):
         # Live polls continue the counters where the seeded history ends.
         self._error_counters = _DemoErrorCounters(_load_base_data())
-        super().__init__(poll_interval)
-        self._analyzer = analyzer_fn
-        self._event_detector = event_detector
-        self._storage = storage
-        self._mqtt_pub = mqtt_pub
-        self._web = web
-        self._notifier = notifier
-        self._smart_capture = smart_capture
-        self._discovery_published = False
+        super().__init__(analyzer_fn, event_detector, storage, mqtt_pub, web, poll_interval, notifier, smart_capture)
         self._poll_count = 0
+        self.seeding = False
         self._device_info = {
             "manufacturer": "DOCSight",
             "model": "Demo Router",
@@ -213,12 +211,17 @@ class DemoCollector(Collector):
 
     @staticmethod
     def _ofdma_power_offset(profile_modulation):
-        """Bias lower OFDMA profiles towards lower power to make the issue visible."""
+        """Bias lower OFDMA profiles towards higher power to make the issue visible.
+
+        A degraded return path makes the CMTS raise the modem's transmit power
+        and assign a lower profile. Low OFDMA power is not rated, so only the
+        high side and the profile modulation can show the problem.
+        """
         return {
             "1024QAM": 0.0,
-            "512QAM": -1.6,
-            "256QAM": -3.4,
-            "128QAM": -5.2,
+            "512QAM": 1.2,
+            "256QAM": 2.4,
+            "128QAM": 3.4,
         }.get(profile_modulation, 0.0)
 
     def _generate_data(self):
@@ -250,56 +253,23 @@ class DemoCollector(Collector):
         return data
 
     def collect(self) -> CollectorResult:
-        self._poll_count += 1
-
         self._device_info["uptime_seconds"] = int(time.time()) % 8640000
 
-        # First poll: publish device/connection info + seed demo history
-        if self._poll_count == 1:
+        # First poll: publish device/connection info + seed demo history (retried until it succeeds)
+        first = self._poll_count == 0
+        if first:
             log.info("Demo mode: %s (%s)", self._device_info["model"], self._device_info["sw_version"])
             self._web.update_state(device_info=self._device_info)
             self._web.update_state(connection_info=self._connection_info)
-            self._seed_demo_data()
-
-        data = self._generate_data()
-        previous_analysis = self._storage.get_latest_snapshot()
-        last_spike_ts = self._storage.get_latest_spike_timestamp()
-        analysis = self._analyzer(data)
-        apply_cumulative_error_baseline(
-            analysis,
-            previous_analysis,
-            recent_spike_active=_recent_spike_active(last_spike_ts),
-        )
-        apply_spike_suppression(analysis, last_spike_ts)
-
-        # MQTT publishing
-        if self._mqtt_pub:
-            if not self._discovery_published:
-                self._mqtt_pub.publish_discovery(self._device_info)
-                self._mqtt_pub.publish_channel_discovery(
-                    analysis["ds_channels"], analysis["us_channels"], self._device_info
-                )
-                self._discovery_published = True
-                time.sleep(1)
-            speedtest = self._web.get_state().get("speedtest_latest")
-            gi = compute_gaming_index(speedtest)
-            self._mqtt_pub.publish_data(analysis, gaming_index=gi)
-
-        # Web state + persistent storage
-        self._web.update_state(analysis=analysis)
-        snapshot_id = self._storage.save_snapshot(analysis, is_demo=True)
-
-        # Event detection
-        events = self._event_detector.check(analysis, snapshot_id=snapshot_id)
-        if events:
-            self._storage.save_events_with_ids(events, is_demo=True)
-            log.info("Demo: detected %d event(s)", len(events))
-            if self._notifier:
-                self._notifier.dispatch(events)
-            if self._smart_capture:
-                self._smart_capture.evaluate(events)
-
-        return CollectorResult(source=self.name, data=analysis)
+            self.seeding = True
+        try:
+            if first:
+                with _SEED_LOCK:  # a restarted demo seeds after an older seed, never beside it
+                    self._seed_demo_data()
+            self._poll_count += 1
+            return self._process(self._generate_data(), is_demo=True)
+        finally:
+            self.seeding = False  # an exit purges only once the first poll is stored
 
     def _ensure_demo_module_tables(self):
         """Create local module tables before direct demo inserts on a fresh instance."""
@@ -324,6 +294,8 @@ class DemoCollector(Collector):
         if seed.isdigit():
             random.seed(int(seed))
         self._ensure_demo_module_tables()
+        from app.modules.journal.storage import JournalStorage
+        journal = JournalStorage(self._storage.db_path)  # fails before the history is rebuilt
         # Purge any existing demo data first (handles container rebuilds with persisted volume)
         self._storage.purge_demo_data()
         # Keep all demo data — don't let cleanup purge the seeded history
@@ -331,10 +303,10 @@ class DemoCollector(Collector):
         now = _demo_reference_time()
         detected_events = self._seed_history(now)
         self._seed_events(now, detected_events)
-        self._seed_journal_entries(now)
+        self._seed_journal_entries(now, journal)
         self._seed_speedtest_results(now)
         self._seed_bqm_graphs(now)
-        self._seed_incident_containers(now)
+        self._seed_incident_containers(now, journal)
         self._seed_bnetz_measurements(now)
         self._seed_weather_data(now)
         self._seed_connection_monitor_data(now)
@@ -359,7 +331,7 @@ class DemoCollector(Collector):
         rows = []
         for i in range(total):
             ts = start + timedelta(minutes=i * interval_min)
-            ts_str = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts_str = ts.strftime(UTC_FMT)
             while reboots and ts >= reboots[0]:
                 self._error_counters.reset()
                 reboots.pop(0)
@@ -377,7 +349,7 @@ class DemoCollector(Collector):
             bad_period = _demo_bad_period(ts)
 
             analysis = self._generate_historical_analysis(
-                i, diurnal, seasonal, bad_period, hour, day_of_year,
+                diurnal, seasonal, bad_period, hour, day_of_year,
                 burst=bad_period and not was_bad,
                 congested=_demo_congested_evening(ts) and not bad_period,
             )
@@ -403,7 +375,7 @@ class DemoCollector(Collector):
         log.info("Demo: seeded %d historical snapshots (%d days)", len(rows), days)
         return detected
 
-    def _generate_historical_analysis(self, index, diurnal, seasonal, bad_period, hour=12, day_of_year=1, burst=False,
+    def _generate_historical_analysis(self, diurnal, seasonal, bad_period, hour=12, day_of_year=1, burst=False,
                                       congested=False):
         """Generate a single analyzed snapshot for historical seeding."""
         base = _load_base_data()
@@ -514,18 +486,12 @@ class DemoCollector(Collector):
                 + random.uniform(-0.3, 0.3)
             )
             if ofdma_bad_period:
-                power -= random.uniform(0.5, 1.2)
+                power += random.uniform(0.5, 1.2)
             power = round(power, 1)
             us_total_power += power
 
             us31_mod = ch.get("modulation") or ch.get("type", "OFDMA")
-            assessed_channel = {
-                "powerLevel": power,
-                "modulation": us31_mod,
-                "type": ch.get("type", "OFDMA"),
-            }
-            health, health_detail = _assess_us_channel(assessed_channel, "3.1")
-            metric_h = _metric_healths(health_detail.split(" + ") if health_detail else [])
+            issues, _ = _assess_us_channel(power, profile_modulation, "ofdma", "3.1")
 
             us_channels.append({
                 "channel_id": ch["channelID"],
@@ -535,10 +501,10 @@ class DemoCollector(Collector):
                 "profile_modulation": profile_modulation,
                 "multiplex": ch.get("multiplex", "OFDMA"),
                 "docsis_version": "3.1",
-                "health": health,
-                "health_detail": health_detail,
+                "health": _channel_health(issues),
+                "health_detail": " + ".join(issues),
                 "theoretical_bitrate": _channel_bitrate_mbps(us31_mod),
-                **metric_h,
+                **_metric_healths(issues),
             })
 
         ds_count = len(ds_channels)
@@ -556,10 +522,6 @@ class DemoCollector(Collector):
         us_bitrates = [ch["theoretical_bitrate"] for ch in us_channels if ch.get("theoretical_bitrate")]
         us_capacity = round(sum(us_bitrates), 1) if us_bitrates else None
 
-        signal_families = _build_signal_family_summary(ds_channels, us_channels)
-        ds_family_summaries = signal_families["downstream"]["families"]
-        us_family_summaries = signal_families["upstream"]["families"]
-
         return {
             "summary": {
                 "ds_total": ds_count,
@@ -575,13 +537,7 @@ class DemoCollector(Collector):
                 "ds_correctable_errors": total_corr,
                 "ds_uncorrectable_errors": total_uncorr,
                 "us_capacity_mbps": us_capacity,
-                "signal_families": signal_families,
-                "ds_scqam_power_avg": ds_family_summaries.get("sc_qam", {}).get("power", {}).get("avg"),
-                "ds_scqam_snr_avg": ds_family_summaries.get("sc_qam", {}).get("snr", {}).get("avg"),
-                "ds_ofdm_power_avg": ds_family_summaries.get("ofdm", {}).get("power", {}).get("avg"),
-                "ds_ofdm_mer_avg": ds_family_summaries.get("ofdm", {}).get("mer", {}).get("avg"),
-                "us_scqam_power_avg": us_family_summaries.get("sc_qam", {}).get("power", {}).get("avg"),
-                "us_ofdma_power_avg": us_family_summaries.get("ofdma", {}).get("power", {}).get("avg"),
+                **_signal_family_fields(ds_channels, us_channels),
                 "health": health,
                 "health_issues": [],
             },
@@ -601,7 +557,7 @@ class DemoCollector(Collector):
         # 1. A firmware update 6 months ago
         t_sw = now - DEMO_SW_UPDATE_AGO
         events.append({
-            "timestamp": t_sw.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp": t_sw.strftime(UTC_FMT),
             "severity": "info",
             "event_type": "device_sw_update",
             "message": "Prior uptime: 112d 14h 7m, SW: v1.8.4 → v2.0.1, WAN IPv4/v6: 93.212.4.11 / 2001:db8::1 → 93.212.5.82 / 2001:db8::2, Reason: firmware upgrade",
@@ -611,7 +567,7 @@ class DemoCollector(Collector):
         # 2. A simple reboot 3 months ago
         t_rb = now - DEMO_REBOOT_AGO
         events.append({
-            "timestamp": t_rb.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp": t_rb.strftime(UTC_FMT),
             "severity": "warning",
             "event_type": "device_reboot",
             "message": "Prior uptime: 89d 22h 0m, Reason: power cycle",
@@ -621,7 +577,7 @@ class DemoCollector(Collector):
         # 3. An IP change (no reboot) 1 month ago
         t_ip = now - timedelta(days=30, hours=1)
         events.append({
-            "timestamp": t_ip.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp": t_ip.strftime(UTC_FMT),
             "severity": "info",
             "event_type": "device_ip_change",
             "message": "WAN IPv4: 93.212.5.82 → 93.212.8.194",
@@ -631,7 +587,7 @@ class DemoCollector(Collector):
         self._storage.save_events(events, is_demo=True)
         log.info("Demo: seeded %d events", len(events))
 
-    def _seed_journal_entries(self, now):
+    def _seed_journal_entries(self, now, _js):
         """Seed journal entries spread over the 9-month demo period."""
         entries = [
             (
@@ -720,24 +676,12 @@ class DemoCollector(Collector):
                 "No impact on speeds observed.",
             ),
         ]
-        try:
-            from app.modules.journal.storage import JournalStorage
-            _js = JournalStorage(self._storage.db_path)
-        except (ImportError, Exception):
-            log.debug("Demo: journal module not available, skipping journal seeding")
-            return
         for date, title, description in entries:
             _js.save_entry(date, title, description, is_demo=True)
         log.info("Demo: seeded %d journal entries", len(entries))
 
-    def _seed_incident_containers(self, now):
+    def _seed_incident_containers(self, now, _js):
         """Seed demo incident containers and assign entries by date range."""
-        try:
-            from app.modules.journal.storage import JournalStorage
-            _js = JournalStorage(self._storage.db_path)
-        except (ImportError, Exception):
-            log.debug("Demo: journal module not available, skipping incident seeding")
-            return
         inc1_id = _js.save_incident(
             name="Seasonal Signal Drift",
             description="Temperature-related upstream power drift observed over summer months. "
@@ -818,7 +762,7 @@ class DemoCollector(Collector):
                 srv = random.choice(DEMO_SPEEDTEST_SERVERS)
                 results.append({
                     "id": result_id,
-                    "timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "timestamp": ts.strftime(UTC_FMT),
                     "download_mbps": dl,
                     "upload_mbps": ul,
                     "download_human": f"{dl} Mbps",
@@ -860,7 +804,7 @@ class DemoCollector(Collector):
         rows = []
         for d in range(DEMO_BQM_DAYS):
             date = (now - timedelta(days=d)).strftime("%Y-%m-%d")
-            ts = (now - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts = (now - timedelta(days=d)).strftime(UTC_FMT)
             png = self._generate_bqm_png(seed=d)
             rows.append((date, ts, png))
         bulk_write(
@@ -910,11 +854,11 @@ class DemoCollector(Collector):
                 ul_values.append(ul)
                 measurements_dl.append({
                     "date": m_date.strftime("%Y-%m-%d"),
-                    "value": dl,
+                    "mbps": dl,
                 })
                 measurements_ul.append({
                     "date": m_date.strftime("%Y-%m-%d"),
-                    "value": ul,
+                    "mbps": ul,
                 })
 
             dl_avg = round(sum(dl_values) / len(dl_values), 2)
@@ -931,7 +875,7 @@ class DemoCollector(Collector):
 
             rows.append((
                 campaign_date.strftime("%Y-%m-%d"),
-                campaign_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                campaign_date.strftime(UTC_FMT),
                 "Vodafone Kabel",                  # provider
                 "GigaZuhause 1000 Kabel Nov 2023",  # tariff
                 dl_max,               # download_max_tariff
@@ -1021,7 +965,7 @@ class DemoCollector(Collector):
             ds_own = max(0.2, 1.5 + 6 * evening * rng.random())
             us_own = max(0.1, 0.6 + 2 * evening * rng.random())
             rows.append((
-                ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                ts.strftime(UTC_FMT),
                 round(min(99.5, max(2.0, ds_total)), 1),
                 round(min(99.0, max(1.0, us_total)), 1),
                 round(ds_own, 1),
@@ -1229,30 +1173,23 @@ class DemoCollector(Collector):
             return struct.pack(">I", len(data)) + c + crc
 
         # Generate pixel data: quality bar chart with green/yellow/red bands
-        raw = b""
+        wave = [0.8 + 0.2 * math.sin(x * 0.02 + seed) for x in range(width)]
+        background = bytes((30, 30, 40))
+        raw = bytearray()
         for y in range(height):
-            row = b"\x00"  # PNG filter: None
+            raw.append(0)  # PNG filter: None
+            # Green, yellow and red bars with a slight vertical gradient
+            fade = 0.7 + 0.3 * (height - y) / height
+            green, yellow, red = (bytes(int(c * fade) for c in rgb)
+                                  for rgb in ((46, 160, 67), (200, 170, 40), (200, 50, 50)))
             for x in range(width):
                 # Simulate quality: mostly green, some yellow/red sections
-                quality = 0.8 + 0.2 * math.sin(x * 0.02 + seed) + rng.uniform(-0.05, 0.05)
-                quality = max(0, min(1, quality))
-
+                quality = max(0, min(1, wave[x] + rng.uniform(-0.05, 0.05)))
                 # Quality bar: bottom portion filled, top portion background
-                bar_height = int(quality * height * 0.8)
-                if y > height - bar_height:
-                    if quality > 0.7:
-                        r, g, b = 46, 160, 67  # green
-                    elif quality > 0.4:
-                        r, g, b = 200, 170, 40  # yellow
-                    else:
-                        r, g, b = 200, 50, 50  # red
-                    # Slight vertical gradient
-                    fade = 0.7 + 0.3 * (height - y) / height
-                    r, g, b = int(r * fade), int(g * fade), int(b * fade)
+                if y > height - int(quality * height * 0.8):
+                    raw += green if quality > 0.7 else yellow if quality > 0.4 else red
                 else:
-                    r, g, b = 30, 30, 40  # dark background
-                row += bytes([r, g, b])
-            raw += row
+                    raw += background
 
         sig = b"\x89PNG\r\n\x1a\n"
         ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))

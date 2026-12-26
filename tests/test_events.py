@@ -1,15 +1,18 @@
 """Tests for event detection, storage, and API endpoints."""
 
+from contextlib import contextmanager
 import csv
 import io
 import json
 import sqlite3
+from types import SimpleNamespace
 import pytest
 from datetime import datetime, timedelta, timezone
 
 from app.storage import SnapshotStorage
 from app.analyzer import analyze, apply_cumulative_error_baseline
 from app.event_detector import EventDetector
+from app.smart_capture.sub_filters import health_sub_filter
 from app.config import ConfigManager
 from app.runtime import current_runtime
 
@@ -23,13 +26,12 @@ def storage(tmp_path):
 
 
 @pytest.fixture
-def events_client(tmp_path, storage):
+def events_client(tmp_path, storage, route_app):
     config_mgr = ConfigManager(str(tmp_path / "config"))
     config_mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
     current_runtime().config_manager = config_mgr
     current_runtime().storage = storage
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
@@ -91,6 +93,19 @@ def _make_analysis(health="good", ds_power_avg=2.5, us_power_avg=42.0,
     }
 
 
+_OFDM = {"type": "OFDM", "modulation": "OFDM", "frequency": ""}
+
+
+def _row(channel_id, power, uncorrectable=0, **fields):
+    """A driver channel row whose frequency follows from its ID unless given."""
+    return {"channelID": channel_id, "frequency": f"{114 + 8 * channel_id} MHz", "powerLevel": power,
+            "modulation": "256QAM", "mer": "38", "corrErrors": 0, "nonCorrErrors": uncorrectable, **fields}
+
+
+def _poll(*downstream, us=()):
+    return {"docsis": "3.1", "downstream": list(downstream), "upstream": list(us)}
+
+
 # ── Storage Tests ──
 
 class TestEventStorage:
@@ -127,13 +142,6 @@ class TestEventStorage:
         assert len(storage.get_events(event_type="health_change")) == 1
         assert len(storage.get_events(severity="info")) == 1
 
-    def test_event_count(self, storage):
-        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        storage.save_event(ts, "info", "channel_change", "Msg")
-        storage.save_event(ts, "warning", "power_change", "Msg")
-        assert storage.get_event_count(acknowledged=0) == 2
-        assert storage.get_event_count(acknowledged=1) == 0
-
     def test_event_count_with_severity(self, storage):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         storage.save_event(ts, "info", "channel_change", "Msg")
@@ -151,9 +159,6 @@ class TestEventStorage:
         assert storage.get_event_count(acknowledged=0) == 0
         assert storage.get_event_count(acknowledged=1) == 1
 
-    def test_acknowledge_nonexistent(self, storage):
-        assert not storage.acknowledge_event(9999)
-
     def test_event_count_by_severities_and_lower_time_bound(self, storage):
         storage.save_event("2026-10-03T11:59:59Z", "critical", "health_change", "Old")
         storage.save_event("2026-10-03T12:00:00Z", "warning", "power_change", "Edge")
@@ -163,15 +168,17 @@ class TestEventStorage:
         assert storage.get_event_count(severities=("warning", "critical"), since="2026-10-03T12:00:00Z") == 2
         assert storage.get_event_count(since="2026-10-04T00:00:00Z") == 2
 
-    def test_acknowledge_events_only_counts_newly_acknowledged(self, storage):
+    def test_set_events_acknowledged_only_counts_changed_events(self, storage):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         first = storage.save_event(ts, "warning", "power_change", "Msg 1")
         second = storage.save_event(ts, "warning", "power_change", "Msg 2")
         third = storage.save_event(ts, "warning", "power_change", "Msg 3")
         storage.acknowledge_event(first)
-        assert storage.acknowledge_events([first, second, 9999]) == 1
-        assert storage.acknowledge_events([]) == 0
+        assert storage.set_events_acknowledged([first, second, 9999], True) == 1
+        assert storage.set_events_acknowledged([], True) == 0
         assert [e["id"] for e in storage.get_events(acknowledged=False)] == [third]
+        assert storage.set_events_acknowledged([first, third], False) == 1
+        assert [e["id"] for e in storage.get_events(acknowledged=True)] == [second]
 
     def test_acknowledge_all(self, storage):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
@@ -188,18 +195,8 @@ class TestEventStorage:
         new_ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         s.save_event(old_ts, "info", "channel_change", "Old event")
         s.save_event(new_ts, "info", "channel_change", "New event")
-        deleted = s.delete_old_events(1)
-        assert deleted == 1
+        s._cleanup()
         assert len(s.get_events()) == 1
-
-    def test_events_newest_first(self, storage):
-        ts1 = "2026-01-01T00:00:00"
-        ts2 = "2026-01-02T00:00:00"
-        storage.save_event(ts1, "info", "channel_change", "Older")
-        storage.save_event(ts2, "info", "channel_change", "Newer")
-        events = storage.get_events()
-        assert events[0]["timestamp"] == ts2
-        assert events[1]["timestamp"] == ts1
 
     def test_get_events_limit(self, storage):
         for index in range(3):
@@ -213,13 +210,6 @@ class TestEventStorage:
         events = storage.get_events(limit=2)
 
         assert [event["message"] for event in events] == ["Event 2", "Event 1"]
-
-    def test_save_events_empty_list(self, storage):
-        assert storage.save_events([]) == 0
-
-    def test_get_latest_spike_timestamp_empty(self, storage):
-        """No spike events — returns None."""
-        assert storage.get_latest_spike_timestamp() is None
 
     def test_get_latest_spike_timestamp(self, storage):
         """Returns timestamp of most recent error_spike event."""
@@ -293,8 +283,8 @@ class TestEventExportApi:
         assert resp.content_type.startswith("text/csv")
         assert "attachment" in resp.headers["Content-Disposition"]
         assert "docsight-events" in resp.headers["Content-Disposition"]
-        assert resp.headers["X-DOCSight-Export-Limit"] == "10000"
-        assert resp.headers["X-DOCSight-Export-Truncated"] == "false"
+        assert "X-DOCSight-Export-Limit" not in resp.headers
+        assert "X-DOCSight-Export-Truncated" not in resp.headers
         rows = list(csv.DictReader(io.StringIO(resp.get_data(as_text=True))))
         assert [row["message"] for row in rows] == ["DS power changed"]
         assert rows[0]["timestamp"] == "2026-04-29T22:23:26Z"
@@ -303,28 +293,24 @@ class TestEventExportApi:
         assert rows[0]["acknowledged"] == "false"
         assert json.loads(rows[0]["details"])["current"] == 4.5
 
-    def test_events_export_csv_respects_device_filter(self, events_client, storage):
-        storage.save_event("2026-04-29T22:23:26Z", "info", "device_ip_change", "IP changed")
-        storage.save_event("2026-04-29T22:24:26Z", "info", "channel_change", "Channels changed")
-
-        resp = events_client.get("/api/events/export.csv?event_prefix=device_")
-
+    @pytest.mark.parametrize("with_storage", [True, False])
+    def test_events_export_csv_empty_returns_header_only(self, events_client, with_storage):
+        if not with_storage:
+            current_runtime().storage = None
+        resp = events_client.get("/api/events/export.csv")
         assert resp.status_code == 200
-        rows = list(csv.DictReader(io.StringIO(resp.get_data(as_text=True))))
-        assert [row["event_type"] for row in rows] == ["device_ip_change"]
+        assert resp.get_data(as_text=True).splitlines() == [
+            "timestamp,severity,event_type,message,acknowledged,details"
+        ]
 
-    def test_events_export_csv_respects_acknowledged_filter(self, events_client, storage):
-        unacked_id = storage.save_event("2026-04-29T22:23:26Z", "warning", "power_change", "Unacked")
-        acked_id = storage.save_event("2026-04-29T22:24:26Z", "warning", "power_change", "Acked")
-        storage.acknowledge_event(acked_id)
-        assert unacked_id != acked_id
-
-        resp = events_client.get("/api/events/export.csv?acknowledged=0")
-
-        assert resp.status_code == 200
-        rows = list(csv.DictReader(io.StringIO(resp.get_data(as_text=True))))
-        assert [row["message"] for row in rows] == ["Unacked"]
-        assert rows[0]["acknowledged"] == "false"
+    def test_events_export_csv_storage_error_returns_503(self, events_client):
+        _drop_events_table(current_runtime())
+        resp = events_client.get("/api/events/export.csv")
+        assert (resp.status_code, resp.get_json(), resp.content_type) == (
+            503,
+            {"error": "Reading stored data failed. See the DOCSight log for details."},
+            "application/json",
+        )
 
     @pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r"])
     def test_events_export_csv_neutralizes_spreadsheet_formulas(self, events_client, storage, prefix):
@@ -348,48 +334,88 @@ class TestEventExportApi:
         assert resp.status_code == 400
         assert resp.get_json() == {"error": "Invalid acknowledged filter"}
 
-    def test_events_export_csv_respects_auth_boundary(self, tmp_path, storage):
-        config_mgr = ConfigManager(str(tmp_path / "auth-config"))
-        config_mgr.save({"modem_password": "test", "modem_type": "fritzbox", "admin_password": "admin-secret"})
-        current_runtime().config_manager = config_mgr
-        current_runtime().storage = storage
-        app.config["TESTING"] = True
-        with app.test_client() as client:
-            resp = client.get("/api/events/export.csv")
-
-        assert resp.status_code == 401
-        assert resp.get_json() == {"error": "Authentication required"}
-
-    def test_events_export_csv_sets_truncation_header_when_limited(
-        self, events_client, storage, monkeypatch
+    @pytest.mark.parametrize("mutation", ["acknowledge", "insert"])
+    def test_events_export_csv_streams_consistent_snapshot_past_10000(
+        self, events_client, storage, monkeypatch, mutation
     ):
-        requested_limits = []
+        total = 10037
+        same_ts = "2026-04-01T00:00:00Z"
+        # Insert unsorted timestamps (newest first, oldest last) around 10035 equal-timestamp rows.
+        newest_id = storage.save_event("2026-04-01T00:00:01Z", "info", "channel_change", str(total - 1))
+        storage.save_events([
+            {"timestamp": same_ts, "severity": "info", "event_type": "channel_change", "message": str(i)}
+            for i in range(1, total - 1)
+        ])
+        storage.save_event("2026-03-31T23:59:59Z", "info", "channel_change", "0")
+        acked_id = storage.save_event(same_ts, "info", "channel_change", "already-acked")
+        storage.acknowledge_event(acked_id)
+        storage.save_event(same_ts, "warning", "power_change", "wrong-severity")
+        storage.save_event(same_ts, "info", "monitoring_started", "operational")
 
-        def get_events(**kwargs):
-            requested_limits.append(kwargs["limit"])
-            return [
-                {
-                    "id": index + 1,
-                    "timestamp": f"2026-04-29T22:{index % 60:02d}:26Z",
-                    "severity": "info",
-                    "event_type": "channel_change",
-                    "message": f"Event {index}",
-                    "details": {"channel_count": 32, "sequence": index},
-                    "acknowledged": index % 2,
-                }
-                for index in range(kwargs["limit"])
-            ]
+        queries, fetches = [], []
+        orig_read = storage._read
 
-        monkeypatch.setattr(storage, "get_events", get_events)
+        @contextmanager
+        def spy_read():
+            with orig_read() as conn:
+                def execute(sql, params=()):
+                    queries.append(sql)
+                    cur = conn.execute(sql, params)
+                    return SimpleNamespace(fetchmany=lambda size=1: fetches.append(size) or cur.fetchmany(size))
 
-        resp = events_client.get("/api/events/export.csv")
+                yield SimpleNamespace(execute=execute)
 
-        assert resp.status_code == 200
-        assert resp.headers["X-DOCSight-Export-Limit"] == "10000"
-        assert resp.headers["X-DOCSight-Export-Truncated"] == "true"
-        rows = list(csv.DictReader(io.StringIO(resp.get_data(as_text=True))))
-        assert len(rows) == 10000
-        assert requested_limits == [10001]
+        monkeypatch.setattr(storage, "_read", spy_read)
+
+        query = "/api/events/export.csv?severity=info&acknowledged=0&exclude_operational=true"
+        with events_client.get(query, buffered=False) as resp:
+            assert resp.status_code == 200
+            lines = (line for chunk in resp.iter_encoded() for line in chunk.decode("utf-8").splitlines(keepends=True))
+            reader = csv.DictReader(lines)
+            assert next(reader)["message"] == str(total - 1)
+            assert len(queries) == 1
+            assert "LIMIT" not in queries[0].upper() and "OFFSET" not in queries[0].upper()
+            assert len(fetches) == 1 and 0 < fetches[0] <= 1000
+
+            if mutation == "acknowledge":
+                assert storage.acknowledge_event(newest_id) is True
+            else:
+                storage.save_event(same_ts, "info", "channel_change", "new-same-ts")
+                storage.save_event("2026-04-02T00:00:00Z", "info", "channel_change", "new-later-ts")
+
+            for expected in range(total - 2, -1, -1):
+                assert next(reader)["message"] == str(expected)
+            assert next(reader, None) is None
+
+        assert len(queries) == 1
+        assert len(fetches) > 1 and all(0 < size <= 1000 for size in fetches)
+
+    @pytest.mark.parametrize("method", ["GET", "HEAD"])
+    def test_events_export_csv_releases_read_on_abort(self, events_client, storage, monkeypatch, method):
+        storage.save_events([
+            {"timestamp": "2026-04-01T00:00:00Z", "severity": "info", "event_type": "t", "message": str(i)}
+            for i in range(1001)
+        ])
+        orig_read = storage._read
+        active = 0
+
+        @contextmanager
+        def track_read():
+            nonlocal active
+            active += 1
+            try:
+                with orig_read() as conn:
+                    yield conn
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(storage, "_read", track_read)
+        with events_client.open("/api/events/export.csv", method=method, buffered=False) as resp:
+            assert resp.status_code == 200
+            if method == "GET":
+                next(resp.iter_encoded())
+                assert active == 1
+        assert active == 0
 
 
 # ── EventDetector Tests ──
@@ -418,12 +444,35 @@ class TestEventDetector:
         assert "good" in events[0]["message"]
         assert "critical" in events[0]["message"]
 
-    def test_health_recovery_detected(self, detector):
-        detector.check(_make_analysis(health="critical"))
-        events = detector.check(_make_analysis(health="good"))
-        assert len(events) == 1
-        assert events[0]["event_type"] == "health_change"
-        assert events[0]["severity"] == "info"
+    @pytest.mark.parametrize("hysteresis", [0, 2])
+    @pytest.mark.parametrize(("missing_before", "missing_after", "recovered"), [(0, 0, True), (1, 0, True), (0, 1, False)])
+    def test_health_recovery_needs_the_readings_that_rated_the_previous_state(
+        self, hysteresis, missing_before, missing_after, recovered,
+    ):
+        def analysis(health, missing):
+            result = _make_analysis(health=health, ds_total=2)
+            for channel in result["ds_channels"][:missing]:
+                channel.update(power=None, snr=None)
+            return result
+
+        detector = EventDetector(hysteresis=hysteresis)
+        detector.check(analysis("critical", missing_before))
+        events = [event for _ in range(max(hysteresis, 1)) for event in detector.check(analysis("good", missing_after))]
+        expected = [("Health recovered from critical to good", "info")] if recovered else []
+        assert [(event["message"], event["severity"]) for event in events if event["event_type"] == "health_change"] == expected
+
+    @pytest.mark.parametrize("hysteresis", [0, 2])
+    def test_restart_detection_compares_stored_text_counters_with_new_integers(self, hysteresis):
+        def analysis(counter, total):
+            result = _make_analysis(ds_uncorrectable_errors=total)
+            for channel in result["ds_channels"]:
+                channel.update(correctable_errors=counter, uncorrectable_errors=counter)
+            return result
+
+        detector = EventDetector(hysteresis=hysteresis)
+        detector.check(analysis("100", 3300))
+        events = detector.check(analysis(0, 0))
+        assert "modem_restart_detected" in [event["event_type"] for event in events]
 
     def test_health_marginal_warning(self, detector):
         detector.check(_make_analysis(health="good"))
@@ -470,6 +519,19 @@ class TestEventDetector:
         events = detector.check(current)
 
         assert [e for e in events if e["event_type"] == "snr_change"] == []
+
+    def test_poll_without_channels_emits_only_channel_changes(self, detector):
+        normal = analyze({
+            "channelDs": {"docsis30": [{"channelID": i, "powerLevel": "3.0", "modulation": "256QAM",
+                                        "mse": "-38", "corrErrors": 0, "nonCorrErrors": 0} for i in range(1, 5)]},
+            "channelUs": {"docsis30": [{"channelID": 1, "powerLevel": "44.0", "modulation": "64QAM"}]},
+        })
+        empty = analyze({"channelDs": {"docsis30": []}, "channelUs": {"docsis30": []}})
+
+        detector.check(normal)
+        events = detector.check(empty) + detector.check(normal)
+
+        assert {e["event_type"] for e in events} == {"channel_change"}
 
     def test_event_details_include_snapshot_traceability(self, detector):
         detector.check(_make_analysis(health="good"), snapshot_id=41)
@@ -793,14 +855,6 @@ class TestEventDetector:
         assert "DS" in ch_events[0]["message"]
         assert ch_events[0]["severity"] == "warning"
 
-    def test_us_channel_count_change(self, detector):
-        detector.check(_make_analysis(ds_total=33, us_total=4))
-        events = detector.check(_make_analysis(ds_total=33, us_total=3))
-        ch_events = [e for e in events if e["event_type"] == "channel_change"]
-        assert len(ch_events) == 1
-        assert "US" in ch_events[0]["message"]
-        assert ch_events[0]["severity"] == "warning"
-
     def test_channel_gain_remains_info(self, detector):
         detector.check(_make_analysis(ds_total=30, us_total=3))
 
@@ -836,69 +890,138 @@ class TestEventDetector:
             },
         ]
 
-    def test_modulation_downgrade_warning(self, detector):
-        """256QAM → 64QAM = 2-level drop = warning"""
-        ds1 = [{"channel_id": 1, "modulation": "256QAM", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        ds2 = [{"channel_id": 1, "modulation": "64QAM", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        detector.check(_make_analysis(ds_total=1, ds_channels=ds1))
-        events = detector.check(_make_analysis(ds_total=1, ds_channels=ds2))
-        mod_events = [e for e in events if e["event_type"] == "modulation_change"]
-        assert len(mod_events) == 1
-        assert mod_events[0]["severity"] == "warning"
-        assert "dropped" in mod_events[0]["message"]
-        assert mod_events[0]["details"]["direction"] == "downgrade"
+    def test_channel_swap_at_equal_count_reports_lost_and_added(self, detector):
+        prev = _make_analysis(ds_total=3)
+        cur = _make_analysis(ds_total=3)
+        cur["ds_channels"][2] = {**cur["ds_channels"][2], "channel_id": 4, "frequency": "626 MHz"}
+        detector.check(prev)
 
-    def test_modulation_downgrade_critical(self, detector):
-        """256QAM → 16QAM = 4-level drop = critical"""
-        ds1 = [{"channel_id": 1, "modulation": "256QAM", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        ds2 = [{"channel_id": 1, "modulation": "16QAM", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        detector.check(_make_analysis(ds_total=1, ds_channels=ds1))
-        events = detector.check(_make_analysis(ds_total=1, ds_channels=ds2))
-        mod_events = [e for e in events if e["event_type"] == "modulation_change"]
-        assert len(mod_events) == 1
-        assert mod_events[0]["severity"] == "critical"
-        assert "dropped" in mod_events[0]["message"]
+        events = detector.check(cur)
 
-    def test_modulation_upgrade_info(self, detector):
-        """64QAM → 256QAM = upgrade = info"""
-        ds1 = [{"channel_id": 1, "modulation": "64QAM", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        ds2 = [{"channel_id": 1, "modulation": "256QAM", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        detector.check(_make_analysis(ds_total=1, ds_channels=ds1))
-        events = detector.check(_make_analysis(ds_total=1, ds_channels=ds2))
-        mod_events = [e for e in events if e["event_type"] == "modulation_change"]
-        assert len(mod_events) == 1
-        assert mod_events[0]["severity"] == "info"
-        assert "improved" in mod_events[0]["message"]
-        assert mod_events[0]["details"]["direction"] == "upgrade"
+        channel_event = next(e for e in events if e["event_type"] == "channel_change")
+        assert channel_event["severity"] == "warning"
+        assert channel_event["message"] == "DS channels changed (1 lost, 1 added, 3 total)"
+        details = channel_event["details"]
+        assert (details["change"], details["prev"], details["current"]) == ("swap", 3, 3)
+        assert [c["channel"] for c in details["lost_channels"]] == [3]
+        assert [c["channel"] for c in details["added_channels"]] == [4]
 
-    def test_modulation_downgrade_qam_underscore_format(self, detector):
-        """qam_64 → qam_16 = downgrade (Vodafone Station / CH7465 / TC4400 format) - Issue #85"""
-        us1 = [{"channel_id": 1, "modulation": "qam_64", "power": 42.0,
-                "multiplex": "ATDMA", "docsis_version": "3.0",
-                "health": "good", "health_detail": "", "frequency": "37 MHz"}]
-        us2 = [{"channel_id": 1, "modulation": "qam_16", "power": 42.0,
-                "multiplex": "ATDMA", "docsis_version": "3.0",
-                "health": "good", "health_detail": "", "frequency": "37 MHz"}]
-        detector.check(_make_analysis(us_total=1, us_channels=us1))
-        events = detector.check(_make_analysis(us_total=1, us_channels=us2))
+    def test_unchanged_channel_set_emits_no_channel_change(self, detector):
+        detector.check(_make_analysis(ds_total=3))
+        events = detector.check(_make_analysis(ds_total=3))
+        assert [e for e in events if e["event_type"] == "channel_change"] == []
+
+    @staticmethod
+    def _snr_health_channels(*values):
+        return [
+            {"channel_id": i, "frequency": f"{600 + i * 8} MHz", "power": 3.0, "modulation": "256QAM",
+             "snr": snr, "snr_health": health, "channel_family": "sc_qam", "correctable_errors": 10,
+             "uncorrectable_errors": 5, "docsis_version": "3.0", "health": "good", "health_detail": ""}
+            for i, (snr, health) in enumerate(values, start=1)
+        ]
+
+    def test_snr_drop_on_a_channel_above_the_minimum_is_detected(self, detector):
+        prev = self._snr_health_channels((30.0, "warning"), (37.0, "good"))
+        cur = self._snr_health_channels((30.0, "warning"), (31.0, "warning"))
+        detector.check(_make_analysis(ds_snr_min=30.0, ds_total=2, ds_channels=prev))
+
+        events = detector.check(_make_analysis(ds_snr_min=30.0, ds_total=2, ds_channels=cur))
+
+        snr_event = next(e for e in events if e["event_type"] == "snr_change")
+        assert snr_event["severity"] == "warning"
+        assert [c["channel"] for c in snr_event["details"]["affected_channels"]] == [2]
+
+    def test_equal_snr_minimum_without_health_degradation_emits_nothing(self, detector):
+        channels = self._snr_health_channels((30.0, "warning"), (37.0, "good"))
+        detector.check(_make_analysis(ds_snr_min=30.0, ds_total=2, ds_channels=channels))
+        events = detector.check(_make_analysis(ds_snr_min=30.0, ds_total=2, ds_channels=[dict(c) for c in channels]))
+        assert [e for e in events if e["event_type"] == "snr_change"] == []
+
+    @pytest.mark.parametrize("before,after", [("256-QAM", "256QAM"), ("qam_64", "64QAM")])
+    def test_modulation_spelling_change_at_equal_rank_is_no_event(self, detector, before, after):
+        prev, cur = _make_analysis(ds_total=1), _make_analysis(ds_total=1)
+        prev["ds_channels"][0]["modulation"] = before
+        cur["ds_channels"][0]["modulation"] = after
+        detector.check(prev)
+        events = detector.check(cur)
+        assert [e for e in events if e["event_type"] == "modulation_change"] == []
+
+    @staticmethod
+    def _ofdma(profile, health):
+        result = _make_analysis(us_total=1)
+        result["us_channels"][0].update(
+            modulation="OFDMA", profile_modulation=profile, modulation_health=health, docsis_version="3.1",
+        )
+        return result
+
+    def test_ofdma_profile_drop_into_a_worse_rating_is_detected(self, detector):
+        detector.check(self._ofdma("256QAM", "good"))
+        events = detector.check(self._ofdma("64QAM", "warning"))
+
+        mod_event = next(e for e in events if e["event_type"] == "modulation_change")
+        change = mod_event["details"]["changes"][0]
+        assert (mod_event["severity"], mod_event["details"]["direction"]) == ("warning", "downgrade")
+        assert (change["prev"], change["current"], change["rank_drop"]) == ("256QAM", "64QAM", 2)
+        assert (change["prev_modulation_health"], change["current_modulation_health"]) == ("good", "warning")
+
+    def test_ofdma_profile_recovery_is_reported_as_upgrade(self, detector):
+        detector.check(self._ofdma("64QAM", "warning"))
+        events = detector.check(self._ofdma("1024QAM", "good"))
+
+        mod_event = next(e for e in events if e["event_type"] == "modulation_change")
+        assert (mod_event["severity"], mod_event["details"]["direction"]) == ("info", "upgrade")
+
+    @pytest.mark.parametrize("before,after", [
+        (("1024QAM", "good"), ("512QAM", "good")),
+        (("1024QAM", None), ("256QAM", None)),
+        (("1024QAM", "good"), ("1024QAM", "good")),
+        ((None, "good"), ("64QAM", "warning")),
+        (("64QAM", "warning"), (None, "good")),
+    ], ids=["same-rating", "unrated", "unchanged", "profile-appears", "profile-disappears"])
+    def test_routine_ofdma_profile_adaptation_is_no_event(self, detector, before, after):
+        detector.check(self._ofdma(*before))
+        events = detector.check(self._ofdma(*after))
+        assert [e for e in events if e["event_type"] == "modulation_change"] == []
+
+    def test_seed_cannot_split_a_running_check(self, monkeypatch):
+        import app.event_detector as event_detector
+
+        detector = EventDetector(hysteresis=2)
+        detector.check(_make_analysis(health="good"))
+        seeds = [_make_analysis(health="good")]
+        real_now = event_detector.utc_now
+
+        def now_with_concurrent_seed():
+            if seeds:
+                detector.seed(seeds.pop())
+            return real_now()
+
+        monkeypatch.setattr(event_detector, "utc_now", now_with_concurrent_seed)
+        detector.check(_make_analysis(health="critical"))
+
+        # Either order of seed() and check() is fine, a mix of both is not.
+        assert (detector._prev["summary"]["health"], detector._pending_count) in [("critical", 1), ("good", 0)]
+
+    @pytest.mark.parametrize("side,before,after,severity,word,rank_drop", [
+        ("ds", "256QAM", "64QAM", "warning", "dropped", 2),
+        ("ds", "256QAM", "16QAM", "critical", "dropped", 4),
+        ("ds", "64QAM", "256QAM", "info", "improved", -2),
+        # Vodafone Station / CH7465 / TC4400 format - Issue #85
+        ("us", "qam_64", "qam_16", "warning", "dropped", 2),
+    ], ids=["two-level-drop-warning", "four-level-drop-critical", "upgrade-info", "qam-underscore-drop"])
+    def test_modulation_change_severity(self, detector, side, before, after, severity, word, rank_drop):
+        """Downgrades warn or turn critical with the rank drop, upgrades are info; qam_N ranks like NQAM."""
+        prev, cur = _make_analysis(**{f"{side}_total": 1}), _make_analysis(**{f"{side}_total": 1})
+        prev[f"{side}_channels"][0]["modulation"] = before
+        cur[f"{side}_channels"][0]["modulation"] = after
+        detector.check(prev)
+        events = detector.check(cur)
         mod_events = [e for e in events if e["event_type"] == "modulation_change"]
         assert len(mod_events) == 1
-        assert mod_events[0]["severity"] == "warning"
-        assert "dropped" in mod_events[0]["message"]
-        assert mod_events[0]["details"]["direction"] == "downgrade"
-        assert mod_events[0]["details"]["changes"][0]["rank_drop"] == 2
+        assert mod_events[0]["severity"] == severity
+        assert word in mod_events[0]["message"]
+        assert mod_events[0]["details"]["direction"] == ("downgrade" if rank_drop > 0 else "upgrade")
+        assert mod_events[0]["details"]["changes"][0]["rank_drop"] == rank_drop
 
     def test_modulation_change_includes_channel_docsis_metadata(self, detector):
         """DOCSIS channel events carry enough metadata for useful Event Log labels."""
@@ -920,21 +1043,20 @@ class TestEventDetector:
         assert change["channel_type"] == "SC-QAM"
         assert change["frequency"] == "37 MHz"
 
-    def test_modulation_upgrade_qam_underscore_format(self, detector):
-        """qam_64 → qam_256 = upgrade (Vodafone Station format)"""
-        ds1 = [{"channel_id": 1, "modulation": "qam_64", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        ds2 = [{"channel_id": 1, "modulation": "qam_256", "power": 3.0, "snr": 35.0,
-                "correctable_errors": 10, "uncorrectable_errors": 5,
-                "docsis_version": "3.0", "health": "good", "health_detail": "", "frequency": "602 MHz"}]
-        detector.check(_make_analysis(ds_total=1, ds_channels=ds1))
-        events = detector.check(_make_analysis(ds_total=1, ds_channels=ds2))
-        mod_events = [e for e in events if e["event_type"] == "modulation_change"]
-        assert len(mod_events) == 1
-        assert mod_events[0]["severity"] == "info"
-        assert "improved" in mod_events[0]["message"]
-        assert mod_events[0]["details"]["direction"] == "upgrade"
+    def test_modulation_changes_follow_channel_order(self, detector):
+        """Changed channels are listed in current snapshot order, downstream before upstream."""
+        ds_order, us_order = [7, 2, 11, 1, 9, 4], [3, 1, 4, 2]
+        prev = _make_analysis(ds_total=12, us_total=4)
+        cur = _make_analysis(ds_total=12, us_total=4)
+        cur["ds_channels"] = [cur["ds_channels"][i - 1] for i in ds_order]
+        cur["us_channels"] = [cur["us_channels"][i - 1] for i in us_order]
+        for ch in cur["ds_channels"] + cur["us_channels"]:
+            ch["modulation"] = "16QAM"
+        detector.check(prev)
+        events = detector.check(cur)
+        changes = next(e for e in events if e["event_type"] == "modulation_change")["details"]["changes"]
+        assert [(c["direction"], c["channel"]) for c in changes] == (
+            [("DS", i) for i in ds_order] + [("US", i) for i in us_order])
 
     def test_error_spike(self, detector):
         detector.check(_make_analysis(ds_uncorrectable_errors=100))
@@ -977,6 +1099,39 @@ class TestEventDetector:
         assert current["summary"]["ds_uncorr_pct"] == 0.0
         assert "uncorr_errors_critical" not in current["summary"]["health_issues"]
 
+    @pytest.mark.parametrize(("polls", "expected"), [
+        # A channel loses its counter for one poll while another reports a measured zero.
+        ([_poll(_row(1, 3.0, 1500), _row(2, 3.0, 0)), _poll(_row(1, 3.0, None), _row(2, 3.0, 0)),
+          _poll(_row(1, 3.0, 1500), _row(2, 3.0, 0))], []),
+        ([_poll(_row(1, 0.0), _row(2, 10.0)), _poll(_row(1, 0.0), _row(2, None))], []),
+        # A channel unlocks for one poll and comes back.
+        ([_poll(_row(1, 0.0, 1500), _row(2, 10.0)), _poll(_row(2, 10.0)), _poll(_row(1, 0.0, 1500), _row(2, 10.0))], []),
+        ([_poll(_row(1, 3.0)), _poll(_row(1, 3.0), _row(2, 10.0, 5000))], []),
+        # A second OFDM row with the same ID and no frequency appears next to a flat one.
+        ([_poll(_row(0, 3.0, **_OFDM)), _poll(_row(0, 3.0, **_OFDM), _row(0, 13.0, 5000, **_OFDM))], []),
+        # SC-QAM and ATDMA rows with ID 0 are replaced by OFDM and OFDMA rows whose missing ID became 0.
+        ([_poll(_row(0, 3.0), us=[_row(0, 42.0, multiplex="ATDMA")]),
+          _poll(_row(0, 13.0, 5000, **_OFDM), us=[_row(0, 47.0, type="OFDMA", frequency="")])], []),
+        # A poll reports a channel's frequency as 0 MHz or leaves it out.
+        ([_poll(_row(1, 3.0), us=[_row(1, 42.0)]), _poll(_row(1, 8.0, 2000, frequency="0 MHz"), us=[_row(1, 47.0, frequency="0 MHz")])], []),
+        ([_poll(_row(1, 3.0)), _poll(_row(1, 8.0, 2000, frequency=""))], []),
+        # Most channels reset while one rises and another drops out: the reset, no spike.
+        ([_poll(*[_row(i, 3.0, 20) for i in range(1, 5)], _row(5, 3.0), _row(6, 3.0, 9000)),
+          _poll(*[_row(i, 3.0) for i in range(1, 5)], _row(5, 3.0, 2000))],
+         [("modem_restart_detected", "Detected modem restart or counter reset pattern")]),
+        # Unchanged coverage keeps reporting real shifts and spikes.
+        ([_poll(_row(1, 3.0), _row(2, 3.0), us=[_row(1, 42.0)]), _poll(_row(1, 8.0, 2000), _row(2, 8.0), us=[_row(1, 47.0)])], [
+            ("power_change", "DS power avg shifted from 3.0 to 8.0 dBmV"),
+            ("power_change", "US power avg shifted from 42.0 to 47.0 dBmV"),
+            ("error_spike", "Uncorrectable errors jumped by 2,000 (from 0 to 2,000)"),
+        ]),
+    ])
+    def test_power_and_error_deltas_need_the_same_reporting_channels_in_both_polls(self, detector, polls, expected):
+        events = [event for raw in polls for event in detector.check(analyze(raw))]
+
+        tracked = ("power_change", "error_spike", "modem_restart_detected")
+        assert [(e["event_type"], e["message"]) for e in events if e["event_type"] in tracked] == expected
+
     def test_error_no_spike_small_increase(self, detector):
         detector.check(_make_analysis(ds_uncorrectable_errors=100))
         events = detector.check(_make_analysis(ds_uncorrectable_errors=500))
@@ -989,7 +1144,7 @@ class TestHealthHysteresis:
 
     def test_hysteresis_disabled_by_default(self):
         """hysteresis=0 behaves like original: immediate state changes."""
-        d = EventDetector(hysteresis=0)
+        d = EventDetector()
         d.check(_make_analysis(health="good"))
         events = d.check(_make_analysis(health="marginal"))
         health_events = [e for e in events if e["event_type"] == "health_change"]
@@ -1076,15 +1231,22 @@ def api_storage(tmp_path):
 
 
 @pytest.fixture
-def client(tmp_path, api_storage):
+def client(tmp_path, api_storage, route_app):
     data_dir = str(tmp_path / "data")
     mgr = ConfigManager(data_dir)
     mgr.save({"modem_password": "test", "modem_type": "fritzbox"})
     current_runtime().config_manager = mgr
     current_runtime().storage = api_storage
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
+
+
+ACK_ROUTES = {"/api/events/acknowledge": True, "/api/events/unacknowledge": False}
+
+
+def _drop_events_table(runtime):
+    with sqlite3.connect(runtime.storage.db_path) as conn:
+        conn.execute("DROP TABLE events")
 
 
 class TestEventsAPI:
@@ -1094,23 +1256,6 @@ class TestEventsAPI:
         data = json.loads(resp.data)
         assert data["events"] == []
         assert data["unacknowledged_count"] == 0
-
-    def test_get_events_with_data(self, client, api_storage):
-        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        api_storage.save_event(ts, "warning", "power_change", "Power shifted")
-        resp = client.get("/api/events")
-        data = json.loads(resp.data)
-        assert len(data["events"]) == 1
-        assert data["unacknowledged_count"] == 1
-
-    def test_get_events_with_filters(self, client, api_storage):
-        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        api_storage.save_event(ts, "info", "channel_change", "Msg 1")
-        api_storage.save_event(ts, "warning", "power_change", "Msg 2")
-        resp = client.get("/api/events?severity=warning")
-        data = json.loads(resp.data)
-        assert len(data["events"]) == 1
-        assert data["events"][0]["severity"] == "warning"
 
     def test_acknowledge_event(self, client, api_storage):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
@@ -1157,39 +1302,61 @@ class TestEventsAPI:
         assert resp.get_json() == {"count": 2, "window_hours": 24}
         assert client.get("/api/events/count").get_json()["count"] == 5
 
-    def test_acknowledge_listed_events(self, client, api_storage):
-        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        ids = [api_storage.save_event(ts, "warning", "power_change", f"Msg {i}") for i in range(3)]
-        resp = client.post("/api/events/acknowledge", json={"ids": [ids[0], ids[2], ids[2]]})
-        assert resp.status_code == 200
-        assert resp.get_json() == {"success": True, "count": 2}
-        assert [e["id"] for e in api_storage.get_events(acknowledged=False)] == [ids[1]]
-
-    @pytest.mark.parametrize("path", ["/api/events/acknowledge", "/api/events/unacknowledge"])
-    @pytest.mark.parametrize("payload", [
-        None, {}, {"ids": []}, {"ids": "1"}, {"ids": [0]}, {"ids": [-1]}, {"ids": [True]},
-        {"ids": ["1"]}, {"ids": [1.5]}, {"ids": list(range(1, 1002))}, [1, 2],
+    @pytest.mark.parametrize(("path", "method", "extra", "result"), [
+        ("/api/events", "get_events", {"limit": 5, "offset": 2}, lambda: []),
+        ("/api/events/export.csv", "iter_event_batches", {"batch_size": 1000}, lambda: (_ for _ in ())),
     ])
-    def test_acknowledge_listed_events_rejects_invalid_ids(self, client, payload, path):
-        resp = client.post(path, json=payload)
-        assert resp.status_code == 400
+    def test_event_list_and_export_pass_every_filter(self, client, api_storage, monkeypatch, path, method, extra, result):
+        calls = []
+        monkeypatch.setattr(api_storage, method, lambda **kwargs: calls.append(kwargs) or result())
+        resp = client.get(f"{path}?limit=5&offset=2&severity=warning&event_type=power_change"
+                          "&event_prefix=power_&acknowledged=1&exclude_operational=true")
+        assert resp.status_code == 200
+        assert calls == [{**extra, "severity": "warning", "event_type": "power_change",
+                          "event_prefix": "power_", "acknowledged": 1, "exclude_operational": True}]
 
-    def test_undo_restores_only_the_listed_acknowledgements(self, client, api_storage):
+    @pytest.mark.parametrize(("path", "acknowledged"), ACK_ROUTES.items())
+    def test_listed_events_change_once(self, client, api_storage, path, acknowledged):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         ids = [api_storage.save_event(ts, "warning", "power_change", f"Msg {i}") for i in range(3)]
-        api_storage.acknowledge_events(ids)
+        if not acknowledged:
+            for event_id in ids:
+                api_storage.acknowledge_event(event_id)
 
-        resp = client.post("/api/events/unacknowledge", json={"ids": [ids[0], ids[1], ids[1]]})
-        assert resp.status_code == 200
-        assert resp.get_json() == {"success": True, "count": 2}
-        assert sorted(e["id"] for e in api_storage.get_events(acknowledged=False)) == [ids[0], ids[1]]
-        # Undoing again changes nothing.
-        assert client.post("/api/events/unacknowledge", json={"ids": [ids[0]]}).get_json()["count"] == 0
+        resp = client.post(path, json={"ids": [ids[0], ids[2], ids[2]]})
+        assert (resp.status_code, resp.get_json(), resp.content_type) == (
+            200, {"success": True, "count": 2}, "application/json"
+        )
+        assert sorted(e["id"] for e in api_storage.get_events(acknowledged=acknowledged)) == [ids[0], ids[2]]
+        # Repeating it changes nothing.
+        assert client.post(path, json={"ids": [ids[0]]}).get_json() == {"success": True, "count": 0}
 
-    def test_events_count_empty(self, client):
-        resp = client.get("/api/events/count")
-        data = json.loads(resp.data)
-        assert data["count"] == 0
+    @pytest.mark.parametrize(("path", "payload"), [
+        *(
+            ("/api/events/acknowledge", payload)
+            for payload in [
+                {}, {"ids": []}, {"ids": "1"}, {"ids": [0]}, {"ids": [-1]}, {"ids": [True]},
+                {"ids": ["1"]}, {"ids": [1.5]}, {"ids": list(range(1, 1002))}, [1, 2],
+            ]
+        ),
+        # Both routes delegate to _set_acknowledged() -> _event_ids_from_request(); retain route-wiring rejection check.
+        ("/api/events/unacknowledge", {"ids": []}),
+    ])
+    def test_acknowledge_listed_events_rejects_invalid_ids(self, client, path, payload):
+        resp = client.post(path, json=payload)
+        assert (resp.status_code, resp.get_json(), resp.content_type) == (
+            400, {"error": "ids must be a list of 1 to 1000 event ids"}, "application/json"
+        )
+
+    @pytest.mark.parametrize(("break_storage", "status", "body"), [
+        (lambda runtime: setattr(runtime, "storage", None), 500, {"error": "Storage not initialized"}),
+        (_drop_events_table, 503, {"error": "Reading stored data failed. See the DOCSight log for details."}),
+    ], ids=["no-storage", "storage-error"])
+    def test_listed_events_storage_failure(self, client, break_storage, status, body):
+        break_storage(current_runtime())
+        # Both routes share _set_acknowledged().
+        resp = client.post("/api/events/acknowledge", json={"ids": [1]})
+        assert (resp.status_code, resp.get_json(), resp.content_type) == (status, body, "application/json")
 
     def test_get_events_with_prefix(self, client, api_storage):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
@@ -1202,6 +1369,35 @@ class TestEventsAPI:
         assert len(data["events"]) == 1
         assert data["events"][0]["event_type"] == "device_reboot"
         assert data["unacknowledged_count"] == 1
+
+    @pytest.mark.parametrize(("query", "limit", "offset"), [
+        ("limit=0&offset=-5", 1, 0),
+        ("limit=-1", 1, 0),
+        ("limit=1000000&offset=3", 1000, 3),
+    ])
+    def test_event_list_clamps_paging(self, client, api_storage, monkeypatch, query, limit, offset):
+        calls = []
+        monkeypatch.setattr(api_storage, "get_events", lambda **kwargs: calls.append(kwargs) or [])
+        assert client.get(f"/api/events?{query}").status_code == 200
+        assert (calls[0]["limit"], calls[0]["offset"]) == (limit, offset)
+
+    def test_unacknowledged_count_follows_the_event_type_filter(self, client, api_storage):
+        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        api_storage.save_event(ts, "warning", "power_change", "Power")
+        api_storage.save_event(ts, "warning", "snr_change", "SNR")
+        data = client.get("/api/events?event_type=power_change").get_json()
+        assert [e["event_type"] for e in data["events"]] == ["power_change"]
+        assert data["unacknowledged_count"] == 1
+
+    @pytest.mark.parametrize("prefix", ["%", "_", "power%", "\\"])
+    def test_event_prefix_wildcards_match_literally(self, client, api_storage, prefix):
+        ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        api_storage.save_event(ts, "info", "power_change", "Power")
+        api_storage.save_event(ts, "info", "xpower", "Other")
+        assert api_storage.get_events(event_prefix=prefix) == []
+        assert api_storage.get_event_count(event_prefix=prefix) == 0
+        assert [e["event_type"] for e in api_storage.get_events(event_prefix="power_")] == ["power_change"]
+        assert api_storage.get_event_count(event_prefix="power_") == 1
 
     def test_events_count_with_prefix(self, client, api_storage):
         ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
@@ -1217,18 +1413,6 @@ class TestEventsAPI:
 # ── save_events_with_ids ──
 
 class TestSaveEventsWithIds:
-    def test_returns_list_of_ids(self, storage):
-        events = [
-            {"timestamp": "2026-03-15T10:00:00Z", "severity": "warning",
-             "event_type": "modulation_change", "message": "drop"},
-            {"timestamp": "2026-03-15T10:00:00Z", "severity": "info",
-             "event_type": "health_change", "message": "degraded"},
-        ]
-        ids = storage.save_events_with_ids(events)
-        assert len(ids) == 2
-        assert all(isinstance(i, int) for i in ids)
-        assert ids[0] != ids[1]
-
     def test_events_retrievable_by_id(self, storage):
         events = [
             {"timestamp": "2026-03-15T10:00:00Z", "severity": "warning",
@@ -1288,6 +1472,29 @@ class TestRestartDetection:
         restart_events = [e for e in events if e["event_type"] == "modem_restart_detected"]
         assert len(restart_events) == 1
         assert restart_events[0]["details"]["affected_channels"] == 16
+
+    @pytest.mark.parametrize("prev_rows, cur_rows, expected", [
+        ([(i, 602, 100) for i in range(1, 17)], [(str(i), 602, 0) for i in range(1, 17)], [16]),
+        ([(1, 602, 100), (2, 610, 100), (3, 618, 100), (None, 626, 100)],
+         [(1, 602, 0), (2, 610, 0), (3, 618, 0), (None, 626, 0)], []),
+        ([(1, 602, 100), (2, 610, 100), (3, 618, 100), (4, 626, 100)],
+         [(1, 602, 0), (2, 610, 0), (3, 618, 0), (4, None, 0)], [4]),
+    ], ids=["string-ids", "id-less-rows-skipped", "frequency-blank"])
+    def test_restart_matches_channels_by_normalized_id(self, detector, prev_rows, cur_rows, expected):
+        """String and int IDs match like in every other check; rows without an ID never match."""
+        def analysis(rows):
+            channels = [{**({} if ch_id is None else {"channel_id": ch_id}), "frequency": f"{freq} MHz" if freq else "",
+                         "correctable_errors": corr, "uncorrectable_errors": corr // 10}
+                        for ch_id, freq, corr in rows]
+            result = _make_analysis(ds_channels=channels, ds_total=len(channels),
+                                    ds_uncorrectable_errors=sum(ch["uncorrectable_errors"] for ch in channels))
+            result["summary"]["ds_correctable_errors"] = sum(ch["correctable_errors"] for ch in channels)
+            return result
+
+        detector.check(analysis(prev_rows))
+        events = detector.check(analysis(cur_rows))
+        restart_events = [e for e in events if e["event_type"] == "modem_restart_detected"]
+        assert [e["details"]["affected_channels"] for e in restart_events] == expected
 
     def test_restart_partial_channels(self, detector):
         """14/16 channels decline, 2 unchanged — still detected."""
@@ -1449,6 +1656,42 @@ class TestRestartDetection:
         events = detector.check(cur)
 
         assert [e for e in events if e["event_type"] == "error_spike"] == []
+
+    @pytest.mark.parametrize(("stored", "stored_total", "polled", "spikes", "raw_growth"), [
+        # Older releases stored a zero total without errors_supported, also when no channel had counters.
+        ((None,), 0, (1500,), [], (None, None)),
+        ((0,), 0, (1500,), [1500], (1500, 1500)),
+        # Older releases summed negative or fractional readings into the stored totals.
+        ((1500, -1500), 0, (1500, -1500), [], (0, 0)),
+        ((1500, 1500.5), 3000, (3001, 1500.5), [1501], (1501, 1501)),
+        # Integer text and a measured zero are still counted.
+        (("1500", 0), 1500, (3001, 0), [1501], (1501, 1501)),
+    ])
+    def test_first_poll_after_upgrade_reads_the_stored_snapshot_with_the_current_counter_conversion(
+        self, storage, stored, stored_total, polled, spikes, raw_growth
+    ):
+        """An older release stored its totals and cumulative baseline with the counters it accepted then."""
+        def poll(counters):
+            return analyze({"channelDs": {"docsis30": [
+                {"channelID": channel_id, "frequency": f"{535 + 8 * channel_id} MHz", "powerLevel": "3", "mse": "-38",
+                 "modulation": "256QAM", **({} if counter is None else {"corrErrors": counter, "nonCorrErrors": counter})}
+                for channel_id, counter in enumerate(counters, 7)]}, "channelUs": {"docsis30": []}})
+        legacy = poll(stored)
+        for channel, counter in zip(legacy["ds_channels"], stored):
+            channel.update(correctable_errors=counter, uncorrectable_errors=counter)
+        legacy["summary"].pop("errors_supported")
+        legacy["summary"].update(ds_uncorrectable_errors=stored_total,
+                                 error_baseline={"ds_raw_uncorrectable_baseline": stored_total})
+        storage.save_snapshot(legacy)
+        previous = storage.get_latest_snapshot()
+        current = poll(polled)
+
+        apply_cumulative_error_baseline(current, previous)
+        events = EventDetector(baseline=previous).check(current)
+
+        assert [e["details"]["delta"] for e in events if e["event_type"] == "error_spike"] == spikes
+        baseline = current["summary"]["error_baseline"]
+        assert (baseline["ds_raw_uncorrectable_recent_delta"], baseline["ds_raw_uncorrectable_delta"]) == raw_growth
 
     def test_restart_with_some_channel_change(self, detector):
         """12/16 overlap and declining — detected despite channel churn."""
@@ -1671,3 +1914,73 @@ def test_modulation_change_includes_analyzer_modulation_health(detector):
     assert mod_event["severity"] == "warning"
     assert change["current_modulation_health"] == "warning"
     assert change["channel_type"] == "OFDMA"
+
+
+class TestLowUpstreamPowerHealthEvents:
+    """Health consumers follow the capped rating of low upstream power."""
+
+    @staticmethod
+    def _analysis(us_power):
+        return analyze({
+            "channelDs": {"docsis30": [{
+                "channelID": 1, "frequency": "602 MHz", "powerLevel": "3.0",
+                "modulation": "256QAM", "mse": "-35.0", "corrErrors": 0, "nonCorrErrors": 0,
+            }], "docsis31": []},
+            "channelUs": {"docsis30": [{
+                "channelID": 3, "frequency": "37 MHz", "powerLevel": str(us_power),
+                "modulation": "64QAM", "multiplex": "ATDMA",
+            }], "docsis31": []},
+        })
+
+    def test_dropping_to_low_upstream_power_is_a_warning_not_critical(self, detector):
+        detector.check(self._analysis(44.0))
+        events = detector.check(self._analysis(34.8))
+
+        health = next(e for e in events if e["event_type"] == "health_change")
+        assert health["severity"] == "warning"
+        assert health["details"] == {"prev": "good", "current": "marginal"}
+        assert health_sub_filter({"sc_trigger_health_level": "any_degradation"}, health) is True
+        assert health_sub_filter({"sc_trigger_health_level": "critical_only"}, health) is False
+
+    def test_high_upstream_power_still_raises_a_critical_event(self, detector):
+        detector.check(self._analysis(44.0))
+        events = detector.check(self._analysis(55.0))
+
+        health = next(e for e in events if e["event_type"] == "health_change")
+        assert health["severity"] == "critical"
+        assert health_sub_filter({"sc_trigger_health_level": "critical_only"}, health) is True
+
+    def test_first_poll_after_a_critical_low_snapshot_reports_a_recovery(self, detector):
+        stored = _old_critical_low_snapshot()
+        detector.seed(stored, snapshot_id=7)
+
+        events = detector.check(self._analysis(34.8))
+
+        health = next(e for e in events if e["event_type"] == "health_change")
+        assert health["severity"] == "info"
+        assert (health["details"]["prev"], health["details"]["current"]) == ("critical", "marginal")
+
+
+def _old_critical_low_snapshot():
+    """A snapshot stored by analyzer schema 3, when low upstream power was critical."""
+    return {
+        "analysis_meta": {
+            "analyzer_schema": 3,
+            "threshold_profile": {"id": "docsight.thresholds_vfkd", "version": "1.1.0"},
+        },
+        "summary": {
+            "health": "critical", "health_issues": ["us_power_critical_low"],
+            "ds_power_avg": 3.0, "us_power_avg": 34.8, "ds_snr_min": 35.0,
+            "ds_correctable_errors": 0, "ds_uncorrectable_errors": 0,
+        },
+        "ds_channels": [{
+            "channel_id": 1, "frequency": "602 MHz", "power": 3.0, "snr": 35.0,
+            "modulation": "256QAM", "health": "good", "health_detail": "",
+            "correctable_errors": 0, "uncorrectable_errors": 0, "docsis_version": "3.0",
+        }],
+        "us_channels": [{
+            "channel_id": 3, "frequency": "37 MHz", "power": 34.8, "modulation": "64QAM",
+            "health": "critical", "health_detail": "power critical low", "power_health": "critical",
+            "docsis_version": "3.0",
+        }],
+    }

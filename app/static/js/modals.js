@@ -80,7 +80,9 @@
     document.addEventListener('click', function(event) {
         var dialog = event.target;
         if (!dialog || dialog.tagName !== 'DIALOG' || !dialog.open) return;
-        if (dialog.getAttribute('data-modal-dismissible') === 'false') return;
+        if (!window.docsightBackdropClick(event, dialog)) return;
+        // Dialogs with data-dialog-close decide themselves (actions.js calls their handler).
+        if (dialog.hasAttribute('data-dialog-close') || dialog.getAttribute('data-modal-dismissible') === 'false') return;
         if (dialog.id === 'docsight-confirm-modal' && confirmState) {
             resolveConfirm(false);
         } else {
@@ -94,10 +96,8 @@
         var dialog = document.createElement('dialog');
         dialog.id = 'docsight-confirm-modal';
         dialog.className = 'modal-overlay docsight-confirm-overlay';
-        dialog.setAttribute('role', 'dialog');
-        dialog.setAttribute('aria-modal', 'true');
         dialog.setAttribute('aria-labelledby', 'docsight-confirm-title');
-        dialog.innerHTML = [
+        dialog.innerHTML = docsightHTML([
             '<div class="modal">',
             '  <div class="modal-header">',
             '    <h2 id="docsight-confirm-title"></h2>',
@@ -115,9 +115,9 @@
             '    <button type="button" class="btn btn-primary" id="docsight-confirm-ok"></button>',
             '  </div>',
             '</div>'
-        ].join('');
+        ].join(''));
         dialog.addEventListener('click', function(event) {
-            if (event.target === dialog) resolveConfirm(false);
+            if (window.docsightBackdropClick(event, dialog)) resolveConfirm(false);
         });
         dialog.addEventListener('cancel', function(event) {
             event.preventDefault();
@@ -130,7 +130,8 @@
         var typedInput = document.getElementById('docsight-confirm-typed-input');
         typedInput.addEventListener('input', updateConfirmOk);
         typedInput.addEventListener('keydown', function(event) {
-            if (event.key !== 'Enter' || !confirmState) return;
+            // While an input method composes text, Enter and the arrows belong to it.
+            if (event.key !== 'Enter' || event.isComposing || !confirmState) return;
             updateConfirmOk();
             if (document.getElementById('docsight-confirm-ok').disabled) return;
             event.preventDefault();
@@ -158,11 +159,11 @@
         var opts = typeof options === 'string' ? {message: options} : (options || {});
         var dialog = createConfirmModal();
         if (confirmState) resolveConfirm(false);
-        document.getElementById('docsight-confirm-title').textContent = opts.title || (window.T && T.confirm_title) || 'Confirm action';
+        document.getElementById('docsight-confirm-title').textContent = opts.title || T.confirm_title;
         document.getElementById('docsight-confirm-message').textContent = opts.message || '';
-        document.getElementById('docsight-confirm-cancel').textContent = opts.cancelText || (window.T && T.cancel) || 'Cancel';
+        document.getElementById('docsight-confirm-cancel').textContent = opts.cancelText || T.cancel;
         var ok = document.getElementById('docsight-confirm-ok');
-        ok.textContent = opts.confirmText || (window.T && T.confirm) || 'Confirm';
+        ok.textContent = opts.confirmText || T.confirm;
         ok.className = 'btn ' + (opts.danger ? 'btn-danger' : 'btn-primary');
         var typedWrap = document.getElementById('docsight-confirm-typed-wrap');
         var typedLabel = document.getElementById('docsight-confirm-typed-label');

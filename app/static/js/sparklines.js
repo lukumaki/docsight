@@ -30,8 +30,15 @@
         return sparks;
     }
 
+    /* A spark color is a hex value or a theme token such as "--accent" (resolved per theme by chart-engine.js). */
+    function shade(color, alpha) {
+        if (color.indexOf('--') === 0) return docsightThemeColor(color, alpha);
+        return alpha === 1 ? color : color + ('0' + Math.round(alpha * 255).toString(16)).slice(-2);
+    }
+
     function drawSparkline(canvas, values, color) {
-        if (!canvas || values.length < 2) return;
+        // A canvas in a hidden view has no size; keep its last drawing until it is shown again.
+        if (!canvas || values.length < 2 || !canvas.clientWidth || !canvas.clientHeight) return;
 
         var dpr = window.devicePixelRatio || 1;
         var w = canvas.clientWidth;
@@ -60,8 +67,8 @@
 
         // Gradient fill
         var grad = ctx.createLinearGradient(0, 0, 0, h);
-        grad.addColorStop(0, color + '33');
-        grad.addColorStop(1, color + '00');
+        grad.addColorStop(0, shade(color, 0.2));
+        grad.addColorStop(1, shade(color, 0));
 
         ctx.beginPath();
         ctx.moveTo(points[0].x, points[0].y);
@@ -81,7 +88,7 @@
         for (var k = 1; k < points.length; k++) {
             ctx.lineTo(points[k].x, points[k].y);
         }
-        ctx.strokeStyle = color;
+        ctx.strokeStyle = shade(color, 1);
         ctx.lineWidth = 1.5;
         ctx.lineJoin = 'round';
         ctx.stroke();
@@ -101,7 +108,10 @@
             if ((signalKeys.indexOf(s.key) !== -1) !== signals) return;
             var canvas = document.getElementById(s.id);
             if (!canvas) return;
-            var values = filtered.map(function(row) { return row[s.key]; }).filter(function(v) { return v != null; });
+            // A canvas the server gave its own values (the recent speedtests) draws those instead of the 24 h series.
+            var values = canvas.dataset.sparkValues !== undefined
+                ? canvas.dataset.sparkValues.split(',').filter(Boolean).map(Number)
+                : filtered.map(function(row) { return row[s.key]; }).filter(function(v) { return v != null; });
             canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
             if (values.length >= 2) drawSparkline(canvas, values, s.color);
         });
@@ -161,12 +171,15 @@
         render(cachedSignals, true);
         render(cachedLegacy, false);
     };
+    // Token colors follow the theme.
+    new MutationObserver(window.redrawSparklines).observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
 
     window.refreshSparklines = function(generation) {
         return refresh(generation == null ? window.DOCSightSignalSeries.refresh() : generation);
     };
 
-    if (document.readyState === 'loading') {
+    // Deferred scripts run before DOMContentLoaded; wait for it so later scripts are loaded too.
+    if (document.readyState !== 'complete') {
         document.addEventListener('DOMContentLoaded', function() { refresh(); });
     } else {
         refresh();

@@ -9,57 +9,49 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Mapping
-from typing import Any, Literal
+from datetime import datetime, timezone
+from typing import Any, Literal, cast
 
 from .docsis_utils import (
-    classify_channel_family as _shared_classify_channel_family,
-)
-from .docsis_utils import (
-    modulation_threshold_key as _modulation_threshold_key,
-)
-from .docsis_utils import (
-    parse_qam_order as _parse_qam_order,
+    CHANNEL_HEALTH_RANK,
+    OFDMA_MIN_PLAUSIBLE_POWER_DBMV,
+    classify_channel_family,
+    modulation_threshold_key,
+    parse_qam_order,
+    power_limits,
+    snr_limits,
+    stored_or_classified_family,
+    to_float,
 )
 from .error_counters import (
     aggregate_error_counters,
     calculate_error_counter_growth,
+    to_counter,
     uncorrectable_percentage,
 )
+from .threshold_profiles import BUILTIN_THRESHOLD_PROFILES
 from .types import AnalysisResult, DocsisData, SignalFamilyHealthCause
-from .tz import _parse_utc, utc_now
+from .tz import parse_utc
 
 log = logging.getLogger("docsis.analyzer")
 
 # --- Dynamic thresholds (set by module loader) ---
 _thresholds = {}
-ANALYZER_SCHEMA_VERSION = 3
-_threshold_profile = {"id": None, "version": None}
+# 4: low upstream power on its own is rated at most warning/marginal.
+# 5: low OFDMA upstream power is not rated (no OFDM level range in the spec).
+ANALYZER_SCHEMA_VERSION = 5
+# First schema whose stored error baseline uses comparable counters. Later
+# schemas keep that baseline instead of starting a fresh one after an update.
+_ERROR_BASELINE_SCHEMA = 3
+_threshold_profile = {"id": None, "version": None, "name": None}
 
-# Hardcoded fallback (VFKD values) used if no threshold profile is loaded
+# Fallback used if no threshold profile is loaded: the shipped VFKD values.
+# Their sources are documented in the profile metadata, which is left out here.
+_VFKD_PROFILE = next(p for p in BUILTIN_THRESHOLD_PROFILES if p["id"] == "docsight.thresholds_vfkd")
 _FALLBACK_THRESHOLDS = {
-    "downstream_power": {
-        "_default": "256QAM",
-        "64QAM":   {"good": [-10.0, 7.0],  "warning": [-12.0, 12.0], "critical": [-14.0, 16.0]},
-        "256QAM":  {"good": [-4.0, 13.0],  "warning": [-6.0, 15.0],  "critical": [-8.0, 16.0]},
-        "1024QAM": {"good": [-2.0, 15.0],  "warning": [-4.0, 16.0],  "critical": [-6.0, 16.0]},
-        "4096QAM": {"good": [-2.0, 15.0],  "warning": [-4.0, 16.0],  "critical": [-6.0, 16.0]},
-        "ofdm":    {"good": [-12.0, 12.0], "warning": [-15.0, 15.0], "critical": [-15.0, 15.0]},
-    },
-    "upstream_power": {
-        "_default": "sc_qam",
-        "sc_qam": {"good": [41.1, 47.0], "warning": [37.1, 51.0], "critical": [35.0, 53.0]},
-        "ofdma":  {"good": [44.1, 47.0], "warning": [40.1, 48.0], "critical": [38.0, 50.0]},
-    },
-    "snr": {
-        "_default": "256QAM",
-        "64QAM":   {"good_min": 27.0, "warning_min": 25.0, "critical_min": 23.0},
-        "256QAM":  {"good_min": 33.0, "warning_min": 31.0, "critical_min": 29.0},
-        "ofdm":    {"good_min": 27.0, "warning_min": 25.5, "critical_min": 24.5},
-        "1024QAM": {"good_min": 39.0, "warning_min": 37.0, "critical_min": 36.0},
-        "4096QAM": {"good_min": 40.0, "warning_min": 38.0, "critical_min": 36.0},
-    },
-    "upstream_modulation": {"critical_max_qam": 4, "warning_max_qam": 16},
-    "errors": {"uncorrectable_pct": {"warning": 1.0, "critical": 3.0, "min_codewords": 1000}},
+    key: copy.deepcopy(value)
+    for key, value in cast(dict[str, Any], _VFKD_PROFILE["thresholds"]).items()
+    if key != "_meta"
 }
 
 
@@ -68,11 +60,12 @@ def set_thresholds(
     *,
     profile_id: str | None = None,
     profile_version: str | None = None,
+    profile_name: str | None = None,
 ) -> None:
     """Set thresholds from a loaded threshold profile."""
     global _thresholds, _threshold_profile
     _thresholds = data
-    _threshold_profile = {"id": profile_id, "version": profile_version}
+    _threshold_profile = {"id": profile_id, "version": profile_version, "name": profile_name}
     log.info("Thresholds updated (%d sections)", len(data))
 
 
@@ -81,24 +74,37 @@ def get_analysis_metadata(app_version: str | None = None) -> dict[str, object]:
     return {
         "analyzer_schema": ANALYZER_SCHEMA_VERSION,
         "app_version": app_version,
-        "threshold_profile": dict(_threshold_profile),
+        "threshold_profile": _profile_identity(),
+    }
+
+
+def _profile_identity() -> dict[str, Any]:
+    return {"id": _threshold_profile.get("id"), "version": _threshold_profile.get("version")}
+
+
+def active_threshold_profile() -> dict[str, Any]:
+    """Describe the profile whose values the analyzer currently applies."""
+    if _thresholds:
+        profile = dict(_threshold_profile)
+        meta = _thresholds.get("_meta")
+    else:
+        profile = {key: _VFKD_PROFILE[key] for key in ("id", "version", "name")}
+        meta = cast(dict[str, Any], _VFKD_PROFILE["thresholds"])["_meta"]
+    name = profile.get("name") or profile.get("id")
+    version = profile.get("version")
+    # Only shipped profiles may use a short label; a community profile that
+    # copied built-in metadata must still be named as itself.
+    builtin = next((p for p in BUILTIN_THRESHOLD_PROFILES if p["id"] == profile.get("id")), {})
+    return {
+        "label": f"{name} {version}" if name and version else name,
+        "short_name": builtin.get("short_name") or name,
+        "meta": copy.deepcopy(meta) if isinstance(meta, dict) else {},
     }
 
 
 def _t():
     """Return active thresholds with fallback."""
     return _thresholds if _thresholds else _FALLBACK_THRESHOLDS
-
-
-_MODULATION_ALIASES = {
-    "OFDM": "4096QAM",
-    "OFDMA": "4096QAM",
-}
-
-
-def _resolve_modulation(modulation, section):
-    """Resolve modulation string to a key in thresholds config."""
-    return _modulation_threshold_key(modulation, section)
 
 
 def resolve_ds_power_thresholds(
@@ -112,19 +118,9 @@ def resolve_ds_power_thresholds(
     if channel_family == "ofdm" and "ofdm" in ds:
         t = ds["ofdm"]
     else:
-        mod = _resolve_modulation(modulation, ds)
+        mod = modulation_threshold_key(modulation, ds)
         t = ds.get(mod, {})
-    good = t.get("good", [-4.0, 13.0])
-    warn = t.get("warning", good)
-    crit = t.get("critical", [-8.0, 20.0])
-    return {
-        "good_min": good[0],
-        "good_max": good[1],
-        "warn_min": warn[0],
-        "warn_max": warn[1],
-        "crit_min": crit[0],
-        "crit_max": crit[1],
-    }
+    return power_limits(t, "ds")
 
 
 def _get_ds_power_thresholds(modulation=None, *, channel_family: str | None = None):
@@ -134,26 +130,32 @@ def _get_ds_power_thresholds(modulation=None, *, channel_family: str | None = No
     )
 
 
-def _get_us_power_thresholds(channel_type=None):
-    """Get US power thresholds by channel type (sc_qam or ofdma)."""
-    us = _t().get("upstream_power", {})
+def resolve_us_power_thresholds(channel_type=None, *, thresholds: Mapping[str, Any]):
+    """Resolve upstream power thresholds from an explicit plain-data mapping.
+
+    ``rate_low`` is False for OFDMA: the operator specification gives no OFDM
+    level range and DOCSIS 3.1 only defines what a modem can transmit, so low
+    OFDMA power is not rated and the profile minimums only scale displays.
+    Levels below ``plausible_min`` are still rated as a warning.
+    """
+    us = thresholds.get("upstream_power", {})
     default_key = us.get("_default", "sc_qam")
-    if channel_type and channel_type.upper() in ("OFDMA",):
+    if channel_type and channel_type.upper() == "OFDMA":
         key = "ofdma"
     else:
         key = "sc_qam"
     t = us.get(key, us.get(default_key, {}))
-    good = t.get("good", [41.0, 47.0])
-    warn = t.get("warning", good)
-    crit = t.get("critical", [35.0, 53.0])
+    rate_low = key != "ofdma"
     return {
-        "good_min": good[0],
-        "good_max": good[1],
-        "warn_min": warn[0],
-        "warn_max": warn[1],
-        "crit_min": crit[0],
-        "crit_max": crit[1],
+        **power_limits(t, "us"),
+        "rate_low": rate_low,
+        "plausible_min": None if rate_low else OFDMA_MIN_PLAUSIBLE_POWER_DBMV,
     }
+
+
+def _get_us_power_thresholds(channel_type=None):
+    """Get US power thresholds by channel type (sc_qam or ofdma)."""
+    return resolve_us_power_thresholds(channel_type, thresholds=_t())
 
 
 def resolve_snr_thresholds(
@@ -169,13 +171,9 @@ def resolve_snr_thresholds(
     if channel_family == "ofdm" and "ofdm" in snr:
         t = snr["ofdm"]
     else:
-        mod = _resolve_modulation(modulation, snr)
+        mod = modulation_threshold_key(modulation, snr)
         t = snr.get(mod, {})
-    return {
-        "good_min": t.get("good_min", 33.0),
-        "warn_min": t.get("warning_min", t.get("good_min", 33.0)),
-        "crit_min": t.get("critical_min", 29.0),
-    }
+    return snr_limits(t)
 
 
 def _get_snr_thresholds(modulation=None, *, channel_family: str | None = None):
@@ -205,7 +203,7 @@ def _assess_ds_modulation(modulation: str, docsis_ver: str) -> str:
     mod = (modulation or "").upper().replace("-", "").strip()
     if mod == "OFDM":
         return "good"
-    qam_order = _parse_qam_order(mod)
+    qam_order = parse_qam_order(mod)
     if qam_order is None:
         return "good"
 
@@ -225,19 +223,9 @@ def _assess_ds_modulation(modulation: str, docsis_ver: str) -> str:
     return "critical"
 
 
-def _assess_us_modulation(ch, docsis_ver: str) -> str:
-    """Return upstream modulation health, including OFDMA profile QAM."""
-    modulation = ch.get("modulation") or ch.get("type") or ""
-    profile_modulation = ch.get("profile_modulation") or ch.get("profileModulation")
-    family = _classify_us_family({
-        "type": ch.get("type", ""),
-        "multiplex": ch.get("multiplex", ""),
-        "modulation": modulation,
-        "profile_modulation": profile_modulation,
-        "docsis_version": docsis_ver,
-    })
-    assessment_modulation = profile_modulation if family == "ofdma" and profile_modulation else modulation
-    qam_order = _parse_qam_order(assessment_modulation)
+def _assess_us_modulation(modulation, family: str, docsis_ver: str) -> str:
+    """Return upstream modulation health; OFDMA channels pass their profile QAM."""
+    qam_order = parse_qam_order(modulation)
     if qam_order is None:
         return "good"
 
@@ -258,34 +246,24 @@ def _assess_us_modulation(ch, docsis_ver: str) -> str:
     return "good"
 
 
-_QAM_ORDERS = (4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
-
-
-def modulation_target(direction: str, channel: dict) -> str | None:
+def modulation_target(direction: str, family: str, docsis_ver: str) -> str | None:
     """Return the lowest modulation the channel scoring rates good, e.g. "1024QAM".
 
     Probes the same assessment the analyzer uses, so the shown target can never
     drift from the rating. Returns None when the channel's modulation is not rated.
     """
-    family = channel.get("channel_family") or ""
-    docsis_ver = channel.get("docsis_version") or "3.0"
-
     def rated_good(order: int) -> bool:
         qam = f"{order}QAM"
         if direction == "ds":
             return _assess_ds_modulation(qam, "3.0" if family == "sc_qam" else docsis_ver) == "good"
-        if family == "ofdma":
-            probe = {"modulation": "OFDMA", "type": "OFDMA", "profile_modulation": qam}
-        else:
-            probe = {"modulation": qam, "type": ""}
-        return _assess_us_modulation(probe, docsis_ver) == "good"
+        return _assess_us_modulation(qam, family, docsis_ver) == "good"
 
-    good = [order for order in _QAM_ORDERS if rated_good(order)]
-    if not good or len(good) == len(_QAM_ORDERS):
+    good = [order for order in _BITS_PER_SYMBOL if rated_good(order)]
+    if not good or len(good) == len(_BITS_PER_SYMBOL):
         return None
     lowest = good[0]
     # The target is only meaningful when every higher order is good as well.
-    if any(order > lowest and order not in good for order in _QAM_ORDERS):
+    if any(order > lowest and order not in good for order in _BITS_PER_SYMBOL):
         return None
     return f"{lowest}QAM"
 
@@ -311,17 +289,32 @@ def _uncorr_issue(issue: str) -> bool:
     return "uncorr" in issue
 
 
-def _recalculate_summary_health(summary) -> None:
-    """Recalculate aggregate health from summary health_issues."""
-    issues = summary["health_issues"]
+def _summary_health(issues) -> str:
+    """Return aggregate health from summary health_issues."""
     if not issues:
-        summary["health"] = "good"
-    elif any("critical" in i for i in issues):
-        summary["health"] = "critical"
-    elif any("marginal" in i for i in issues):
-        summary["health"] = "marginal"
-    else:
-        summary["health"] = "tolerated"
+        return "good"
+    if any("critical" in i for i in issues):
+        return "critical"
+    if any("marginal" in i for i in issues):
+        return "marginal"
+    return "tolerated"
+
+
+def _uncorr_pct_issue(uncorr_pct, et) -> str | None:
+    """Return the summary issue for an uncorrectable-error percentage."""
+    if uncorr_pct is None:
+        return None
+    if uncorr_pct >= et["critical"]:
+        return "uncorr_errors_critical"
+    if uncorr_pct >= et["warning"]:
+        return "uncorr_errors_high"
+    return None
+
+
+def _has_comparable_baseline_schema(schema) -> bool:
+    if isinstance(schema, float) and schema.is_integer():
+        schema = int(schema)
+    return isinstance(schema, int) and not isinstance(schema, bool) and schema >= _ERROR_BASELINE_SCHEMA
 
 
 def _recent_spike_active(last_spike_ts: str | None) -> bool:
@@ -329,20 +322,11 @@ def _recent_spike_active(last_spike_ts: str | None) -> bool:
     if not last_spike_ts:
         return False
     try:
-        now = _parse_utc(utc_now())
-        spike_dt = _parse_utc(last_spike_ts)
+        now = datetime.now(timezone.utc)
+        spike_dt = parse_utc(last_spike_ts)
     except Exception:
         return False
     return (now - spike_dt).total_seconds() / 3600 < _get_spike_expiry_hours()
-
-
-def _coerce_counter(value) -> int | None:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def apply_cumulative_error_baseline(
@@ -356,7 +340,7 @@ def apply_cumulative_error_baseline(
     Modems often expose correctable/uncorrectable counters as totals since the
     last modem reboot. The analyzer keeps all available raw totals in the
     summary and channel data, but health should not treat pre-existing counters
-    as active trouble forever. Once a schema-3 predecessor exists, score the
+    as active trouble forever. Once a predecessor of schema 3 or later exists, score the
     ratio from cumulative growth on channels that expose both counter types.
     Raw all-channel uncorrectable growth is tracked separately for evidence.
     Cohort changes and counter decreases establish a fresh baseline.
@@ -373,7 +357,9 @@ def apply_cumulative_error_baseline(
     current_counters = aggregate_error_counters(analysis.get("ds_channels", []))
     previous_counters = aggregate_error_counters(previous_analysis.get("ds_channels", []))
     previous_baseline = previous_summary.get("error_baseline")
-    if not isinstance(previous_baseline, dict):
+    # Older releases stored totals with other counter rules; a baseline built from them is not reused.
+    stale_total = previous_summary.get("ds_uncorrectable_errors") != previous_counters.raw_uncorrectable
+    if not isinstance(previous_baseline, dict) or stale_total:
         previous_baseline = None
 
     previous_meta = previous_analysis.get("analysis_meta")
@@ -387,7 +373,7 @@ def apply_cumulative_error_baseline(
         current_counters,
         previous_counters,
         previous_baseline=previous_baseline,
-        force_fresh_baseline=previous_schema != ANALYZER_SCHEMA_VERSION or not has_comparable_provenance,
+        force_fresh_baseline=not _has_comparable_baseline_schema(previous_schema) or not has_comparable_provenance,
     )
 
     et = _get_uncorr_thresholds()
@@ -396,12 +382,7 @@ def apply_cumulative_error_baseline(
         growth.comparable_uncorrectable_delta,
         min_codewords=et["min_codewords"],
     )
-    uncorr_issue = None
-    if uncorr_pct is not None:
-        if uncorr_pct >= et["critical"]:
-            uncorr_issue = "uncorr_errors_critical"
-        elif uncorr_pct >= et["warning"]:
-            uncorr_issue = "uncorr_errors_high"
+    uncorr_issue = _uncorr_pct_issue(uncorr_pct, et)
 
     summary["ds_uncorr_pct"] = uncorr_pct
     summary["health_issues"] = [i for i in summary["health_issues"] if not _uncorr_issue(i)]
@@ -432,7 +413,7 @@ def apply_cumulative_error_baseline(
         "ds_correctable_delta": growth.comparable_correctable_delta,
         "ds_uncorrectable_delta": growth.comparable_uncorrectable_delta,
     }
-    _recalculate_summary_health(summary)
+    summary["health"] = _summary_health(summary["health_issues"])
 
 
 def apply_spike_suppression(analysis: AnalysisResult, last_spike_ts: str | None) -> None:
@@ -451,8 +432,12 @@ def apply_spike_suppression(analysis: AnalysisResult, last_spike_ts: str | None)
         return
 
     expiry_hours = _get_spike_expiry_hours()
-    now = _parse_utc(utc_now())
-    spike_dt = _parse_utc(last_spike_ts)
+    now = datetime.now(timezone.utc)
+    try:
+        spike_dt = parse_utc(last_spike_ts)
+    except ValueError:
+        log.warning("Ignoring spike suppression for unparseable spike timestamp")
+        return
     hours_since = (now - spike_dt).total_seconds() / 3600
 
     if hours_since < expiry_hours:
@@ -462,7 +447,7 @@ def apply_spike_suppression(analysis: AnalysisResult, last_spike_ts: str | None)
     baseline = summary.get("error_baseline")
     baseline_uncorr_recent_delta = None
     if isinstance(baseline, dict):
-        baseline_uncorr_recent_delta = _coerce_counter(baseline.get("ds_uncorrectable_recent_delta"))
+        baseline_uncorr_recent_delta = to_counter(baseline.get("ds_uncorrectable_recent_delta"))
     if baseline_uncorr_recent_delta and any(_uncorr_issue(i) for i in summary.get("health_issues", [])):
         return  # Preserve new DOCSight-observed growth after the old spike window.
 
@@ -476,7 +461,7 @@ def apply_spike_suppression(analysis: AnalysisResult, last_spike_ts: str | None)
         "expiry_hours": expiry_hours,
     }
 
-    _recalculate_summary_health(summary)
+    summary["health"] = _summary_health(summary["health_issues"])
 
 
 # DOCSIS SC-QAM default symbol rates (kSym/s) used when modems omit the
@@ -510,7 +495,7 @@ def _channel_bitrate_mbps(
     Returns None if modulation is unparseable (for example OFDM/OFDMA) or no
     symbol rate/default symbol rate is available.
     """
-    qam_order = _parse_qam_order(modulation_str)
+    qam_order = parse_qam_order(modulation_str)
     if qam_order is None or qam_order not in _BITS_PER_SYMBOL:
         return None
     rate = symbol_rate_ksym if symbol_rate_ksym is not None else default_symbol_rate
@@ -529,7 +514,7 @@ def _capacity_coverage(channels):
     return {
         "calculated": calculated,
         "total": total,
-        "unsupported": max(0, total - calculated),
+        "unsupported": total - calculated,
     }
 
 
@@ -546,22 +531,15 @@ def threshold_snapshot() -> dict[str, Any]:
     """Return an independent plain-data capture of active thresholds and provenance."""
     return {
         "thresholds": copy.deepcopy(_t()),
-        "profile": copy.deepcopy(_threshold_profile),
+        "profile": _profile_identity(),
     }
-
-
-def _parse_float(val, default=None):
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
 
 
 def _parse_channel_id(val):
     """Parse channel ID to int, handling float strings like '1.0'."""
     try:
         return int(float(val))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -576,17 +554,10 @@ def _channel_health(issues):
     return "tolerated"
 
 
-def _health_detail(issues):
-    """Build a machine-readable detail string from issue list."""
-    if not issues:
-        return ""
-    return " + ".join(issues)
-
-
-def _metric_healths(issues):
+def _metric_healths(issues, metrics=("power", "snr", "modulation")):
     """Extract per-metric health levels from issue list."""
     result = {}
-    for metric in ("power", "snr", "modulation"):
+    for metric in metrics:
         if any(i.startswith(metric + " critical") for i in issues):
             result[metric + "_health"] = "critical"
         elif any(i.startswith(metric + " warning") for i in issues):
@@ -596,15 +567,12 @@ def _metric_healths(issues):
     return result
 
 
-_HEALTH_RANK = {"missing": -1, "good": 0, "tolerated": 1, "warning": 2, "critical": 3}
-
-
 def _worst_health(values):
     """Return the worst health value, ignoring missing/unavailable metrics."""
     ranked = [value for value in values if value and value != "missing"]
     if not ranked:
         return "missing"
-    return max(ranked, key=lambda value: _HEALTH_RANK.get(value, 0))
+    return max(ranked, key=lambda value: CHANNEL_HEALTH_RANK.get(value, 0))
 
 
 def _stats(values):
@@ -627,7 +595,7 @@ def _channel_modulation_value(channel, *, prefer_profile=False):
 
 
 def _modulation_sort_key(value):
-    return _parse_qam_order(value) or 0, value
+    return parse_qam_order(value) or 0, value
 
 
 def _distinct_modulation_healths(channels, *, prefer_profile=False):
@@ -703,17 +671,7 @@ def _family_health_driver(family, channels, *, direction, cause, family_health, 
     matching_family_health = [candidate for candidate in candidates if candidate["health"] == family_health]
     if matching_family_health:
         return matching_family_health[0]
-    return max(candidates, key=lambda candidate: _HEALTH_RANK.get(candidate["health"], 0))
-
-
-def _classify_ds_family(channel):
-    """Classify downstream channels into SC-QAM, OFDM, or unknown families."""
-    return _shared_classify_channel_family("ds", channel)
-
-
-def _classify_us_family(channel):
-    """Classify upstream channels into SC-QAM, OFDMA, or unknown families."""
-    return _shared_classify_channel_family("us", channel)
+    return max(candidates, key=lambda candidate: CHANNEL_HEALTH_RANK.get(candidate["health"], 0))
 
 
 def _family_summary(family, channels, *, direction):
@@ -776,8 +734,7 @@ def _family_summary(family, channels, *, direction):
             "health": modulation_health,
         },
     }
-    if direction == "downstream":
-        assert quality is not None
+    if direction == "downstream" and quality is not None:
         result[quality_key] = {**quality, "health": quality_health}
     return result
 
@@ -786,12 +743,12 @@ def _build_signal_family_summary(ds_channels, us_channels):
     """Build family-level signal summaries for Home without changing legacy globals."""
     ds_groups = {"sc_qam": [], "ofdm": [], "unknown": []}
     for channel in ds_channels:
-        family = channel.get("channel_family") or _classify_ds_family(channel)
+        family = stored_or_classified_family("ds", channel)
         ds_groups.setdefault(family, []).append(channel)
 
     us_groups = {"sc_qam": [], "ofdma": [], "unknown": []}
     for channel in us_channels:
-        family = channel.get("channel_family") or _classify_us_family(channel)
+        family = stored_or_classified_family("us", channel)
         us_groups.setdefault(family, []).append(channel)
 
     downstream = {
@@ -816,102 +773,190 @@ def _build_signal_family_summary(ds_channels, us_channels):
     }
 
 
-def _assess_ds_channel(
-    ch,
-    docsis_ver,
-    *,
-    modulation_docsis_ver: str | None = None,
-    channel_family: str | None = None,
-):
-    """Assess a single downstream channel. Returns (health, health_detail)."""
+def _signal_family_fields(ds_channels, us_channels):
+    """Summary fields built from the per-family channel statistics."""
+    signal_families = _build_signal_family_summary(ds_channels, us_channels)
+    ds_family_summaries = signal_families["downstream"]["families"]
+    us_family_summaries = signal_families["upstream"]["families"]
+    return {
+        "signal_families": signal_families,
+        "ds_scqam_power_avg": ds_family_summaries.get("sc_qam", {}).get("power", {}).get("avg"),
+        "ds_scqam_snr_avg": ds_family_summaries.get("sc_qam", {}).get("snr", {}).get("avg"),
+        "ds_ofdm_power_avg": ds_family_summaries.get("ofdm", {}).get("power", {}).get("avg"),
+        "ds_ofdm_mer_avg": ds_family_summaries.get("ofdm", {}).get("mer", {}).get("avg"),
+        "us_scqam_power_avg": us_family_summaries.get("sc_qam", {}).get("power", {}).get("avg"),
+        "us_ofdma_power_avg": us_family_summaries.get("ofdma", {}).get("power", {}).get("avg"),
+    }
+
+
+def _assess_ds_channel(power, snr, modulation, family):
+    """Assess one downstream channel. Returns (issues, modulation_health)."""
     issues = []
-    raw_power = ch.get("powerLevel")
-    modulation = (ch.get("modulation") or ch.get("type") or "").upper().replace("-", "")
+    if power is not None:
+        pt = _get_ds_power_thresholds(modulation, channel_family=family)
+        if power < pt["crit_min"] or power > pt["crit_max"]:
+            issues.append("power critical")
+        elif power < pt["warn_min"] or power > pt["warn_max"]:
+            issues.append("power warning")
+        elif power < pt["good_min"] or power > pt["good_max"]:
+            issues.append("power tolerated")
 
-    if raw_power is not None:
-        power = _parse_float(raw_power)
-        if power is not None:
-            pt = _get_ds_power_thresholds(modulation, channel_family=channel_family)
-            if power < pt["crit_min"] or power > pt["crit_max"]:
-                issues.append("power critical")
-            elif power < pt["warn_min"] or power > pt["warn_max"]:
-                issues.append("power warning")
-            elif power < pt["good_min"] or power > pt["good_max"]:
-                issues.append("power tolerated")
-
-    snr_val = None
-    raw_mse = ch.get("mse")
-    raw_mer = ch.get("mer")
-    if docsis_ver == "3.0" and raw_mse is not None:
-        parsed_mse = _parse_float(raw_mse)
-        snr_val = abs(parsed_mse) if parsed_mse is not None else None
-    elif docsis_ver == "3.1" and raw_mer is not None:
-        snr_val = _parse_float(raw_mer)
-
-    if snr_val is not None:
-        st = _get_snr_thresholds(modulation, channel_family=channel_family)
-        if snr_val < st["crit_min"]:
+    if snr is not None:
+        st = _get_snr_thresholds(modulation, channel_family=family)
+        if snr < st["crit_min"]:
             issues.append("snr critical")
-        elif snr_val < st["warn_min"]:
+        elif snr < st["warn_min"]:
             issues.append("snr warning")
-        elif snr_val < st["good_min"]:
+        elif snr < st["good_min"]:
             issues.append("snr tolerated")
 
-    mod_issue = _modulation_issue(_assess_ds_modulation(modulation, modulation_docsis_ver or docsis_ver))
+    modulation_health = _assess_ds_modulation(modulation, "3.0" if family == "sc_qam" else "3.1")
+    mod_issue = _modulation_issue(modulation_health)
     if mod_issue:
         issues.append(mod_issue)
-
-    return _channel_health(issues), _health_detail(issues)
+    return issues, modulation_health
 
 
 def _keep_power_display_offset(raw_channel, channel):
     """Carry a driver's correction of the modem's displayed power to the UI."""
-    offset = _parse_float(raw_channel.get("powerDisplayOffset"))
+    offset = to_float(raw_channel.get("powerDisplayOffset"))
     if offset:
         channel["modem_power_offset_db"] = offset
 
 
-def _assess_us_channel(ch, docsis_ver="3.0"):
-    """Assess a single upstream channel. Returns (health, health_detail)."""
-    issues = []
-    raw_power = ch.get("powerLevel")
+def _assess_us_channel(power, modulation, family, docsis_ver):
+    """Assess one upstream channel. Returns (issues, modulation_health).
 
-    modulation = ch.get("modulation") or ch.get("type") or ""
+    ``modulation`` is the profile QAM for OFDMA channels that report one.
+    """
+    issues = []
+    if power is not None:
+        pt = _get_us_power_thresholds(family)
+        # Low transmit power is rated at most as a warning. It usually means
+        # low attenuation in the home wiring, does not degrade the modem's
+        # own link, and the operator specification defines no lower limit.
+        # Rating the channel, not only the summary, keeps the channel badge,
+        # line status and overall health consistent. The profile's critical
+        # minimum still scales displays and explains older snapshots.
+        # Low OFDMA power is not rated at all (see resolve_us_power_thresholds);
+        # the OFDMA profile modulation carries the line quality there, and
+        # sudden drops are reported as power_change events.
+        rate_low = pt["rate_low"]
+        plausible_min = pt["plausible_min"]
+        if power > pt["crit_max"]:
+            issues.append("power critical high")
+        elif plausible_min is not None and power < plausible_min:
+            issues.append("power warning low")
+        elif rate_low and power < pt["warn_min"]:
+            issues.append("power warning low")
+        elif power > pt["warn_max"]:
+            issues.append("power warning high")
+        elif rate_low and power < pt["good_min"]:
+            issues.append("power tolerated low")
+        elif power > pt["good_max"]:
+            issues.append("power tolerated high")
+    modulation_health = _assess_us_modulation(modulation, family, docsis_ver)
+    mod_issue = _modulation_issue(modulation_health)
+    if mod_issue:
+        issues.append(mod_issue)
+    return issues, modulation_health
+
+
+def _read_channel(direction, ch, docsis_ver):
+    """Return a raw channel's (modulation, profile_modulation, channel family)."""
+    modulation = ch.get("modulation") or ch.get("type", "")
     profile_modulation = ch.get("profile_modulation") or ch.get("profileModulation")
-    channel_family = _classify_us_family({
+    if direction == "ds" and docsis_ver == "3.0":
+        return modulation, profile_modulation, "sc_qam"
+    family = classify_channel_family(direction, {
         "type": ch.get("type", ""),
         "multiplex": ch.get("multiplex", ""),
         "modulation": modulation,
         "profile_modulation": profile_modulation,
         "docsis_version": docsis_ver,
     })
-    if channel_family == "ofdma":
-        channel_type = "OFDMA"
+    return modulation, profile_modulation, family
+
+
+def _channel_entry(ch, measured, *, docsis_ver, family, assessment, profile_modulation, default_symbol_rate):
+    """Build one analyzed channel from its raw row, parsed values and assessment."""
+    issues, modulation_health = assessment
+    channel = {
+        "channel_id": _parse_channel_id(ch.get("channelID", 0)),
+        "frequency": ch.get("frequency", ""),
+        **measured,
+        "docsis_version": docsis_ver,
+        "channel_family": family,
+        "health": _channel_health(issues),
+        "health_detail": " + ".join(issues),
+        "theoretical_bitrate": (
+            _channel_bitrate_mbps(measured["modulation"], ch.get("symbolRate"), default_symbol_rate)
+            if family == "sc_qam"
+            else None
+        ),
+        **_metric_healths(issues, ("power", "snr")),
+        "modulation_health": modulation_health,
+    }
+    if profile_modulation:
+        channel["profile_modulation"] = profile_modulation
+    return channel
+
+
+def _build_ds_channel(ch, docsis_ver):
+    modulation, profile_modulation, family = _read_channel("ds", ch, docsis_ver)
+    power = to_float(ch.get("powerLevel"))
+    if docsis_ver == "3.0":
+        mse = to_float(ch.get("mse"))
+        snr = abs(mse) if mse is not None else None
     else:
-        channel_type = (ch.get("type") or ch.get("multiplex") or modulation).upper().replace("-", "").strip()
+        snr = to_float(ch.get("mer"))
+    measured = {
+        "power": power,
+        "modulation": modulation,
+        "snr": snr,
+        "correctable_errors": to_counter(ch.get("corrErrors")),
+        "uncorrectable_errors": to_counter(ch.get("nonCorrErrors")),
+    }
+    return _channel_entry(
+        ch,
+        measured,
+        docsis_ver=docsis_ver,
+        family=family,
+        assessment=_assess_ds_channel(power, snr, modulation, family),
+        profile_modulation=profile_modulation,
+        default_symbol_rate=_DEFAULT_DS_SC_QAM_SYMBOL_RATE,
+    )
 
-    if raw_power is not None:
-        power = _parse_float(raw_power)
-        if power is not None:
-            pt = _get_us_power_thresholds(channel_type)
-            if power < pt["crit_min"]:
-                issues.append("power critical low")
-            elif power > pt["crit_max"]:
-                issues.append("power critical high")
-            elif power < pt["warn_min"]:
-                issues.append("power warning low")
-            elif power > pt["warn_max"]:
-                issues.append("power warning high")
-            elif power < pt["good_min"]:
-                issues.append("power tolerated low")
-            elif power > pt["good_max"]:
-                issues.append("power tolerated high")
-    mod_health = _assess_us_modulation(ch, docsis_ver)
-    mod_issue = _modulation_issue(mod_health)
-    if mod_issue:
-        issues.append(mod_issue)
 
-    return _channel_health(issues), _health_detail(issues)
+def _build_us_channel(ch, docsis_ver):
+    modulation, profile_modulation, family = _read_channel("us", ch, docsis_ver)
+    power = to_float(ch.get("powerLevel"))
+    assessed_modulation = profile_modulation if family == "ofdma" and profile_modulation else modulation
+    channel = _channel_entry(
+        ch,
+        {"power": power, "modulation": modulation, "multiplex": ch.get("multiplex", "")},
+        docsis_ver=docsis_ver,
+        # DOCSIS 3.0 upstream channels are stored as SC-QAM with only the snake_case profile key;
+        # their rating still uses the classified family and either profile key.
+        family=family if docsis_ver == "3.1" else "sc_qam",
+        assessment=_assess_us_channel(power, assessed_modulation, family, docsis_ver),
+        profile_modulation=profile_modulation if docsis_ver == "3.1" else ch.get("profile_modulation"),
+        default_symbol_rate=_DEFAULT_US_SC_QAM_SYMBOL_RATE,
+    )
+    _keep_power_display_offset(ch, channel)
+    return channel
+
+
+def _aggregate_issue(channels, metric, critical, marginal, tolerated):
+    """Return the summary issue for the worst channel health of one metric, or None."""
+    healths = {c.get(f"{metric}_health") for c in channels}
+    if "critical" in healths:
+        return critical
+    if "warning" in healths:
+        return marginal
+    if "tolerated" in healths:
+        return tolerated
+    return None
 
 
 def analyze(data: DocsisData) -> AnalysisResult:
@@ -926,186 +971,28 @@ def analyze(data: DocsisData) -> AnalysisResult:
     # These drivers return {"docsis": "3.1", "downstream": [...], "upstream": [...]}
     # Convert to FritzBox-compatible format for unified processing
     if "downstream" in data and "upstream" in data:
-        docsis_version = data.get("docsis", "3.1")
-        ds_key = "docsis31" if docsis_version == "3.1" else "docsis30"
-        us_key = "docsis31" if docsis_version == "3.1" else "docsis30"
-        
-        data = {
-            "channelDs": {ds_key: data["downstream"]},
-            "channelUs": {us_key: data["upstream"]},
-        }
-    
+        key = "docsis31" if data.get("docsis", "3.1") == "3.1" else "docsis30"
+        data = {"channelDs": {key: data["downstream"]}, "channelUs": {key: data["upstream"]}}
+
     ds = data.get("channelDs", {})
-    ds31 = ds.get("docsis31", [])
-    ds30 = ds.get("docsis30", [])
-
     us = data.get("channelUs", {})
-    us31 = us.get("docsis31", [])
-    us30 = us.get("docsis30", [])
-
-    # --- Parse downstream channels ---
-    ds_channels = []
-    for ch in ds30:
-        power = _parse_float(ch.get("powerLevel"))
-        raw_mse = ch.get("mse")
-        parsed_mse = _parse_float(raw_mse) if raw_mse is not None else None
-        snr = abs(parsed_mse) if parsed_mse is not None else None
-        health, health_detail = _assess_ds_channel(ch, "3.0")
-        metric_h = _metric_healths(health_detail.split(" + ") if health_detail else [])
-        ds_modulation = ch.get("modulation") or ch.get("type", "")
-        metric_h["modulation_health"] = _assess_ds_modulation(ds_modulation, "3.0")
-        profile_modulation = ch.get("profile_modulation") or ch.get("profileModulation")
-        bitrate = _channel_bitrate_mbps(
-            ds_modulation,
-            ch.get("symbolRate"),
-            _DEFAULT_DS_SC_QAM_SYMBOL_RATE,
-        )
-        channel = {
-            "channel_id": _parse_channel_id(ch.get("channelID", 0)),
-            "frequency": ch.get("frequency", ""),
-            "power": power,
-            "modulation": ds_modulation,
-            "snr": snr,
-            "correctable_errors": ch.get("corrErrors"),
-            "uncorrectable_errors": ch.get("nonCorrErrors"),
-            "docsis_version": "3.0",
-            "channel_family": "sc_qam",
-            "health": health,
-            "health_detail": health_detail,
-            "theoretical_bitrate": bitrate,
-            **metric_h,
-        }
-        if profile_modulation:
-            channel["profile_modulation"] = profile_modulation
-        ds_channels.append(channel)
-    for ch in ds31:
-        raw_power = ch.get("powerLevel")
-        power = _parse_float(raw_power) if raw_power is not None else None
-        raw_mer = ch.get("mer")
-        snr = _parse_float(raw_mer) if raw_mer is not None else None
-        ds_modulation = ch.get("modulation") or ch.get("type", "")
-        profile_modulation = ch.get("profile_modulation") or ch.get("profileModulation")
-        channel_family = _classify_ds_family({
-            "type": ch.get("type", ""),
-            "modulation": ds_modulation,
-            "profile_modulation": profile_modulation,
-            "docsis_version": "3.1",
-        })
-        modulation_docsis_ver = "3.0" if channel_family == "sc_qam" else "3.1"
-        health, health_detail = _assess_ds_channel(
-            ch,
-            "3.1",
-            modulation_docsis_ver=modulation_docsis_ver,
-            channel_family=channel_family,
-        )
-        metric_h = _metric_healths(health_detail.split(" + ") if health_detail else [])
-        metric_h["modulation_health"] = _assess_ds_modulation(ds_modulation, modulation_docsis_ver)
-        bitrate = (
-            _channel_bitrate_mbps(
-                ds_modulation,
-                ch.get("symbolRate"),
-                _DEFAULT_DS_SC_QAM_SYMBOL_RATE,
-            )
-            if channel_family == "sc_qam"
-            else None
-        )
-        channel = {
-            "channel_id": _parse_channel_id(ch.get("channelID", 0)),
-            "frequency": ch.get("frequency", ""),
-            "power": power,
-            "modulation": ds_modulation,
-            "snr": snr,
-            "correctable_errors": ch.get("corrErrors"),
-            "uncorrectable_errors": ch.get("nonCorrErrors"),
-            "docsis_version": "3.1",
-            "channel_family": channel_family,
-            "health": health,
-            "health_detail": health_detail,
-            "theoretical_bitrate": bitrate,
-            **metric_h,
-        }
-        if profile_modulation:
-            channel["profile_modulation"] = profile_modulation
-        ds_channels.append(channel)
-
-    ds_channels.sort(key=lambda c: c["channel_id"])
-
-    # --- Parse upstream channels ---
-    us_channels = []
-    for ch in us30:
-        health, health_detail = _assess_us_channel(ch, "3.0")
-        metric_h = _metric_healths(health_detail.split(" + ") if health_detail else [])
-        metric_h["modulation_health"] = _assess_us_modulation(ch, "3.0")
-        mod = ch.get("modulation") or ch.get("type", "")
-        bitrate = _channel_bitrate_mbps(
-            mod,
-            ch.get("symbolRate"),
-            _DEFAULT_US_SC_QAM_SYMBOL_RATE,
-        )
-        channel = {
-            "channel_id": _parse_channel_id(ch.get("channelID", 0)),
-            "frequency": ch.get("frequency", ""),
-            "power": _parse_float(ch.get("powerLevel")),
-            "modulation": mod,
-            "multiplex": ch.get("multiplex", ""),
-            "docsis_version": "3.0",
-            "channel_family": "sc_qam",
-            "health": health,
-            "health_detail": health_detail,
-            "theoretical_bitrate": bitrate,
-            **metric_h,
-        }
-        if ch.get("profile_modulation"):
-            channel["profile_modulation"] = ch["profile_modulation"]
-        _keep_power_display_offset(ch, channel)
-        us_channels.append(channel)
-    for ch in us31:
-        health, health_detail = _assess_us_channel(ch, "3.1")
-        metric_h = _metric_healths(health_detail.split(" + ") if health_detail else [])
-        metric_h["modulation_health"] = _assess_us_modulation(ch, "3.1")
-        mod = ch.get("modulation") or ch.get("type", "")
-        raw_power = ch.get("powerLevel")
-        profile_modulation = ch.get("profile_modulation") or ch.get("profileModulation")
-        channel_family = _classify_us_family({
-            "type": ch.get("type", ""),
-            "multiplex": ch.get("multiplex", ""),
-            "modulation": mod,
-            "profile_modulation": profile_modulation,
-            "docsis_version": "3.1",
-        })
-        bitrate = (
-            _channel_bitrate_mbps(
-                mod,
-                ch.get("symbolRate"),
-                _DEFAULT_US_SC_QAM_SYMBOL_RATE,
-            )
-            if channel_family == "sc_qam"
-            else None
-        )
-        channel = {
-            "channel_id": _parse_channel_id(ch.get("channelID", 0)),
-            "frequency": ch.get("frequency", ""),
-            "power": _parse_float(raw_power) if raw_power is not None else None,
-            "modulation": mod,
-            "multiplex": ch.get("multiplex", ""),
-            "docsis_version": "3.1",
-            "channel_family": channel_family,
-            "health": health,
-            "health_detail": health_detail,
-            "theoretical_bitrate": bitrate,
-            **metric_h,
-        }
-        if profile_modulation:
-            channel["profile_modulation"] = profile_modulation
-        _keep_power_display_offset(ch, channel)
-        us_channels.append(channel)
-
-    us_channels.sort(key=lambda c: c["channel_id"])
+    ds_channels = sorted(
+        [_build_ds_channel(ch, "3.0") for ch in ds.get("docsis30", [])]
+        + [_build_ds_channel(ch, "3.1") for ch in ds.get("docsis31", [])],
+        key=lambda c: c["channel_id"],
+    )
+    us_channels = sorted(
+        [_build_us_channel(ch, "3.0") for ch in us.get("docsis30", [])]
+        + [_build_us_channel(ch, "3.1") for ch in us.get("docsis31", [])],
+        key=lambda c: c["channel_id"],
+    )
 
     # --- Summary metrics ---
-    ds_powers = [c["power"] for c in ds_channels if c["power"] is not None]
-    us_powers = [c["power"] for c in us_channels if c["power"] is not None]
-    ds_snrs = [c["snr"] for c in ds_channels if c["snr"] is not None]
+    stats = {
+        "ds_power": _stats([c["power"] for c in ds_channels]),
+        "us_power": _stats([c["power"] for c in us_channels]),
+        "ds_snr": _stats([c["snr"] for c in ds_channels]),
+    }
 
     error_counters = aggregate_error_counters(ds_channels)
     total_corr = error_counters.raw_correctable
@@ -1120,22 +1007,10 @@ def analyze(data: DocsisData) -> AnalysisResult:
         "upstream": _capacity_coverage(us_channels),
     }
 
-    signal_families = _build_signal_family_summary(ds_channels, us_channels)
-    ds_family_summaries = signal_families["downstream"]["families"]
-    us_family_summaries = signal_families["upstream"]["families"]
-
     summary = {
         "ds_total": len(ds_channels),
         "us_total": len(us_channels),
-        "ds_power_min": round(min(ds_powers), 1) if ds_powers else 0,
-        "ds_power_max": round(max(ds_powers), 1) if ds_powers else 0,
-        "ds_power_avg": round(sum(ds_powers) / len(ds_powers), 1) if ds_powers else 0,
-        "us_power_min": round(min(us_powers), 1) if us_powers else 0,
-        "us_power_max": round(max(us_powers), 1) if us_powers else 0,
-        "us_power_avg": round(sum(us_powers) / len(us_powers), 1) if us_powers else 0,
-        "ds_snr_min": round(min(ds_snrs), 1) if ds_snrs else 0,
-        "ds_snr_max": round(max(ds_snrs), 1) if ds_snrs else 0,
-        "ds_snr_avg": round(sum(ds_snrs) / len(ds_snrs), 1) if ds_snrs else 0,
+        **{f"{name}_{part}": values[part] for name, values in stats.items() for part in ("min", "max", "avg")},
         "ds_correctable_errors": total_corr,
         "ds_uncorrectable_errors": total_uncorr,
         "ds_comparable_correctable_errors": error_counters.comparable_correctable,
@@ -1145,67 +1020,36 @@ def analyze(data: DocsisData) -> AnalysisResult:
         "ds_capacity_mbps": ds_capacity,
         "us_capacity_mbps": us_capacity,
         "capacity_coverage": capacity_coverage,
-        "signal_families": signal_families,
-        "ds_scqam_power_avg": ds_family_summaries.get("sc_qam", {}).get("power", {}).get("avg"),
-        "ds_scqam_snr_avg": ds_family_summaries.get("sc_qam", {}).get("snr", {}).get("avg"),
-        "ds_ofdm_power_avg": ds_family_summaries.get("ofdm", {}).get("power", {}).get("avg"),
-        "ds_ofdm_mer_avg": ds_family_summaries.get("ofdm", {}).get("mer", {}).get("avg"),
-        "us_scqam_power_avg": us_family_summaries.get("sc_qam", {}).get("power", {}).get("avg"),
-        "us_ofdma_power_avg": us_family_summaries.get("ofdma", {}).get("power", {}).get("avg"),
+        **_signal_family_fields(ds_channels, us_channels),
     }
 
     # --- Overall health (aggregate from per-channel assessments) ---
-    issues = []
+    issues = [
+        _aggregate_issue(ds_channels, "power", "ds_power_critical", "ds_power_marginal", "ds_power_tolerated"),
+        _aggregate_issue(
+            ds_channels, "modulation", "ds_modulation_critical", "ds_modulation_marginal", "ds_modulation_tolerated"
+        ),
+    ]
 
-    # DS power: aggregate from individual channel health_detail
-    if any("power critical" in c["health_detail"] for c in ds_channels):
-        issues.append("ds_power_critical")
-    elif any("power warning" in c["health_detail"] for c in ds_channels):
-        issues.append("ds_power_marginal")
-    elif any("power tolerated" in c["health_detail"] for c in ds_channels):
-        issues.append("ds_power_tolerated")
-
-    # DS modulation: aggregate from individual channel health_detail
-    if any("modulation critical" in c["health_detail"] for c in ds_channels):
-        issues.append("ds_modulation_critical")
-    elif any("modulation warning" in c["health_detail"] for c in ds_channels):
-        issues.append("ds_modulation_marginal")
-    elif any("modulation tolerated" in c["health_detail"] for c in ds_channels):
-        issues.append("ds_modulation_tolerated")
-
-    # US power: aggregate from individual channel health_detail (directional)
-    us_crit_low = any("power critical low" in c["health_detail"] for c in us_channels)
+    # US power: aggregate from individual channel health_detail (directional).
+    # Low power caps at marginal (see _assess_us_channel). Snapshots stored
+    # before analyzer schema 4 may still carry us_power_critical_low, which
+    # keeps its texts so their history stays readable.
     us_crit_high = any("power critical high" in c["health_detail"] for c in us_channels)
     us_warn_low = any("power warning low" in c["health_detail"] for c in us_channels)
     us_warn_high = any("power warning high" in c["health_detail"] for c in us_channels)
     us_tol_low = any("power tolerated low" in c["health_detail"] for c in us_channels)
     us_tol_high = any("power tolerated high" in c["health_detail"] for c in us_channels)
-    if us_crit_low:
-        issues.append("us_power_critical_low")
     if us_crit_high:
         issues.append("us_power_critical_high")
-    if us_warn_low and not us_crit_low:
+    if us_warn_low:
         issues.append("us_power_marginal_low")
     if us_warn_high and not us_crit_high:
         issues.append("us_power_marginal_high")
-    if us_tol_low and not us_crit_low and not us_warn_low:
+    if us_tol_low and not us_warn_low:
         issues.append("us_power_tolerated_low")
     if us_tol_high and not us_crit_high and not us_warn_high:
         issues.append("us_power_tolerated_high")
-
-    # US modulation: aggregate from individual channel health_detail
-    if any("modulation critical" in c["health_detail"] for c in us_channels):
-        issues.append("us_modulation_critical")
-    elif any("modulation warning" in c["health_detail"] for c in us_channels):
-        issues.append("us_modulation_marginal")
-
-    # SNR: aggregate from individual channel health_detail
-    if any("snr critical" in c["health_detail"] for c in ds_channels):
-        issues.append("snr_critical")
-    elif any("snr warning" in c["health_detail"] for c in ds_channels):
-        issues.append("snr_marginal")
-    elif any("snr tolerated" in c["health_detail"] for c in ds_channels):
-        issues.append("snr_tolerated")
 
     et = _get_uncorr_thresholds()
     uncorr_pct = uncorrectable_percentage(
@@ -1213,21 +1057,16 @@ def analyze(data: DocsisData) -> AnalysisResult:
         error_counters.comparable_uncorrectable,
         min_codewords=et["min_codewords"],
     )
-    if uncorr_pct is not None:
-        if uncorr_pct >= et["critical"]:
-            issues.append("uncorr_errors_critical")
-        elif uncorr_pct >= et["warning"]:
-            issues.append("uncorr_errors_high")
+    issues += [
+        _aggregate_issue(
+            us_channels, "modulation", "us_modulation_critical", "us_modulation_marginal", "us_modulation_tolerated"
+        ),
+        _aggregate_issue(ds_channels, "snr", "snr_critical", "snr_marginal", "snr_tolerated"),
+        _uncorr_pct_issue(uncorr_pct, et),
+    ]
+    issues = [issue for issue in issues if issue]
     summary["ds_uncorr_pct"] = uncorr_pct
-
-    if not issues:
-        summary["health"] = "good"
-    elif any("critical" in i for i in issues):
-        summary["health"] = "critical"
-    elif any("marginal" in i for i in issues):
-        summary["health"] = "marginal"
-    else:
-        summary["health"] = "tolerated"
+    summary["health"] = _summary_health(issues)
     summary["health_issues"] = issues
 
     log.info(

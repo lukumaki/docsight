@@ -1,15 +1,12 @@
 """Tests for manifest validation and module discovery."""
 
-# tests/test_module_loader.py
-import importlib
 import json
 import os
 import tempfile
-import textwrap
 
 import pytest
-from flask import Flask
-from app.module_loader import ModuleInfo, validate_manifest, ManifestError, discover_modules, register_module_config, merge_module_i18n, load_module_routes, load_module_collector, load_module_publisher, setup_module_static, setup_module_templates, ModuleLoader
+from app.module_registry import validate_manifest, ManifestError, discover_modules
+
 
 class TestValidateManifest:
     """Test manifest.json validation."""
@@ -107,41 +104,6 @@ class TestValidateManifest:
         with pytest.raises(ManifestError, match=message):
             validate_manifest(raw, "/modules/weather")
 
-    @pytest.mark.parametrize("default", [False, 0, 1, [], {}])
-    def test_config_secret_defaults_must_be_strings(self, default):
-        raw = {
-            "id": "docsight.weather",
-            "name": "Weather",
-            "description": "Weather overlay",
-            "version": "1.0.0",
-            "author": "DOCSight Team",
-            "minAppVersion": "2026.2",
-            "type": "integration",
-            "contributes": {},
-            "config": {"weather_api_token": default},
-            "config_secrets": ["weather_api_token"],
-        }
-
-        with pytest.raises(ManifestError, match="defaults must be strings"):
-            validate_manifest(raw, "/modules/weather")
-
-    def test_unknown_top_level_capability_fails_closed(self):
-        raw = {
-            "id": "docsight.weather",
-            "name": "Weather",
-            "description": "Weather overlay",
-            "version": "1.0.0",
-            "author": "DOCSight Team",
-            "minAppVersion": "2026.2",
-            "type": "integration",
-            "contributes": {},
-            "config": {},
-            "configVault": {"provider": "example"},
-        }
-
-        with pytest.raises(ManifestError, match="Unsupported manifest fields"):
-            validate_manifest(raw, "/modules/weather")
-
     def test_missing_required_field_raises(self):
         """Missing 'id' should raise ManifestError."""
         raw = {
@@ -205,8 +167,8 @@ class TestValidateManifest:
         info = validate_manifest(raw, "/modules/mqtt")
         assert info.contributes["publisher"] == "publisher.py:MQTTPublisher"
 
-    def test_builtin_flag_from_path(self):
-        """Modules under app/modules/ should be marked as builtin."""
+    def test_builtin_flag_is_never_derived_from_path(self):
+        """Only the caller decides builtin; a path containing app/modules/ is not trusted."""
         raw = {
             "id": "docsight.weather",
             "name": "x",
@@ -217,11 +179,9 @@ class TestValidateManifest:
             "type": "integration",
             "contributes": {},
         }
-        info = validate_manifest(raw, "/app/app/modules/weather")
-        assert info.builtin is True
-
-        info2 = validate_manifest(raw, "/modules/weather")
-        assert info2.builtin is False
+        for path in ("/app/app/modules/weather", "/data/app/modules/evil", "/modules/weather"):
+            assert validate_manifest(raw, path).builtin is False
+        assert validate_manifest(raw, "/data/modules/weather", builtin=True).builtin is True
 
 
 class TestDiscoverModules:

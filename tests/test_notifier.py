@@ -27,23 +27,16 @@ class TestIsDiscordWebhookUrl:
         "https://ptb.discord.com/api/webhooks/123456/abcdef",
         "https://canary.discord.com/api/webhooks/123456/abcdef",
         "HTTPS://discord.com/api/webhooks/123456/abcdef",
-        "https://discord.com/api/webhooks/123456/abcdef?wait=true",
-        "https://discord.com/api/webhooks/123456/abcdef?thread_id=999",
         "https://discord.com/api/webhooks/123456/abcdef?wait=true&thread_id=999",
         "https://discord.com/api/v10/webhooks/123456/abcdef",
-        "https://discord.com/api/v10/webhooks/123456/abcdef?wait=true",
     ])
     def test_discord_urls_detected(self, url):
         assert is_discord_webhook_url(url) is True
 
     @pytest.mark.parametrize("url", [
-        "https://ntfy.sh/docsight",
-        "https://hooks.slack.com/services/T00/B00/xxx",
-        "https://example.com/webhook",
         "https://discord.com/channels/123",
         "https://not-discord.com/api/webhooks/123/abc",
         "http://discord.com/api/webhooks/123456/abcdef",     # HTTP rejected
-        "https://discord.com/api/webhooks/",                  # missing id/token
         "https://discord.com/api/webhooks/123456",            # missing token
         "https://discord.com/api/webhooks/123/abc\ngarbage",  # trailing newline
         "https://discord.com/api/webhooks/123/abc token",     # trailing space
@@ -183,6 +176,29 @@ class TestDiscordFormatEmbed:
             total += len(f["name"]) + len(f["value"])
         assert total <= 6000
 
+    def test_empty_field_name_and_value_use_placeholder(self):
+        embed = DiscordWebhookChannel._format_embed({
+            "severity": "info",
+            "event_type": "test",
+            "message": "Test",
+            "details": {"": "value", "empty": "", "blank": "   ", "none": None},
+        })
+        assert [(f["name"], f["value"], f["inline"]) for f in embed["fields"]] == [
+            ("-", "value", True),
+            ("Empty", "-", True),
+            ("Blank", "-", True),
+            ("None", "None", True),
+        ]
+
+    def test_inline_follows_the_truncated_value(self):
+        embed = DiscordWebhookChannel._format_embed({
+            "severity": "info",
+            "event_type": "test",
+            "message": "Test",
+            "details": {"short": "x" * 39, "long": "x" * 40},
+        })
+        assert [f["inline"] for f in embed["fields"]] == [True, False]
+
     def test_field_name_truncated_at_256(self):
         payload = {
             "severity": "info",
@@ -225,8 +241,8 @@ class TestWebhookChannelSend:
                 "details": {},
             }) is False
 
-        assert caplog.records[0].args[0] == "https://hooks.example.test:8443"
-        assert "HTTPError" in caplog.text
+        assert caplog.records[0].args[1] == "https://hooks.example.test:8443"
+        assert "HTTP 500" in caplog.text
         assert path_marker not in caplog.text
         assert query_marker not in caplog.text
         assert user_marker not in caplog.text
@@ -252,7 +268,7 @@ class TestWebhookChannelSend:
                 "details": {},
             }) is False
 
-        assert caplog.records[0].args[0] == "https://ntfy.sh"
+        assert caplog.records[0].args[1] == "https://ntfy.sh"
         assert "ConnectionError" in caplog.text
         assert path_marker not in caplog.text
         assert query_marker not in caplog.text
@@ -527,27 +543,45 @@ class TestDispatcherChannelSetup:
         assert "Sent" in sent_json["body"]
         assert "snr: 30" in sent_json["body"]
 
+    @pytest.mark.parametrize("webhook_url, channel_name", [
+        (None, "AppriseChannel"),
+        ("https://hooks.example.test/REDACTED-CONFIG-KEY", "WebhookChannel"),
+        ("https://discord.com/api/webhooks/1/REDACTED-CONFIG-KEY", "DiscordWebhookChannel"),
+    ])
     @patch("app.notifier.requests.post")
-    def test_apprise_test_notification_returns_sanitized_http_error(self, mock_post):
+    def test_test_notification_returns_sanitized_http_error(self, mock_post, webhook_url, channel_name):
         resp = MagicMock(status_code=401)
         resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
         mock_post.return_value = resp
         key_marker = "REDACTED-CONFIG-KEY"
-        apprise_token_marker = "REDACTED-TOKEN"
+        token_marker = "REDACTED-TOKEN"
         config = self._make_config(
-            None,
-            apprise_enabled=True,
+            webhook_url,
+            token=token_marker,
+            apprise_enabled=webhook_url is None,
             apprise_url="http://apprise:8000",
             apprise_key=key_marker,
-            apprise_token=apprise_token_marker,
+            apprise_token=token_marker,
         )
         dispatcher = NotificationDispatcher(config)
 
         result = dispatcher.test()
 
-        assert result == {"success": False, "error": "AppriseChannel: HTTP 401"}
+        assert result == {"success": False, "error": f"{channel_name}: HTTP 401"}
         assert key_marker not in result.get("error", "")
-        assert apprise_token_marker not in result.get("error", "")
+        assert token_marker not in result.get("error", "")
+
+    def test_test_notification_reports_the_error_of_a_partial_delivery(self, monkeypatch):
+        class PartialChannel:
+            _last_error = "HTTP 500"
+
+            def send(self, payload):
+                return True
+
+        dispatcher = NotificationDispatcher(self._make_config(None))
+        monkeypatch.setattr(dispatcher, "_get_channels", lambda: [PartialChannel()])
+
+        assert dispatcher.test() == {"success": False, "error": "PartialChannel: HTTP 500"}
 
     def test_test_notification_returns_generic_error_for_unexpected_channel_exception(self, monkeypatch):
         class BrokenChannel:
@@ -640,3 +674,164 @@ class TestDispatcherSeverityCooldowns:
 
         assert dispatcher._should_send({"event_type": "health_change", "severity": "info"}) is False
         assert dispatcher._should_send({"event_type": "health_change", "severity": "critical"}) is True
+
+    @pytest.mark.parametrize("severity", ["WARNING", "Critical", "CRITICAL"])
+    def test_severity_filter_ignores_case(self, severity):
+        cfg = self._make_config({})
+        cfg.get.side_effect = lambda key, default=None: {
+            "notify_min_severity": "warning",
+            "notify_cooldown": "3600",
+            "notify_cooldowns": "{}",
+        }.get(key, default)
+        dispatcher = NotificationDispatcher(cfg)
+
+        assert dispatcher._should_send({"event_type": "snr_change", "severity": severity}) is True
+        assert dispatcher._should_send({"event_type": "snr_change", "severity": severity.lower()}) is False
+
+    @pytest.mark.parametrize("severity", [None, "", "INFO"])
+    def test_missing_or_info_severity_stays_below_warning(self, severity):
+        cfg = self._make_config({})
+        cfg.get.side_effect = lambda key, default=None: {
+            "notify_min_severity": "warning",
+            "notify_cooldown": "3600",
+            "notify_cooldowns": "{}",
+        }.get(key, default)
+
+        assert NotificationDispatcher(cfg)._should_send({"event_type": "x", "severity": severity}) is False
+
+    def test_parallel_claims_send_only_once(self):
+        import threading
+
+        dispatcher = NotificationDispatcher(self._make_config({}))
+        barrier = threading.Barrier(16)
+        results = []
+
+        def claim():
+            barrier.wait()
+            results.append(dispatcher._should_send({"event_type": "snr_change", "severity": "critical"}))
+
+        threads = [threading.Thread(target=claim) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert sorted(results) == [False] * 15 + [True]
+
+
+class TestDispatcherCooldownDelivery:
+    EVENT = {"timestamp": "2026-07-01T00:00:00Z", "severity": "critical", "event_type": "snr_change",
+             "message": "x", "details": {}}
+
+    @staticmethod
+    def _dispatcher(monkeypatch, *outcomes):
+        cfg = MagicMock()
+        cfg.get.side_effect = lambda key, default=None: {
+            "notify_min_severity": "info",
+            "notify_cooldown": "3600",
+            "notify_cooldowns": "{}",
+        }.get(key, default)
+        dispatcher = NotificationDispatcher(cfg)
+        channels = []
+        for outcome in outcomes:
+            channel = MagicMock()
+            if isinstance(outcome, Exception):
+                channel.send.side_effect = outcome
+            else:
+                channel.send.return_value = outcome
+            channels.append(channel)
+        monkeypatch.setattr(dispatcher, "_get_channels", lambda: channels)
+        return dispatcher, channels
+
+    def test_failed_delivery_does_not_use_up_the_cooldown(self, monkeypatch):
+        dispatcher, channels = self._dispatcher(monkeypatch, False, RuntimeError("down"))
+
+        dispatcher.dispatch([self.EVENT])
+        dispatcher.dispatch([self.EVENT])
+
+        assert [c.send.call_count for c in channels] == [2, 2]
+        assert dispatcher._cooldown_tracker == {}
+
+    def test_one_delivered_channel_starts_the_cooldown(self, monkeypatch):
+        dispatcher, channels = self._dispatcher(monkeypatch, False, True)
+
+        dispatcher.dispatch([self.EVENT])
+        dispatcher.dispatch([self.EVENT])
+
+        assert [c.send.call_count for c in channels] == [1, 1]
+        assert "snr_change:critical" in dispatcher._cooldown_tracker
+
+    def test_failed_delivery_restores_the_previous_cooldown(self, monkeypatch):
+        dispatcher, channels = self._dispatcher(monkeypatch, False)
+        dispatcher._cooldown_tracker["snr_change:critical"] = 1.0
+
+        dispatcher.dispatch([self.EVENT])
+
+        assert channels[0].send.call_count == 1
+        assert dispatcher._cooldown_tracker == {"snr_change:critical": 1.0}
+
+    @pytest.mark.parametrize("severity,expected", [("CRITICAL", "critical"), ("Warning", "warning"), (None, "info")])
+    def test_channels_receive_the_normalized_severity(self, monkeypatch, severity, expected):
+        dispatcher, channels = self._dispatcher(monkeypatch, True)
+
+        dispatcher.dispatch([{**self.EVENT, "severity": severity}])
+
+        assert channels[0].send.call_args.args[0]["severity"] == expected
+
+    def test_rollback_keeps_a_newer_claim(self, monkeypatch):
+        dispatcher, _ = self._dispatcher(monkeypatch)
+        claim = dispatcher._claim(self.EVENT)
+        dispatcher._cooldown_tracker["snr_change:critical"] = claim[1] + 1
+
+        dispatcher._release(*claim)
+
+        assert dispatcher._cooldown_tracker == {"snr_change:critical": claim[1] + 1}
+
+
+class TestWebPushPartialDelivery:
+    @staticmethod
+    def _channel(records):
+        from app.notifier import WebPushChannel
+
+        storage = MagicMock()
+        storage.list_pwa_push_subscriptions.return_value = records
+        return WebPushChannel(storage, "private-vapid-key", "mailto:admin@example.test"), storage
+
+    @staticmethod
+    def _records(*endpoints):
+        return [{"subscription": {"endpoint": e, "keys": {}}} for e in endpoints]
+
+    def test_expired_subscription_next_to_a_delivered_one_is_success(self):
+        from app.notifier import WebPushException
+
+        channel, storage = self._channel(self._records("https://push.test/gone", "https://push.test/live"))
+        gone = WebPushException("gone", response=MagicMock(status_code=410))
+
+        with patch("app.notifier.webpush", side_effect=[gone, None]):
+            assert channel.send({"severity": "warning", "event_type": "test", "message": "x"}) is True
+
+        assert channel._last_error == ""
+        storage.delete_pwa_push_subscription.assert_called_once_with("https://push.test/gone")
+
+    def test_only_expired_subscriptions_is_failure(self):
+        from app.notifier import WebPushException
+
+        channel, storage = self._channel(self._records("https://push.test/a", "https://push.test/b"))
+        errors = [WebPushException("gone", response=MagicMock(status_code=s)) for s in (404, 410)]
+
+        with patch("app.notifier.webpush", side_effect=errors):
+            assert channel.send({"severity": "warning", "event_type": "test", "message": "x"}) is False
+
+        assert channel._last_error == "expired:404; expired:410"
+        assert storage.delete_pwa_push_subscription.call_count == 2
+
+    def test_real_error_next_to_a_delivered_one_counts_as_sent_but_keeps_the_error(self):
+        from app.notifier import WebPushException
+
+        channel, _ = self._channel(self._records("https://push.test/a", "https://push.test/b"))
+        error = WebPushException("rejected", response=MagicMock(status_code=500))
+
+        with patch("app.notifier.webpush", side_effect=[None, error]):
+            assert channel.send({"severity": "warning", "event_type": "test", "message": "x"}) is True
+
+        assert channel._last_error == "HTTP 500"

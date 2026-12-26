@@ -28,19 +28,17 @@ import hmac
 import logging
 import ssl
 import time
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import requests
-from requests.adapters import HTTPAdapter
 
 from .base import ModemDriver
-from .formats.primitives import hz_to_mhz
-from .formats.surfboard import (
-    normalize_surfboard_modulation,
-    parse_surfboard_downstream,
-    parse_surfboard_upstream,
-)
+from .format_compat import unwrap
+from .formats.surfboard import parse_surfboard_hnap
 from ..types import DocsisData, DeviceInfo, ConnectionInfo
+from .utils import make_legacy_tls_adapter, request_error_summary
 
 log = logging.getLogger("docsis.driver.surfboard")
 
@@ -56,36 +54,7 @@ _HNAP_LOGIN_URI = '"http://purenetworks.com/HNAP1/Login"'
 _HNAP_MULTI_URI = '"http://purenetworks.com/HNAP1/GetMultipleHNAPs"'
 _HNAP_PRELOGIN_KEY = "withoutloginkey"
 
-# Fields per downstream channel (split by "^"):
-# num ^ lock ^ modulation ^ channelID ^ frequency ^ power ^ snr ^ corrErrors ^ uncorrErrors ^
-_DS_FIELDS = 9
-
-# Fields per upstream channel (split by "^"):
-# num ^ lock ^ type ^ channelID ^ width ^ frequency ^ power ^
-_US_FIELDS = 7
-
 _HAS_LEGACY_TLS = hasattr(ssl, "OP_LEGACY_SERVER_CONNECT")
-
-
-class _LegacyTLSAdapter(HTTPAdapter):
-    """HTTPS adapter for SURFboard modems with old TLS stacks.
-
-    Some SB8200 firmware only supports TLS 1.0/1.1 with legacy ciphers
-    that OpenSSL 3.x rejects at default security level 2.  This adapter
-    lowers the requirements just enough to allow the handshake.
-
-    Only mounted on the driver's session after a normal TLS handshake fails.
-    """
-
-    def init_poolmanager(self, *args, **kwargs):
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.options |= ssl.OP_LEGACY_SERVER_CONNECT
-        ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-        kwargs["ssl_context"] = ctx
-        super().init_poolmanager(*args, **kwargs)
 
 
 class SurfboardDriver(ModemDriver):
@@ -179,8 +148,14 @@ class SurfboardDriver(ModemDriver):
         return True
 
     def _mount_legacy_tls(self) -> None:
-        """Mount the legacy TLS adapter on the current session."""
-        self._session.mount("https://", _LegacyTLSAdapter())
+        """Mount the legacy TLS adapter on the current session.
+
+        Some SB8200 firmware only speaks TLS 1.0/1.1 with legacy ciphers and
+        no secure renegotiation, which OpenSSL 3.x rejects by default.
+        """
+        self._session.mount("https://", make_legacy_tls_adapter(
+            sec_level=1, legacy_server_connect=True, minimum_supported_version=True,
+        ))
 
     def _legacy_tls_active(self) -> bool:
         """Return True once legacy TLS has been tried or successfully used."""
@@ -269,7 +244,7 @@ class SurfboardDriver(ModemDriver):
 
     def _html_get_docsis_data(self) -> DocsisData:
         """Retrieve DOCSIS data via HTML table scraping (fallback mode)."""
-        from .arris_html import parse_arris_channel_tables
+        from .formats.html_rows import parse_arris_html
 
         if self._html_status_cache:
             html = self._html_status_cache
@@ -279,7 +254,7 @@ class SurfboardDriver(ModemDriver):
             html = self._html_status_cache or ""
             self._html_status_cache = None
 
-        return parse_arris_channel_tables(html)
+        return unwrap(parse_arris_html(html), log)
 
     def login(self) -> None:
         """Two-phase HNAP login with HMAC.
@@ -330,24 +305,8 @@ class SurfboardDriver(ModemDriver):
                         f"SURFboard login failed: TLS error ({tls_error}), "
                         "connection refused on HTTP fallback"
                     )
-                    log.warning(
-                        "SURFboard HNAP login exhausted all retries, "
-                        "trying HTML fallback"
-                    )
-                    try:
-                        self._html_login()
-                        self._html_mode = True
-                        log.info(
-                            "SURFboard switched to HTML mode "
-                            "(HNAP broken on this firmware)"
-                        )
-                        return
-                    except TransientHtmlChannelPageError:
-                        raise  # let transient HTML errors propagate for skip handling
-                    except RuntimeError as html_err:
-                        raise RuntimeError(
-                            f"{msg}; HTML fallback also failed: {html_err}"
-                        )
+                    self._switch_to_html_mode(msg)
+                    return
                 log.warning(
                     "SURFboard TLS error, retrying with fresh session"
                 )
@@ -373,24 +332,8 @@ class SurfboardDriver(ModemDriver):
                             f"SURFboard login failed: TLS error ({tls_error}), "
                             f"{e}"
                         )
-                    log.warning(
-                        "SURFboard HNAP login exhausted all retries, "
-                        "trying HTML fallback"
-                    )
-                    try:
-                        self._html_login()
-                        self._html_mode = True
-                        log.info(
-                            "SURFboard switched to HTML mode "
-                            "(HNAP broken on this firmware)"
-                        )
-                        return
-                    except TransientHtmlChannelPageError:
-                        raise  # let transient HTML errors propagate for skip handling
-                    except RuntimeError as html_err:
-                        raise RuntimeError(
-                            f"{msg}; HTML fallback also failed: {html_err}"
-                        )
+                    self._switch_to_html_mode(msg)
+                    return
                 log.warning(
                     "SURFboard connection lost, retrying with fresh session: %s",
                     e,
@@ -419,6 +362,18 @@ class SurfboardDriver(ModemDriver):
                     raise
             except requests.RequestException as e:
                 raise RuntimeError(f"SURFboard login failed: {e}")
+
+    def _switch_to_html_mode(self, msg: str) -> None:
+        """Fall back to HTML scraping once HNAP login has exhausted its retries."""
+        log.warning("SURFboard HNAP login exhausted all retries, trying HTML fallback")
+        try:
+            self._html_login()
+        except TransientHtmlChannelPageError:
+            raise  # let transient HTML errors propagate for skip handling
+        except RuntimeError as html_err:
+            raise RuntimeError(f"{msg}; HTML fallback also failed: {html_err}") from html_err
+        self._html_mode = True
+        log.info("SURFboard switched to HTML mode (HNAP broken on this firmware)")
 
     def _do_login(self) -> None:
         """Execute the two-phase HNAP login handshake.
@@ -454,7 +409,7 @@ class SurfboardDriver(ModemDriver):
         public_key = login_resp.get("PublicKey", "")
 
         if not challenge or not public_key:
-            log.debug("HNAP login response: %s", login_resp)
+            log.debug("HNAP login response keys: %s", list(login_resp))
             raise RuntimeError("SURFboard login failed: no challenge received")
 
         self._cookie = cookie
@@ -564,6 +519,8 @@ class SurfboardDriver(ModemDriver):
             self._fresh_session()
             self._logged_in = False
             self.login()
+            if self._html_mode:
+                return self._html_get_docsis_data()
             try:
                 return self._fetch_docsis_data()
             except requests.ConnectionError:
@@ -591,6 +548,8 @@ class SurfboardDriver(ModemDriver):
             )
             self._logged_in = False
             self.login()
+            if self._html_mode:
+                return self._html_get_docsis_data()
             return self._fetch_docsis_data()
 
     def _fetch_docsis_data(self) -> DocsisData:
@@ -599,42 +558,13 @@ class SurfboardDriver(ModemDriver):
         Auto-detects action namespace (Customer vs Moto) on first call
         by trying Customer first, then Moto if no data is returned.
         """
-        body = {
-            "GetMultipleHNAPs": self._make_actions(
-                "DownstreamChannelInfo", "UpstreamChannelInfo"
-            )
-        }
-        resp = self._hnap_post("GetMultipleHNAPs", body)
-        multi = resp.get("GetMultipleHNAPsResponse", {})
-
-        ds_raw = (
-            multi.get(self._response_key("DownstreamChannelInfo"), {})
-            .get(self._conn_field("DownstreamChannel"), "")
-        )
-        us_raw = (
-            multi.get(self._response_key("UpstreamChannelInfo"), {})
-            .get(self._conn_field("UpstreamChannel"), "")
-        )
+        ds_raw, us_raw = self._request_channel_strings()
 
         # Auto-detect namespace: if no data and namespace unknown, try Moto
         if not ds_raw and not us_raw and not self._action_ns:
             self._action_ns = "Moto"
             log.info("No channel data with Customer namespace, trying Moto")
-            body = {
-                "GetMultipleHNAPs": self._make_actions(
-                    "DownstreamChannelInfo", "UpstreamChannelInfo"
-                )
-            }
-            resp = self._hnap_post("GetMultipleHNAPs", body)
-            multi = resp.get("GetMultipleHNAPsResponse", {})
-            ds_raw = (
-                multi.get(self._response_key("DownstreamChannelInfo"), {})
-                .get(self._conn_field("DownstreamChannel"), "")
-            )
-            us_raw = (
-                multi.get(self._response_key("UpstreamChannelInfo"), {})
-                .get(self._conn_field("UpstreamChannel"), "")
-            )
+            ds_raw, us_raw = self._request_channel_strings()
             if not ds_raw and not us_raw:
                 self._action_ns = ""
                 log.warning(
@@ -643,13 +573,15 @@ class SurfboardDriver(ModemDriver):
         elif (ds_raw or us_raw) and not self._action_ns:
             self._action_ns = "Customer"
 
-        ds30, ds31 = self._parse_downstream(ds_raw)
-        us30, us31 = self._parse_upstream(us_raw)
+        return unwrap(parse_surfboard_hnap(ds_raw, us_raw), log)
 
-        return {
-            "channelDs": {"docsis30": ds30, "docsis31": ds31},
-            "channelUs": {"docsis30": us30, "docsis31": us31},
-        }
+    def _request_channel_strings(self) -> tuple[str, str]:
+        """Request the raw downstream and upstream channel strings in the current namespace."""
+        multi = self._get_multiple_hnaps("DownstreamChannelInfo", "UpstreamChannelInfo")
+        return (
+            multi.get(self._response_key("DownstreamChannelInfo"), {}).get(self._conn_field("DownstreamChannel"), ""),
+            multi.get(self._response_key("UpstreamChannelInfo"), {}).get(self._conn_field("UpstreamChannel"), ""),
+        )
 
     def get_device_info(self) -> DeviceInfo:
         """Retrieve device model and firmware from HNAP."""
@@ -670,8 +602,8 @@ class SurfboardDriver(ModemDriver):
                 "model": model,
                 "sw_version": sw,
             }
-        except Exception:
-            log.warning("Failed to retrieve device info, will retry next poll")
+        except Exception as e:
+            log.warning("SURFboard device info unavailable: %s", request_error_summary(e))
             return {"manufacturer": "Arris", "model": "", "sw_version": ""}
 
     def _fetch_device_fields(self) -> tuple[str, str]:
@@ -681,31 +613,15 @@ class SurfboardDriver(ModemDriver):
         namespace, tries the other namespace before propagating.
         """
         try:
-            body = {
-                "GetMultipleHNAPs": self._make_actions(
-                    "StartupSequence", "ConnectionInfo"
-                )
-            }
-            resp = self._hnap_post("GetMultipleHNAPs", body)
+            multi = self._get_multiple_hnaps("StartupSequence", "ConnectionInfo")
         except requests.HTTPError as e:
             status = e.response.status_code if e.response is not None else 0
-            if status == 500 and not self._action_ns:
-                current = self._action_ns or "Customer"
-                other = "Moto" if current == "Customer" else "Customer"
-                log.warning(
-                    "Device info HTTP 500, trying %s namespace", other,
-                )
-                self._action_ns = other
-                body = {
-                    "GetMultipleHNAPs": self._make_actions(
-                        "StartupSequence", "ConnectionInfo"
-                    )
-                }
-                resp = self._hnap_post("GetMultipleHNAPs", body)
-            else:
+            if status != 500 or self._action_ns:
                 raise
+            log.warning("Device info HTTP 500, trying Moto namespace")
+            self._action_ns = "Moto"
+            multi = self._get_multiple_hnaps("StartupSequence", "ConnectionInfo")
 
-        multi = resp.get("GetMultipleHNAPsResponse", {})
         conn = multi.get(self._response_key("ConnectionInfo"), {})
         return (
             conn.get("StatusSoftwareModelName", ""),
@@ -717,6 +633,11 @@ class SurfboardDriver(ModemDriver):
         return {}
 
     # -- Namespace helpers --
+
+    def _get_multiple_hnaps(self, *suffixes: str) -> dict[str, dict[str, str]]:
+        """Send one GetMultipleHNAPs request for ``suffixes`` in the current namespace."""
+        resp = self._hnap_post("GetMultipleHNAPs", {"GetMultipleHNAPs": self._make_actions(*suffixes)})
+        return resp.get("GetMultipleHNAPsResponse", {})
 
     def _make_actions(self, *suffixes: str) -> dict[str, str]:
         """Build HNAP action dict using current namespace.
@@ -745,7 +666,7 @@ class SurfboardDriver(ModemDriver):
     # -- HNAP transport --
 
     def _hnap_post(self, action: str, body: dict[str, str], *,
-                   auth_algo: str | None = None) -> dict[str, object]:
+                   auth_algo: Callable[..., Any] | None = None) -> dict[str, object]:
         """Send an HNAP1 JSON POST request.
 
         HNAP_AUTH is sent on **every** request.  Before login the
@@ -808,8 +729,8 @@ class SurfboardDriver(ModemDriver):
                 )
                 if not r.ok:
                     log.debug(
-                        "HNAP %s returned HTTP %d (%d bytes): %s",
-                        action, r.status_code, len(r.content), r.text[:500],
+                        "HNAP %s returned HTTP %d (%d bytes)",
+                        action, r.status_code, len(r.content),
                     )
                 r.raise_for_status()
                 return r.json()
@@ -819,21 +740,6 @@ class SurfboardDriver(ModemDriver):
             except requests.ConnectionError as e:
                 last_err = e
 
-        assert last_err is not None
+        if last_err is None:
+            raise RuntimeError(f"HNAP {action} request failed")
         raise last_err
-
-    # Compatibility parser seams.
-
-    def _parse_downstream(self, raw: str) -> tuple[list, list]:
-        return parse_surfboard_downstream(raw).value
-
-    def _parse_upstream(self, raw: str) -> tuple[list, list]:
-        return parse_surfboard_upstream(raw).value
-
-    @staticmethod
-    def _hz_to_mhz(freq_hz: int) -> str:
-        return hz_to_mhz(freq_hz)
-
-    @staticmethod
-    def _normalize_modulation(mod: str) -> str:
-        return normalize_surfboard_modulation(mod)

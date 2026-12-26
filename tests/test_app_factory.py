@@ -36,9 +36,12 @@ def test_factory_preserves_core_endpoints_filters_and_manifest(tmp_path):
     for endpoint, expected in CORE_ENDPOINTS.items():
         assert rules[endpoint] == expected
     assert {
-        "safe_html", "fmt_k", "fmt_speed_value", "fmt_speed_unit", "fmt_uptime",
-        "localtime", "localiso",
+        "fmt_k", "fmt_speed_value", "fmt_speed_unit", "fmt_uptime",
+        "localtime",
     }.issubset(app.jinja_env.filters)
+    assert "safe_html" not in app.jinja_env.filters
+    assert "localiso" not in app.jinja_env.filters
+    assert app.config["MAX_CONTENT_LENGTH"] == 512 * 1024 * 1024
     response = app.test_client().get("/static/manifest.json")
     assert response.status_code == 200
     assert response.mimetype == "application/manifest+json"
@@ -56,34 +59,25 @@ def test_factory_installs_base_path_then_outer_proxy(tmp_path):
     assert app.config["SESSION_COOKIE_SECURE"] is True
 
 
-def test_core_only_factory_preserves_process_module_registries(tmp_path):
-    from app import config as config_module
+def test_factory_drops_module_registries_of_an_earlier_app(tmp_path):
+    from app import config as config_module, i18n
 
-    previous = (
-        set(config_module.MODULE_SECRET_KEYS),
-        dict(config_module.MODULE_SECRET_OWNERS),
-        set(config_module.PRIVATE_KEYS),
-    )
-    secret_key = "preserved_community_secret"
-    private_key = "preserved_builtin_private"
-    try:
-        config_module.set_module_secret_registry(
-            {secret_key}, {secret_key: "community.preserved"}
-        )
-        config_module.PRIVATE_KEYS.add(private_key)
-
-        create_app(
-            config_manager=ConfigManager(str(tmp_path / "core-only")),
-            environ={},
-            testing=True,
+    def registries():
+        return (
+            config_module.DEFAULTS, config_module.SECRET_KEYS, config_module.PRIVATE_KEYS,
+            config_module.INT_KEYS, config_module.BOOL_KEYS, config_module.MODULE_SECRET_KEYS,
+            config_module.MODULE_SECRET_OWNERS, i18n._TRANSLATIONS, i18n._TRANSLATIONS["en"],
         )
 
-        assert config_module.MODULE_SECRET_KEYS == {secret_key}
-        assert config_module.MODULE_SECRET_OWNERS == {
-            secret_key: "community.preserved"
-        }
-        assert private_key in config_module.PRIVATE_KEYS
-    finally:
-        config_module.set_module_secret_registry(previous[0], previous[1])
-        config_module.PRIVATE_KEYS.clear()
-        config_module.PRIVATE_KEYS.update(previous[2])
+    before = registries()
+    config_module.set_module_secret_registry({"stale_secret"}, {"stale_secret": "community.stale"})
+    config_module.SECRET_KEYS.add("stale_builtin_secret")
+    config_module.PRIVATE_KEYS.add("stale_private")
+
+    create_app(config_manager=ConfigManager(str(tmp_path / "core-only")), environ={}, testing=True)
+
+    assert not config_module.MODULE_SECRET_KEYS
+    assert not config_module.MODULE_SECRET_OWNERS
+    assert "stale_builtin_secret" not in config_module.SECRET_KEYS
+    assert "stale_private" not in config_module.PRIVATE_KEYS
+    assert all(now is then for now, then in zip(registries(), before))

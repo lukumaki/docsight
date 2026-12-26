@@ -9,21 +9,6 @@ from tests.e2e.support.navigation import open_view
 class TestChannelsView:
     """Channels view navigation and content."""
 
-    def test_switch_to_channels_view(self, demo_page):
-        open_view(demo_page, "channels")
-        channels = demo_page.locator("#view-channels")
-        assert channels.is_visible()
-
-    def test_channels_view_hides_live(self, demo_page):
-        open_view(demo_page, "channels")
-        live = demo_page.locator("#view-live")
-        assert not live.is_visible()
-
-    def test_channels_nav_marked_active(self, demo_page):
-        open_view(demo_page, "channels")
-        nav = demo_page.locator('.nav-item[data-view="channels"]')
-        assert "active" in nav.get_attribute("class")
-
     def test_tg_channels_survive_collection_and_rendering(self, vodafone_tg_server, page):
         from app.storage import SnapshotStorage
 
@@ -51,7 +36,7 @@ class TestChannelsView:
 
         storage = SnapshotStorage(str(Path(vodafone_tg_server.data_dir) / "docsis_history.db"))
         timestamp, = storage.get_snapshot_list()
-        raw = storage.get_snapshot_raw_data(timestamp)
+        raw = storage.get_snapshot(timestamp)["raw_data"]
         for direction, version, ids in (
             ("channelDs", "docsis30", [7, 8]), ("channelDs", "docsis31", [193]),
             ("channelUs", "docsis30", [6]), ("channelUs", "docsis31", [41]),

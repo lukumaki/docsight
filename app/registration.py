@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
 from flask import Blueprint, Flask
 from jinja2 import ChoiceLoader, FileSystemLoader
@@ -43,6 +43,8 @@ class PlannedBlueprint:
     blueprint: Blueprint = field(compare=False, repr=False)
     rules: tuple[PlannedRule, ...] = ()
     registered_names: tuple[str, ...] = ()
+    # Hooks that run around every request, including ones refused at sign-in.
+    request_hooks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,15 @@ def probe_blueprint(blueprint: Blueprint, *, source: str) -> PlannedBlueprint:
             for rule in probe.url_map.iter_rules()
         )
         names = tuple(probe.blueprints)
+        request_hooks = tuple(
+            kind for kind, registry in (
+                ("url_value_preprocessor", probe.url_value_preprocessors),
+                ("before_request", probe.before_request_funcs),
+                ("errorhandler", probe.error_handler_spec),
+                ("after_request", probe.after_request_funcs),
+                ("teardown_request", probe.teardown_request_funcs),
+            ) if any(registry.values())
+        )
     except Exception as exc:
         raise RegistrationError(
             f"Blueprint '{blueprint.name}' from {source} failed preflight: {type(exc).__name__}"
@@ -126,7 +137,7 @@ def probe_blueprint(blueprint: Blueprint, *, source: str) -> PlannedBlueprint:
         for item, (was_registered, cli_name) in previous.items():
             item._got_registered_once = was_registered
             item.cli.name = cli_name
-    return PlannedBlueprint(blueprint.name, source, blueprint, rules, names)
+    return PlannedBlueprint(blueprint.name, source, blueprint, rules, names, request_hooks)
 
 
 def existing_rules(app: Flask) -> tuple[PlannedRule, ...]:
@@ -207,11 +218,8 @@ def apply_module_i18n(module_id: str, catalogs: dict[str, dict[str, Any]]) -> No
         target_langs.add("en")
     for lang in sorted(target_langs):
         data = dict(fallback)
-        if lang != "en":
-            data.update(catalogs.get(lang, {}))
-        elif "en" in catalogs:
-            data = catalogs["en"]
-        elif not data:
+        data.update(catalogs.get(lang, {}))
+        if not data:
             continue
         _TRANSLATIONS.setdefault(lang, {})
         merged = 0
@@ -286,6 +294,7 @@ def register_plan(app: Flask, plan: RegistrationPlan) -> None:
                 contribution.thresholds_data,
                 profile_id=contribution.module_id,
                 profile_version=contribution.version,
+                profile_name=info.name,
             )
         directory = contribution.template_dir
         if directory and directory not in template_dirs:
@@ -293,16 +302,10 @@ def register_plan(app: Flask, plan: RegistrationPlan) -> None:
             template_dirs.add(directory)
     if len(template_loaders) > 1:
         app.jinja_loader = ChoiceLoader(template_loaders)
-    app.extensions["docsight_driver_registry"] = drivers
     if "docsight" in app.extensions:
         app.extensions["docsight"].driver_registry = drivers
     app.extensions["docsight_registration_plan"] = complete
     app.extensions["docsight_applied_registration_plans"] = (*applied, plan)
-
-
-def apply_plan(app: Flask, plan: RegistrationPlan) -> None:
-    """Compatibility adapter for the sole registrar."""
-    register_plan(app, plan)
 
 
 def build_core_plan() -> RegistrationPlan:

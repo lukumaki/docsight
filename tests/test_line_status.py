@@ -10,6 +10,7 @@ from app.analyzer import (
     _get_us_power_thresholds,
     modulation_target,
 )
+from app.channel_matrix import build_channel_matrix
 from app.config import ConfigManager
 from app.line_status import build_line_status
 from app.runtime import current_runtime
@@ -89,13 +90,30 @@ def test_low_snr_uses_the_minimum_target():
     assert measurement["delta"] == round(31.0 - limits["good_min"], 1)
 
 
-def test_modulation_only_deviation_names_the_modulation_and_its_target():
-    status = build_line_status(_analysis([], [_us(2, health="warning", detail="modulation warning", modulation="16QAM")]))
+def test_downstream_row_stored_as_ofdma_is_shown_as_ofdm_with_mer():
+    channel = _ds(5, snr=30.0, health="warning", detail="snr warning", family="ofdma", modulation="OFDM")
+    block = build_line_status(_analysis([channel], []))["directions"][0]
+    row = build_channel_matrix([("2026-10-03T12:00:00Z", [channel], [])], "2026-10-03T00:00:00Z",
+                               "2026-10-04T00:00:00Z")["directions"][0]["deviating"][0]
+
+    assert block["segments"][0]["family"] == block["callout"]["family"] == row["family"] == "OFDM"
+    assert block["callout"]["measurement"]["metric"] == "mer"
+    assert block["callout"]["measurement"]["target_min"] == _get_snr_thresholds("OFDM", channel_family="ofdm")["good_min"]
+
+
+@pytest.mark.parametrize(("channel", "value", "target"), [
+    (_us(2, health="warning", detail="modulation warning", modulation="16QAM"), "16QAM", "32QAM"),
+    # Older snapshots carry no channel_family; the target follows the family Home infers.
+    ({"channel_id": 2, "docsis_version": "3.1", "modulation": "OFDMA", "profile_modulation": "64QAM",
+      "power": 44.5, "health": "warning", "health_detail": "modulation warning"}, "64QAM", "256QAM"),
+])
+def test_modulation_only_deviation_names_the_modulation_and_its_target(channel, value, target):
+    status = build_line_status(_analysis([], [channel]))
 
     callout = status["directions"][0]["callout"]
     assert callout["measurement"] is None
-    assert callout["modulation"] == "16QAM"
-    assert callout["modulation_cause"] == {"value": "16QAM", "health": "warning", "target": "32QAM"}
+    assert callout["modulation"] == value
+    assert callout["modulation_cause"] == {"value": value, "health": "warning", "target": target}
 
 
 def test_power_and_modulation_deviations_are_both_explained():
@@ -118,6 +136,7 @@ def test_power_only_deviation_has_no_modulation_cause():
     ("ds", "sc_qam", "3.0", 64),
     ("ds", "ofdm", "3.1", 1024),
     ("us", "sc_qam", "3.0", 32),
+    ("us", "sc_qam", "3.1", 32),
     ("us", "ofdma", "3.1", 256),
 ])
 def test_modulation_target_is_the_lowest_order_the_scoring_rates_good(direction, family, docsis, target):
@@ -125,10 +144,9 @@ def test_modulation_target_is_the_lowest_order_the_scoring_rates_good(direction,
         qam = f"{order}QAM"
         if direction == "ds":
             return _assess_ds_modulation(qam, "3.0" if family == "sc_qam" else docsis)
-        probe = {"modulation": "OFDMA", "type": "OFDMA", "profile_modulation": qam} if family == "ofdma" else {"modulation": qam}
-        return _assess_us_modulation(probe, docsis)
+        return _assess_us_modulation(qam, family, docsis)
 
-    assert modulation_target(direction, {"channel_family": family, "docsis_version": docsis}) == f"{target}QAM"
+    assert modulation_target(direction, family, docsis) == f"{target}QAM"
     assert rated(target) == "good"
     assert rated(target // 2) != "good"
 
@@ -204,13 +222,12 @@ def _dashboard_analysis(ds, us, health="good"):
 
 
 @pytest.fixture
-def client(tmp_path):
+def client(tmp_path, route_app):
     config = ConfigManager(str(tmp_path / "data"))
     config.save({"modem_password": "test", "modem_type": "fritzbox"})
     current_runtime().config_manager = config
     current_runtime().storage = SnapshotStorage(str(tmp_path / "test.db"), max_days=7)
-    app.config["TESTING"] = True
-    with app.test_client() as test_client:
+    with route_app.test_client() as test_client:
         yield test_client
 
 

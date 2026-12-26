@@ -1,45 +1,14 @@
 """Tests for analyzer modulation, bitrate, and capacity calculations."""
 
 import pytest
-from unittest.mock import patch
 from app import analyzer
-from app.analyzer import analyze, _parse_float, _parse_qam_order, _resolve_modulation, _channel_bitrate_mbps, _metric_healths
+from app.analyzer import analyze, _channel_bitrate_mbps
 from tests.analyzer.factories import (
     make_data as _make_data,
     make_ds30 as _make_ds30,
     make_ds31 as _make_ds31,
     make_us30 as _make_us30,
 )
-
-
-# -- parse_float --
-
-class TestParseQamOrder:
-    def test_standard_qam(self):
-        assert _parse_qam_order("64QAM") == 64
-
-    def test_lower_qam(self):
-        assert _parse_qam_order("16QAM") == 16
-        assert _parse_qam_order("4QAM") == 4
-
-    def test_high_qam(self):
-        assert _parse_qam_order("256QAM") == 256
-        assert _parse_qam_order("1024QAM") == 1024
-
-    def test_qpsk(self):
-        assert _parse_qam_order("QPSK") == 4
-
-    def test_case_insensitive(self):
-        assert _parse_qam_order("64qam") == 64
-        assert _parse_qam_order("qpsk") == 4
-
-    def test_none_and_empty(self):
-        assert _parse_qam_order(None) is None
-        assert _parse_qam_order("") is None
-
-    def test_unparseable(self):
-        assert _parse_qam_order("OFDMA") is None
-        assert _parse_qam_order("SC-QAM") is None
 
 
 # -- Upstream modulation health --
@@ -148,26 +117,6 @@ class TestUpstreamModulation:
 # -- OFDM / 4096QAM threshold resolution --
 
 class TestOFDMThresholds:
-    def test_resolve_ofdm_to_4096qam(self):
-        """OFDM modulation string maps to 4096QAM thresholds."""
-        section = {"256QAM": {}, "4096QAM": {}, "_default": "256QAM"}
-        assert _resolve_modulation("OFDM", section) == "4096QAM"
-
-    def test_resolve_ofdma_to_4096qam(self):
-        """OFDMA modulation string maps to 4096QAM thresholds."""
-        section = {"256QAM": {}, "4096QAM": {}, "_default": "256QAM"}
-        assert _resolve_modulation("OFDMA", section) == "4096QAM"
-
-    def test_resolve_4096qam_direct(self):
-        """4096QAM modulation string resolves directly."""
-        section = {"256QAM": {}, "4096QAM": {}, "_default": "256QAM"}
-        assert _resolve_modulation("4096QAM", section) == "4096QAM"
-
-    def test_resolve_unknown_falls_back(self):
-        """Unknown modulation falls back to _default."""
-        section = {"256QAM": {}, "_default": "256QAM"}
-        assert _resolve_modulation("UNKNOWN", section) == "256QAM"
-
     @pytest.mark.parametrize(
         ("mer", "expected_health"),
         [
@@ -748,10 +697,6 @@ class TestChannelBitrate:
         """64-QAM at 5120 kSym/s = 30.72 Mbit/s."""
         assert _channel_bitrate_mbps("64QAM") == 30.72
 
-    def test_4qam(self):
-        """4-QAM at 5120 kSym/s = 10.24 Mbit/s."""
-        assert _channel_bitrate_mbps("4QAM") == 10.24
-
     def test_qpsk(self):
         """QPSK (= 4-QAM) at 5120 kSym/s = 10.24 Mbit/s."""
         assert _channel_bitrate_mbps("QPSK") == 10.24
@@ -829,24 +774,3 @@ class TestUpstreamCapacity:
         )
         result = analyze(data)
         assert result["summary"]["us_capacity_mbps"] is None
-
-
-# -- Dynamic threshold tests --
-
-_TEST_THRESHOLDS = {
-    "downstream_power": {
-        "_default": "256QAM",
-        "256QAM": {"good": [-4, 13], "warning": [-6, 18], "critical": [-8, 20]},
-    },
-    "upstream_power": {
-        "_default": "sc_qam",
-        "sc_qam": {"good": [41, 47], "warning": [37, 51], "critical": [35, 53]},
-        "ofdma": {"good": [44, 47], "warning": [40, 48], "critical": [38, 50]},
-    },
-    "snr": {
-        "_default": "256QAM",
-        "256QAM": {"good_min": 33, "warning_min": 31, "critical_min": 30},
-    },
-    "upstream_modulation": {"critical_max_qam": 4, "warning_max_qam": 16},
-    "errors": {"uncorrectable_pct": {"warning": 1.0, "critical": 3.0}},
-}

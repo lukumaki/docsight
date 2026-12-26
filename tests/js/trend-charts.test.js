@@ -4,24 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const test = require('node:test');
+const chartEngineContext = require('./chart-engine-context');
 
-function engine() {
-    const element = () => ({tagName: 'DIV', style: {}, offsetWidth: 600, offsetHeight: 300, closest: () => null});
-    const elements = new Map();
-    function Chart(options, data) { Object.assign(this, {options, data, destroy() {}}); }
-    Chart.paths = {bars: () => () => {}, stepped: () => () => {}};
-    const context = {
-        document: {
-            getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
-            documentElement: {getAttribute: () => 'dark'},
-        },
-        uPlot: Chart, T: {}, setTimeout: fn => fn(),
-        ResizeObserver: class { observe() {} disconnect() {} },
-    };
-    context.window = context;
-    vm.runInNewContext(fs.readFileSync('app/static/js/chart-engine.js', 'utf8'), context);
-    return context;
-}
+const engine = () => chartEngineContext({extra: {DOCSightCorrelationData: require('../../app/static/js/correlation-data.js')}});
 
 const row = (timestamp, errors) => ({timestamp, ds_uncorrectable_errors: errors});
 
@@ -61,6 +46,36 @@ test('interval size follows the range and buckets follow wall-clock days', () =>
     assert.deepEqual(Array.from(days, b => b.timestamp), ['2026-10-06T00:00:00', '2026-10-07T00:00:00']);
 });
 
+test('temperatures take the nearest reading within 90 minutes, from 30 days on the daily average', () => {
+    const e = engine();
+    // Like older Safari: only the ISO form with "T" parses.
+    e.docsightParseTime = value => new Date(/^\d{4}-\d\d-\d\dT[\d:]+Z$/.test(value) ? value : NaN);
+    const weather = [
+        {timestamp: '2026-10-06 12:00:00Z', temperature: 9},
+        {timestamp: '2026-10-07 08:00:00Z', temperature: 10},
+        {timestamp: '2026-10-07 09:00:00Z', temperature: 12},
+        {timestamp: '2026-10-07 10:00:00Z', temperature: null},
+    ];
+    const stamps = ['2026-10-07T08:20:00Z', '2026-10-07T10:20:00Z', '2026-10-07T11:00:00Z', '2026-10-08T00:00:00Z', ''];
+    for (const [range, expected] of [['1h', [10, 12, null, null, null]], ['7d', [10, 12, null, null, null]],
+                                     ['30d', [11, 11, 11, null, null]], ['90d', [11, 11, 11, null, null]]]) {
+        assert.deepEqual(Array.from(e._alignWeatherToTimestamps(stamps, weather, range)), expected, range);
+    }
+    assert.equal(e._alignWeatherToTimestamps(stamps, [], '1d'), null);
+});
+
+test('trend weather reaches 90 minutes past the window while points take the nearest reading', () => {
+    const e = engine();
+    Object.assign(e.document, {querySelectorAll: () => []});
+    e.DOCSightWindowShift = {create: () => ({param: () => '2026-10-08T12:20'}), fromParam: value => Date.parse(value + 'Z')};
+    vm.runInContext(fs.readFileSync('app/static/js/trends.js', 'utf8'), e);
+    for (const [range, start, end] of [['1h', '2026-10-08T09:50:00Z', '2026-10-08T13:50:00Z'],
+                                       ['7d', '2026-10-01T10:50:00Z', '2026-10-08T13:50:00Z'],
+                                       ['30d', '2026-09-08T12:20:00Z', '2026-10-08T12:20:00Z']]) {
+        assert.deepEqual({...e._getWeatherRange(range)}, {start, end}, range);
+    }
+});
+
 test('power and SNR bands cover their target ranges without gaps', () => {
     const e = engine();
     for (const zones of [e.DS_POWER_THRESHOLDS, e.DS_SNR_THRESHOLDS, e.US_POWER_THRESHOLDS]) {
@@ -70,6 +85,14 @@ test('power and SNR bands cover their target ranges without gaps', () => {
         assert.ok(bands[0].min <= meta.yMin && bands[bands.length - 1].max >= meta.yMax);
         assert.ok(bands.every(z => ['good', 'tolerated', 'marginal', 'critical'].includes(z.band)));
     }
+});
+
+test('low upstream power is drawn as marginal at most, high upstream power as critical', () => {
+    const e = engine();
+    const bands = e.US_POWER_THRESHOLDS.filter(z => z.band);
+    const below = bands.filter(z => z.max <= 41);
+    assert.ok(below.length > 0 && below.every(z => z.band !== 'critical'));
+    assert.ok(bands.some(z => z.min >= 53 && z.band === 'critical'));
 });
 
 test('dense charts use the full width and move the outer labels inward', () => {
@@ -117,6 +140,43 @@ test('before/after periods count errors per slot from their own start', () => {
     ];
     const start = Date.parse('2026-03-08T00:00:00Z');
     assert.deepEqual(Array.from(e.docsightErrorSlots(rows, start, 4, 60)), [20, null, 15, null]);
+});
+
+test('a counter that is missing for one poll counts no new errors when it returns', () => {
+    const e = engine();
+    const readings = require('./counter-coverage-gap.js');
+    // The whole series; windows that end before the next comparable reading or at a poll
+    // without the counter still reach their last poll; one that starts at such a poll.
+    for (const [from, to, expected] of [[0, 7, [0, null, null, 10, null, null, 10]], [0, 3, [0, null, null]],
+                                        [0, 5, [0, null, null, 10, null]], [4, 7, [null, null, 10]]]) {
+        const window = readings.slice(from, to);
+        assert.deepEqual(Array.from(e.docsightErrorBuckets(window, '1d'), b => b.errors), expected);
+        const start = Date.parse(window[0].timestamp.slice(0, 13) + ':00:00Z');
+        assert.deepEqual(Array.from(e.docsightErrorSlots(window, start, expected.length, 60, 'ds_uncorrectable_errors')), expected);
+    }
+});
+
+test('the hour repeated when clocks go back shares its intervals', () => {
+    const e = engine();
+    const buckets = e.docsightErrorBuckets([
+        row('2026-10-25T02:45:00', 100),
+        row('2026-10-25T02:05:00', 110),
+        row('2026-10-25T02:20:00', 115),
+        row('2026-10-25T03:05:00', 120),
+    ], '6h');
+    assert.deepEqual(Array.from(buckets, b => [b.timestamp.slice(11, 16), b.errors]),
+        [['02:00', 10], ['02:15', 5], ['02:30', null], ['02:45', 0], ['03:00', 5]]);
+});
+
+test('stored polls without the counter or a channel count separate totals but add no interval', () => {
+    const e = engine();
+    const poll = (hour, errors, channels) => Object.assign({timestamp: `2026-10-07T${hour}:05:00`, ds_uncorrectable_channels: channels},
+        errors === undefined ? {} : {ds_uncorrectable_errors: errors});
+    // Older releases stored no channel count, and some summaries no counter at all.
+    const legacy = [poll('08', 100, null), poll('09', 110, null), poll('14', null, null)];
+    assert.deepEqual(Array.from(e.docsightErrorBuckets(legacy, '1d'), b => b.errors), [0, 10]);
+    const omitted = [poll('08', 5000, 2), poll('09', undefined, null), poll('10', 70000, 2), poll('11', 70010, 2)];
+    assert.deepEqual(Array.from(e.docsightErrorBuckets(omitted, '1d'), b => b.errors), [0, null, null, 10]);
 });
 
 test('the interval follows the compared span like the range presets', () => {
@@ -242,22 +302,139 @@ test('an axis on the right leaves less room, so the time labels spread out furth
     assert.ok(px.every((x, i) => i === 0 || x - px[i - 1] >= 78), `${px}`);
 });
 
-test('tooltip titles follow the caller points across a gap', () => {
-    const e = engine();
+function readTooltip(e, chart, idx) {
     const made = [];
     e.document.createElement = () => {
         const el = {style: {}, children: [], textContent: '', appendChild(c) { this.children.push(c); }};
         made.push(el);
         return el;
     };
+    const tooltip = chart.options.plugins[0].hooks;
+    const u = {over: {appendChild() {}, offsetWidth: 500, offsetHeight: 200}, series: chart.options.series,
+        data: chart.data, cursor: {idx, left: 10, top: 10}};
+    tooltip.init[0](u);
+    tooltip.setCursor[0](u);
+    return made;
+}
+
+test('tooltip titles follow the caller points across a gap', () => {
+    const e = engine();
     e.renderChart('chart', ['a', 'b', 'c', 'd'], [{label: 'x', data: [1, 2, 3, 4]}], null, null,
         {times: [0, 60, 120, 6000], tooltipTitles: ['first', 'second', 'third', 'fourth']});
     const chart = e.charts.chart;
     assert.deepEqual(Array.from(chart._docsightOriginal), [0, 1, 2, null, 3]);
-    const tooltip = chart.options.plugins[0].hooks;
-    const u = {over: {appendChild() {}, offsetWidth: 500, offsetHeight: 200}, series: chart.options.series,
-        data: chart.data, cursor: {idx: 4, left: 10, top: 10}};
-    tooltip.init[0](u);
-    tooltip.setCursor[0](u);
-    assert.equal(made.find(el => el.className === 'uplot-tooltip-time').textContent, 'fourth');
+    assert.equal(readTooltip(e, chart, 4).find(el => el.className === 'uplot-tooltip-time').textContent, 'fourth');
+});
+
+test('minGap raises the gap threshold strictly for mixed rollups while real gaps still break and map tooltips', () => {
+    const e = engine();
+    for (const [last, expected] of [[1020, []], [1021, [{start: 120, end: 1021}]]]) {
+        assert.deepEqual(JSON.parse(JSON.stringify(
+            e.docsightTimeSeries(['a', 'b', 'c', 'd'], [{data: [1, 2, 3, 4]}], [0, 60, 120, last], null, 900).gaps
+        )), expected);
+    }
+    // Mixed 15m (900s), 5m (300s) and 1m (60s) rollups under >30d minGap (2700s) plus a 1h gap (3600s).
+    const times = [0, 900, 1800, 2100, 2400, 2460, 2520, 2580, 2640, 2700, 2760, 6360, 6420];
+    const titles = times.map((_, i) => `t${i}`);
+    e.renderChart('chart', titles.map(() => 'x'), [{label: 'Total', data: times.map((_, i) => i + 1)}], 'line', null,
+        {times, minGap: 2700, tooltipTitles: titles});
+    const chart = e.charts.chart;
+    const x = Array.from(chart.data[0]);
+    assert.deepEqual([x[1] - x[0], x[3] - x[2], x[5] - x[4]], [900, 300, 60]);
+    const gapIdx = chart._docsightOriginal.indexOf(null);
+    assert.equal(gapIdx, 11);
+    assert.equal(chart._docsightOriginal.filter(v => v === null).length, 1);
+    assert.equal(chart.data[1][gapIdx], null);
+    const made = readTooltip(e, chart, gapIdx + 1);
+    assert.equal(made.find(el => el.className === 'uplot-tooltip-time').textContent, 't11');
+    assert.ok(made.some(el => el.textContent === 'Total: 12.00'));
+});
+
+test('tooltip stays inside the plot horizontally across cursor positions and narrow plots', () => {
+    const e = engine();
+    e.document.createElement = () => ({style: {}, appendChild() {}});
+    const hooks = e.tooltipPlugin(['12:00']).hooks;
+    let tooltip;
+    const u = {
+        over: {appendChild(el) { tooltip = el; }, offsetWidth: 0, offsetHeight: 200},
+        series: [{}, {label: 'Target', show: true, stroke: '#fff'}],
+        data: [[0], [10]],
+        cursor: {idx: 0, left: 0, top: 80},
+    };
+    hooks.init[0](u);
+    for (const [plotW, tw, left, expected] of [
+        [350, 223, 35, 47],   // left edge: fits right of cursor
+        [350, 223, 140, 0],   // middle: flip goes negative (-95), clamped to 0
+        [350, 223, 315, 80],  // right edge: flips left and fits
+        [350, 223, 370, 127], // past right edge: clamped so right edge stays in plot
+        [180, 223, 90, 0],    // tooltip wider than plot: starts at 0
+    ]) {
+        u.over.offsetWidth = plotW;
+        tooltip.offsetWidth = tw;
+        tooltip.offsetHeight = 60;
+        u.cursor.left = left;
+        hooks.setCursor[0](u);
+        assert.equal(tooltip.style.left, `${expected}px`, `plotW=${plotW} tw=${tw} left=${left}`);
+    }
+});
+
+test('bandPlugin reduces per pixel column, splits polygons at nulls, draws single columns, and hides with its line', () => {
+    const e = engine();
+    for (const [name, xs, min, max, show, expectedPolys, expectedRects] of [
+        ['continuous', [0, 1, 2], [10, 12, 11], [20, 25, 18], true, [[[0, 20], [1, 25], [2, 18], [2, 11], [1, 12], [0, 10]]], []],
+        ['dense pixel columns', [10.1, 10.4, 10.7, 11.2, 12.1], [15, 12, 14, 16, 13], [25, 260, 22, 40, 20], true,
+            [[[10, 260], [11, 40], [12, 20], [12, 13], [11, 14], [10, 12]]], []],
+        ['middle gap', [0, 1, 2, 3, 4], [10, 12, null, 11, 13], [20, 25, null, 18, 22], true,
+            [[[0, 20], [1, 25], [1, 12], [0, 10]], [[3, 18], [4, 22], [4, 13], [3, 11]]], []],
+        ['edge and partial nulls', [0, 1, 2, 3, 4], [null, 10, 12, 14, null], [null, 20, 25, null, null], true,
+            [[[1, 20], [2, 25], [2, 12], [1, 10]]], []],
+        ['isolated bucket', [0, 1, 2], [null, 10, null], [null, 50, null], true, [], [[1, 10, 1, 40]]],
+        ['hidden line', [0, 1], [10, 12], [20, 25], false, [], []],
+    ]) {
+        const polys = [], rects = [];
+        let path = null;
+        const ctx = {
+            save() {}, restore() {}, rect() {}, clip() {}, closePath() {},
+            beginPath() { path = []; },
+            moveTo(x, y) { path.push([x, y]); },
+            lineTo(x, y) { path.push([x, y]); },
+            fill() { polys.push(path); },
+            fillRect(x, y, w, h) { rects.push([x, y, w, h]); },
+        };
+        const u = {
+            ctx, bbox: {left: 0, top: 0, width: 100, height: 100},
+            data: [xs, [], min, max],
+            series: [{}, {show}, {scale: 'y'}, {scale: 'y'}],
+            valToPos: v => v,
+        };
+        e.bandPlugin(2, 3, 'rgba(0,0,0,0.25)', 1).hooks.drawAxes[0](u);
+        assert.deepEqual(polys, expectedPolys, name);
+        assert.deepEqual(rects, expectedRects, name);
+    }
+});
+
+test('zoomed time splits pass plot to xValueCallback and size ticks in O(1) without overlap', () => {
+    const e = engine();
+    const times = Array.from({length: 400}, (_, i) => 1791000000 + i * 3600);
+    const wide = '10/07, 08:00 AM';
+    let calls = 0;
+    const cb = (v, u) => { calls++; return u && u._zoomRange ? wide : '10-07'; };
+    e.renderChart('chart', times.map(() => '10-07'), [{label: 'x', data: times.map(() => 1)}], 'line', null, {
+        times, zoomable: true, xValueCallback: cb,
+    });
+    const axis = e.charts.chart.options.axes[0];
+    const zoom = {min: times[10], max: times[10] + 3 * 86400};
+    const u = {bbox: {width: 500}, _zoomRange: zoom};
+    calls = 0;
+    const splits = Array.from(axis.splits(u, 0, zoom.min, zoom.max));
+    assert.ok(calls <= 4 && splits.length >= 2, `calls=${calls} splits=${splits.length}`);
+    const px = splits.map(t => (t - zoom.min) / (zoom.max - zoom.min) * 500);
+    const minGap = e.estimateLongestLabelWidth([wide], 40) + 18;
+    assert.ok(px.every((x, i) => i === 0 || x - px[i - 1] >= minGap), `overlapping zoomed ticks: ${px}`);
+    assert.deepEqual(Array.from(axis.values(u, splits)), splits.map(() => wide));
+    assert.deepEqual(Array.from(axis.values({_zoomRange: null}, [times[0]])), ['10-07']);
+    e.renderChart('bqm', ['a', 'b'], [{label: 'x', data: [1, 2]}], 'line', null, {
+        xData: [100, 200], zoomable: true, xValueCallback: v => `t:${v}`,
+    });
+    assert.deepEqual(Array.from(e.charts.bqm.options.axes[0].values({}, [100, 200])), ['t:100', 't:200']);
 });

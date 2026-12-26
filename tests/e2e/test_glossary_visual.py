@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 from tests.e2e.support.navigation import open_view
 
 
-SCREENSHOT_DIR = os.path.join(os.path.dirname(__file__), "screenshots", "glossary")
+SCREENSHOT_DIR = os.path.join(os.environ.get("DOCSIGHT_E2E_SCREENSHOT_DIR") or os.path.join(os.path.dirname(__file__), "screenshots"), "glossary")
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -34,7 +34,7 @@ class TestGlossaryVisualDesktop:
         hint = demo_page.locator('#view-dashboard .glossary-hint').first
         hint.click()
         demo_page.wait_for_timeout(300)
-        expect(demo_page.locator('body > .glossary-popover')).to_be_visible()
+        expect(demo_page.locator('#glossary-popover-overlay')).to_be_visible()
         demo_page.screenshot(
             path=os.path.join(SCREENSHOT_DIR, "popover_open.png"),
             full_page=False,

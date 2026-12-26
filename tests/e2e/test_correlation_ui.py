@@ -1336,15 +1336,20 @@ def test_correlation_table_keeps_stable_desktop_columns(demo_page):
 
 def test_correlation_event_type_filter_updates_table_in_browser(demo_page):
     page = demo_page
-    _route_sample_correlation(page)
+    payload = _sample_correlation_data()
+    payload.append({**payload[2], "event_type": "cm_target_unreachable",
+                    "details": {"target_label": "Gateway", "consecutive_timeouts": 5}})
+    _route_correlation(page, payload)
     _open_correlation(page)
 
     event_rows = page.locator('#correlation-tbody tr[data-src="event"]')
-    expect(event_rows).to_have_count(1)
-    expect(event_rows.first.locator(".correlation-cell-details")).to_contain_text("Health Change")
-    expect(page.locator("#correlation-legend .corr-legend-events")).to_contain_text("(1/2)")
+    expect(event_rows).to_have_count(2)
+    expect(event_rows.locator(".correlation-cell-details")).to_have_text(["Target Unreachable", "Health Change"])
+    expect(page.locator("#correlation-legend .corr-legend-events")).to_contain_text("(2/3)")
 
     page.locator("#correlation-legend .corr-event-filter-btn").click()
+    expect(page.locator("#corr-event-popover .corr-event-filter-name")).to_have_text(
+        ["Target Unreachable", "Health Change", "Monitoring Started"])
     page.locator('#corr-event-popover input[data-event-type="health_change"]:not([data-event-severity])').evaluate(
         """
         (checkbox) => {
@@ -1354,8 +1359,12 @@ def test_correlation_event_type_filter_updates_table_in_browser(demo_page):
         """
     )
 
-    expect(event_rows).to_have_count(0)
-    expect(page.locator("#correlation-legend .corr-legend-events")).to_contain_text("(0/2)")
+    expect(event_rows).to_have_count(1)
+    expect(page.locator("#correlation-legend .corr-legend-events")).to_contain_text("(1/3)")
+
+    page.keyboard.press("Escape")
+    page.locator('#correlation-legend [data-metric="events"]').click()
+    expect(_hover_correlation_timestamp(page, payload[2]["timestamp"])).to_contain_text("Event: Target Unreachable")
 
 
 def test_correlation_event_filter_popover_stays_above_the_cards_below_the_chart(demo_page):
@@ -1366,6 +1375,8 @@ def test_correlation_event_filter_popover_stays_above_the_cards_below_the_chart(
     page.locator("#correlation-legend .corr-event-filter-btn").click()
     popover = page.locator("#corr-event-popover")
     expect(popover).to_be_visible()
+    # It is placed next to the gear in the frame it first appears in.
+    page.wait_for_function("() => document.getElementById('corr-event-popover').getBoundingClientRect().top > 0")
 
     layering = popover.evaluate(
         """
@@ -1393,14 +1404,14 @@ def test_correlation_event_filter_popover_stays_above_the_cards_below_the_chart(
                 overlapsTable: rect.bottom > tableRect.top,
                 popoverBottom: rect.bottom,
                 tableTop: tableRect.top,
-                popoverParentTag: node.parentElement && node.parentElement.tagName,
+                inTopLayer: node.matches(':popover-open'),
             };
         }
         """
     )
 
     assert layering["overlapsTable"]
-    assert layering["popoverParentTag"] == "BODY"
+    assert layering["inTopLayer"]
     assert layering["blockers"] == []
 
 
@@ -1595,6 +1606,22 @@ def test_correlation_errors_are_growth_per_interval_and_one_crosshair_shows_all_
     expect(tooltip).to_contain_text("Signal state: Marginal")
 
 
+def test_correlation_tooltip_lists_a_measured_zero_and_leaves_out_an_unreported_snr(demo_page):
+    page = demo_page
+    payload, _weather = _cumulative_error_payload()
+    payload[1]["ds_snr_min"] = None
+    payload[2].update(ds_snr_min=0, us_power_avg=0)
+    _route_correlation(page, payload)
+    _open_correlation(page)
+
+    tooltip_text = _hover_correlation_timestamp(page, payload[1]["timestamp"]).inner_text()
+    assert "DS Power: 2.0 dBmV" in tooltip_text
+    assert "SNR:" not in tooltip_text
+    tooltip_text = _hover_correlation_timestamp(page, payload[2]["timestamp"]).inner_text()
+    assert "SNR: 0.0 dB" in tooltip_text
+    assert "TX Power: 0.0 dBmV" in tooltip_text
+
+
 def test_zoomed_correlation_range_opens_the_evidence_journey_for_the_same_window(demo_page):
     page = demo_page
     _open_correlation(page, expect_table=False)
@@ -1691,3 +1718,26 @@ def test_zoomed_correlation_range_can_start_a_case_with_its_days(demo_page):
     dialog.locator("#add-to-case-submit").click()
     expect(page.locator("#toast")).to_contain_text("“Evening dropouts”")
     assert sent == [{"name": "Evening dropouts", "status": "open", "start_date": days[0], "end_date": days[1]}]
+
+
+def test_correlation_event_filter_works_from_the_keyboard(demo_page):
+    page = demo_page
+    _route_sample_correlation(page)
+    _open_correlation(page)
+
+    gear = page.locator("#correlation-legend .corr-event-filter-btn")
+    assert gear.evaluate("el => el.tagName === 'BUTTON' && !el.closest('[role=button]')")
+    gear.focus()
+    page.keyboard.press("Enter")
+    popover = page.locator("#corr-event-popover")
+    expect(popover).to_be_visible()
+    first = popover.locator("input").first
+    expect(first).to_be_focused()
+    page.keyboard.press("Space")
+    # The filter stays open while it is used, so more types can be changed in a row.
+    expect(page.locator("#correlation-legend .corr-legend-events")).to_contain_text("(0/2)")
+    expect(popover).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(popover).to_be_hidden()
+    expect(page.locator("#correlation-legend .corr-event-filter-btn")).to_be_focused()
+

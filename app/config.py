@@ -3,7 +3,9 @@
 import json
 import logging
 import os
+import secrets
 import stat
+import threading
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet
@@ -30,9 +32,50 @@ DEMO_HIDE_KEYS = {"bqm_url", "speedtest_tracker_url",
                   "mqtt_host", "mqtt_user",
                   "mqtt_topic_prefix", "mqtt_discovery_prefix"}
 HASH_KEYS = {"admin_password"}
+HASH_PREFIXES = ("scrypt:", "pbkdf2:")
 PASSWORD_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
 MODULE_SECRET_KEYS: set[str] = set()
 MODULE_SECRET_OWNERS: dict[str, str] = {}
+
+
+class ConfigValueError(ValueError):
+    """An invalid setting, described in words that are safe to show in the form."""
+
+
+def write_private_file(path: str, value: bytes) -> None:
+    """Atomically replace a private state file with mode 0600."""
+    data_dir = os.path.dirname(path)
+    os.makedirs(data_dir, exist_ok=True)
+    temp_path = f"{path}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+    fd = None
+    try:
+        fd = os.open(
+            temp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            stat.S_IRUSR | stat.S_IWUSR,
+        )
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(value)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        try:
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+            directory_fd = os.open(data_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
 
 
 def parse_config_bool(value) -> bool:
@@ -44,12 +87,25 @@ def parse_config_bool(value) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def parse_disabled_modules(value) -> set[str]:
+    """The module ids in a disabled_modules value: comma-separated text, or a list."""
+    items = value if isinstance(value, list) else str(value or "").split(",")
+    return {module_id for item in items if (module_id := str(item).strip())}
+
+
+def parse_stored_bool(value) -> bool:
+    """Read a stored on/off setting: text through parse_config_bool, anything else by truthiness."""
+    return parse_config_bool(value) if isinstance(value, str) else bool(value)
+
+
 def parse_config_int(value) -> int:
     """Parse a whole number supplied by config, JSON, or form input.
 
     Raises ValueError or TypeError for anything else, including fractional
     numbers, which int() would silently truncate.
     """
+    if isinstance(value, bool):
+        raise TypeError("not a whole number: bool")
     if isinstance(value, float):
         if not value.is_integer():
             raise ValueError(f"not a whole number: {value!r}")
@@ -59,7 +115,8 @@ def parse_config_int(value) -> int:
     raise TypeError(f"not a whole number: {type(value).__name__}")
 
 
-# Integer keys whose stored value was unreadable; each is logged only once.
+# Integer keys (stored values) and env var names whose value was unreadable;
+# each is logged only once.
 _INVALID_INT_WARNED: set[str] = set()
 
 
@@ -244,6 +301,18 @@ BOOL_KEYS = {"demo_mode", "update_check_enabled", "gaming_quality_enabled", "seg
              "speedtest_tls_insecure", "sc_enabled", "sc_trigger_modulation", "sc_trigger_snr",
              "sc_trigger_error_spike", "sc_trigger_health", "sc_trigger_packet_loss"}
 
+_MODULE_EXTENSIBLE_SCHEMA = (DEFAULTS, SECRET_KEYS, PRIVATE_KEYS, INT_KEYS, BOOL_KEYS)
+_CORE_SCHEMA = tuple(registry.copy() for registry in _MODULE_EXTENSIBLE_SCHEMA)
+
+
+def reset_module_config_schema() -> None:
+    """Drop config schema registered by modules, so a new app starts from the core schema."""
+    for registry, core in zip(_MODULE_EXTENSIBLE_SCHEMA, _CORE_SCHEMA):
+        registry.clear()
+        registry.update(core)
+    set_module_secret_registry(set(), {})
+
+
 URL_KEYS = {"modem_url", "bqm_url", "speedtest_tracker_url", "notify_webhook_url", "notify_apprise_url"}
 _ALLOWED_URL_SCHEMES = {"http", "https"}
 
@@ -256,8 +325,13 @@ class ConfigManager:
         self.config_path = os.path.join(data_dir, "config.json")
         self._key_path = os.path.join(data_dir, ".config_key")
         self._file_config = {}
+        self._lock = threading.RLock()
         self._fernet = self._init_fernet()
         self._load()
+
+    def locked(self):
+        """Hold while reading values that must come from the same saved state."""
+        return self._lock
 
     def _init_fernet(self):
         """Load or generate encryption key."""
@@ -267,12 +341,7 @@ class ConfigManager:
                 key = f.read().strip()
         else:
             key = Fernet.generate_key()
-            with open(self._key_path, "wb") as f:
-                f.write(key)
-            try:
-                os.chmod(self._key_path, stat.S_IRUSR | stat.S_IWUSR)
-            except OSError:
-                pass
+            write_private_file(self._key_path, key)
             log.info("Generated new encryption key")
         return Fernet(key)
 
@@ -292,19 +361,26 @@ class ConfigManager:
             # Value is likely plaintext (pre-encryption migration)
             return value
 
+    def reload(self):
+        """Re-read the encryption key and config.json, for example after a restore."""
+        with self._lock:
+            self._fernet = self._init_fernet()
+            self._load()
+
     def _load(self):
         """Load config.json if it exists. Migrates legacy fritz_* keys to modem_*."""
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r") as f:
-                    self._file_config = json.load(f)
-                log.info("Loaded config from %s", self.config_path)
-                self._migrate_legacy_keys()
-            except Exception as e:
-                log.warning("Failed to load config.json: %s", e)
-                self._file_config = {}
-        else:
-            log.info("No config.json found, using defaults/env")
+        with self._lock:
+            if os.path.exists(self.config_path):
+                try:
+                    with open(self.config_path, "r") as f:
+                        self._file_config = json.load(f)
+                    log.info("Loaded config from %s", self.config_path)
+                    self._migrate_legacy_keys()
+                except Exception as e:
+                    log.warning("Failed to load config.json: %s", e)
+                    self._file_config = {}
+            else:
+                log.info("No config.json found, using defaults/env")
 
     def _migrate_legacy_keys(self):
         """Migrate fritz_* config keys to modem_* (backwards compatibility)."""
@@ -318,8 +394,7 @@ class ConfigManager:
                 migrated = True
         if migrated:
             try:
-                with open(self.config_path, "w") as f:
-                    json.dump(self._file_config, f, indent=2)
+                write_private_file(self.config_path, json.dumps(self._file_config, indent=2).encode())
                 log.info("Migrated legacy fritz_* keys to modem_*")
             except Exception as e:
                 log.warning("Failed to save migrated config: %s", e)
@@ -330,6 +405,13 @@ class ConfigManager:
             return ""
         return DEFAULTS["disabled_modules"]
 
+    def get_disabled_modules(self) -> set[str]:
+        return parse_disabled_modules(self.get("disabled_modules"))
+
+    def save_disabled_modules(self, module_ids, **updates):
+        """Save the disabled module ids, together with any other updates."""
+        self.save({"disabled_modules": ",".join(sorted(module_ids)), **updates})
+
     def get(self, key, default=None):
         """Get config value: env var > legacy env var > config.json > default.
         Secret keys from config.json are decrypted transparently."""
@@ -339,10 +421,16 @@ class ConfigManager:
             env_val = os.environ.get(env_name)
             if env_val is not None and env_val != "":
                 if key in INT_KEYS:
-                    return int(env_val)
-                if key in BOOL_KEYS:
-                    return env_val.lower() in ("true", "1", "yes", "on")
-                return env_val
+                    try:
+                        return int(env_val)
+                    except ValueError:
+                        if env_name not in _INVALID_INT_WARNED:
+                            _INVALID_INT_WARNED.add(env_name)
+                            log.warning("Ignoring an invalid integer environment variable; using the stored value or default")
+                elif key in BOOL_KEYS:
+                    return parse_config_bool(env_val)
+                else:
+                    return env_val
         # Check deprecated FRITZ_* env vars as fallback
         legacy_env = _LEGACY_ENV_MAP.get(key)
         if legacy_env:
@@ -350,31 +438,37 @@ class ConfigManager:
             if env_val is not None and env_val != "":
                 return env_val
 
-        if key in self._file_config:
-            val = self._file_config[key]
-            if key in INT_KEYS and not isinstance(val, int):
-                if val == "" or val is None:
-                    return default if default is not None else 0
-                # Unreadable values (hand edits, older versions) use the key's default.
-                try:
-                    return parse_config_int(val)
-                except (ValueError, TypeError, OverflowError):
-                    if key not in _INVALID_INT_WARNED:
-                        _INVALID_INT_WARNED.add(key)
-                        # Key names stay out of logs, like elsewhere in config handling.
-                        log.warning("Ignoring an invalid stored integer setting; using its default")
-                    return default if default is not None else DEFAULTS.get(key, 0)
-            if key in HASH_KEYS:
-                # Return werkzeug hash as-is; legacy Fernet-encrypted values get decrypted
-                if val and (val.startswith("scrypt:") or val.startswith("pbkdf2:")):
-                    return val
-                return self._decrypt(val)
-            if is_secret_key(key) or key in PRIVATE_KEYS:
-                return self._decrypt(val)
-            return val
+        with self._lock:
+            if key in self._file_config:
+                val = self._file_config[key]
+                # Other types stay as stored: TLS readers parse them strictly, the rest by truthiness.
+                if key in BOOL_KEYS and isinstance(val, str):
+                    return parse_config_bool(val)
+                if key in INT_KEYS and (isinstance(val, bool) or not isinstance(val, int)):
+                    if val == "" or val is None:
+                        if default is not None:
+                            return default
+                        return DEFAULTS[key] if key == "notify_cooldown" else 0
+                    # Unreadable values (hand edits, older versions) use the key's default.
+                    try:
+                        return parse_config_int(val)
+                    except (ValueError, TypeError, OverflowError):
+                        if key not in _INVALID_INT_WARNED:
+                            _INVALID_INT_WARNED.add(key)
+                            # Key names stay out of logs, like elsewhere in config handling.
+                            log.warning("Ignoring an invalid stored integer setting; using its default")
+                        return default if default is not None else DEFAULTS.get(key, 0)
+                if key in HASH_KEYS:
+                    # Return werkzeug hash as-is; legacy Fernet-encrypted values get decrypted
+                    if val and val.startswith(HASH_PREFIXES):
+                        return val
+                    return self._decrypt(val)
+                if is_secret_key(key) or key in PRIVATE_KEYS:
+                    return self._decrypt(val)
+                return val
 
-        if key == "disabled_modules":
-            return self._get_default_disabled_modules()
+            if key == "disabled_modules":
+                return self._get_default_disabled_modules()
 
         if default is not None:
             return default
@@ -382,36 +476,57 @@ class ConfigManager:
 
     def has_stored_value(self, key):
         """Return whether config.json contains this key, excluding defaults/env."""
-        return key in self._file_config
+        with self._lock:
+            return key in self._file_config
 
     @staticmethod
-    def _validate_url(key, value):
-        """Validate that URL keys use http or https scheme only."""
-        if not value:
-            return
-        parsed = urlparse(value)
-        if parsed.scheme not in _ALLOWED_URL_SCHEMES:
-            raise ValueError(
-                f"Invalid URL scheme '{parsed.scheme}' for {key}. "
-                f"Only http and https are allowed."
-            )
+    def _url_error(key, value):
+        """Why a URL value is invalid, or None. Only http and https are allowed."""
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            return f"{key} is not a valid URL"
+        try:
+            scheme = urlparse(value).scheme
+        except ValueError:
+            return f"{key} is not a valid URL"
+        if scheme not in _ALLOWED_URL_SCHEMES:
+            return f"Invalid URL scheme '{scheme}' for {key}. Only http and https are allowed."
+        return None
 
-    def save(self, data):
-        """Save config values to config.json. Passwords are encrypted."""
-        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-
-        # Validate URL keys before any mutation
+    def validation_error(self, data):
+        """The form message for the first invalid value in data, or None."""
         for key in URL_KEYS:
-            if key in data and data[key]:
-                self._validate_url(key, data[key])
-
-        # Integer keys only accept whole numbers; an empty value still means unset
+            if key in data and (error := self._url_error(key, data[key])):
+                return error
+        for key in MODULE_SECRET_KEYS | SECRET_KEYS | HASH_KEYS | PRIVATE_KEYS:
+            if key in data and data[key] not in (None, "") and not isinstance(data[key], str):
+                return f"{key} must be text"
         for key in INT_KEYS:
             if key in data and data[key] not in ("", None):
                 try:
-                    data[key] = parse_config_int(data[key])
+                    parse_config_int(data[key])
                 except (ValueError, TypeError, OverflowError):
-                    raise ValueError(f"{key} must be a whole number") from None
+                    return f"{key} must be a whole number"
+        modules = data.get("disabled_modules")
+        if isinstance(modules, list) and any("," in str(item) for item in modules):
+            return "disabled_modules entries must not contain a comma"
+        return None
+
+    def save(self, data):
+        """Save config values to config.json. Passwords are encrypted.
+
+        Invalid values raise ConfigValueError with a message meant for the form.
+        """
+        with self._lock:
+            self._save(dict(data))
+
+    def _save(self, data):
+        if error := self.validation_error(data):
+            raise ConfigValueError(error)
+        for key in INT_KEYS:  # an empty value still means unset
+            if key in data and data[key] not in ("", None):
+                data[key] = parse_config_int(data[key])
 
         # Don't overwrite passwords with the mask placeholder
         for key in MODULE_SECRET_KEYS | SECRET_KEYS | HASH_KEYS:
@@ -427,7 +542,7 @@ class ConfigManager:
         # Hash password keys (admin_password) before storing
         for key in HASH_KEYS:
             if key in data and data[key]:
-                if not (data[key].startswith("scrypt:") or data[key].startswith("pbkdf2:")):
+                if not data[key].startswith(HASH_PREFIXES):
                     data[key] = generate_password_hash(data[key])
 
         # Encrypt secret and private values before storing. Private values stay
@@ -436,37 +551,28 @@ class ConfigManager:
             if key in data and data[key]:
                 data[key] = self._encrypt(data[key])
 
-        # Merge with existing config
-        self._file_config.update(data)
+        new_config = dict(self._file_config)
+        new_config.update(data)
 
-        # Cast int keys
         for key in INT_KEYS:
-            if key in self._file_config:
+            if key in new_config:
                 try:
-                    self._file_config[key] = parse_config_int(self._file_config[key])
+                    new_config[key] = parse_config_int(new_config[key])
                 except (ValueError, TypeError, OverflowError):
                     pass
 
-        # Cast bool keys
         for key in BOOL_KEYS:
-            if key in self._file_config:
-                val = self._file_config[key]
-                if isinstance(val, str):
-                    self._file_config[key] = val.lower() in ("true", "1", "yes", "on")
+            if key in new_config and isinstance(new_config[key], str):
+                new_config[key] = parse_config_bool(new_config[key])
 
-        with open(self.config_path, "w") as f:
-            json.dump(self._file_config, f, indent=2)
-        try:
-            os.chmod(self.config_path, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
+        write_private_file(self.config_path, json.dumps(new_config, indent=2).encode())
+        self._file_config = new_config
         log.info("Config saved to %s", self.config_path)
 
     def is_configured(self):
         """True if modem type was explicitly saved (setup completed) or demo mode."""
-        if self.is_demo_mode():
-            return True
-        return "modem_type" in self._file_config
+        with self._lock:
+            return self.is_demo_mode() or "modem_type" in self._file_config
 
     def is_demo_mode(self):
         """True if DEMO_MODE is enabled."""
@@ -474,8 +580,7 @@ class ConfigManager:
 
     def is_demo_mode_forced(self):
         """True when the environment, rather than config.json, enables demo mode."""
-        value = os.environ.get(ENV_MAP["demo_mode"], "")
-        return value.lower() in ("true", "1", "yes", "on")
+        return parse_config_bool(os.environ.get(ENV_MAP["demo_mode"]))
 
     def is_update_check_enabled(self):
         """True if release update checks against GitHub are enabled."""
@@ -494,15 +599,8 @@ class ConfigManager:
         return bool(self.get("bqm_url")) or self.is_demo_mode()
 
     def _get_bool(self, key):
-        """Get a config value and coerce it to bool.
-
-        Handles both native bool values and string representations
-        from web form submissions or environment variables.
-        """
-        val = self.get(key)
-        if isinstance(val, str):
-            return val.lower() in ("true", "1", "yes")
-        return bool(val)
+        """Get a config value as bool, also for keys of modules that are not loaded."""
+        return parse_stored_bool(self.get(key))
 
     def is_gaming_quality_enabled(self):
         """True if gaming quality index is enabled, or demo mode is active."""
@@ -554,19 +652,20 @@ class ConfigManager:
         """Return all config values as dict.
         If mask_secrets=True, password fields show a mask instead of real values.
         In demo mode, private integration URLs/hosts are hidden."""
-        demo = self.is_demo_mode()
         result = {}
-        for key in DEFAULTS:
-            val = self.get(key)
-            if mask_secrets and demo and key in PRIVATE_KEYS:
-                result[key] = ""
-            elif mask_secrets and (
-                key in SECRET_KEYS or key in MODULE_SECRET_KEYS or key in HASH_KEYS
-            ) and val:
-                result[key] = PASSWORD_MASK
-            elif mask_secrets and demo and key in DEMO_HIDE_KEYS:
-                result[key] = ""
-            else:
-                result[key] = val
+        with self._lock:
+            demo = self.is_demo_mode()
+            for key in DEFAULTS:
+                val = self.get(key)
+                if mask_secrets and demo and key in PRIVATE_KEYS:
+                    result[key] = ""
+                elif mask_secrets and (
+                    key in SECRET_KEYS or key in MODULE_SECRET_KEYS or key in HASH_KEYS
+                ) and val:
+                    result[key] = PASSWORD_MASK
+                elif mask_secrets and demo and key in DEMO_HIDE_KEYS:
+                    result[key] = ""
+                else:
+                    result[key] = val
         result["data_dir"] = os.environ.get("DATA_DIR", self.data_dir)
         return result

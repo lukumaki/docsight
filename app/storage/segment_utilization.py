@@ -1,25 +1,18 @@
 """Segment utilization storage (standalone, not a core mixin)."""
 
 from app.storage.migrations import SEGMENT_MIGRATIONS, run_migrations
-from app.storage.sqlite import open_read, write_transaction
-import threading
+from app.storage.sqlite import bulk_write, open_read, write_transaction
 from datetime import datetime, timedelta, timezone
+
+from app.tz import UTC_FMT, normalize_range_ts, parse_iso_utc, parse_utc_strict, utc_cutoff, utc_now
 
 
 EVENT_DEFAULT_THRESHOLD = 80
 EVENT_DEFAULT_MIN_MINUTES = 3
 
 
-def _parse_ts(ts):
-    """Parse DOCSight's ISO timestamp strings into aware UTC datetimes."""
-    if not ts:
-        return None
-    try:
-        if ts.endswith("Z"):
-            return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        return datetime.fromisoformat(ts)
-    except (ValueError, TypeError):
-        return None
+def _bucket_start(dt, bucket_minutes):
+    return dt.replace(minute=dt.minute // bucket_minutes * bucket_minutes, second=0, microsecond=0)
 
 
 def _minutes_between(start_dt, end_dt):
@@ -27,25 +20,15 @@ def _minutes_between(start_dt, end_dt):
     return int(round((end_dt - start_dt).total_seconds() / 60.0))
 
 
-def _normalize_range_ts(ts, separator="T"):
-    """Accept either ISO 'T' or legacy space-separated timestamps for queries."""
-    if not ts or len(ts) < 19:
-        return ts
-    if ts[10] not in ("T", " "):
-        return ts
-    return ts[:10] + separator + ts[11:]
-
-
 class SegmentUtilizationStorage:
     """Standalone storage for cable segment utilization data.
 
     Uses the shared core DB (same db_path), creates its own table.
-    Thread-safe via a lock on write operations.
+    Writes go through write_transaction, which serializes every writer of the file.
     """
 
     def __init__(self, db_path):
         self.db_path = db_path
-        self._lock = threading.Lock()
         self._ensure_table()
 
     def _ensure_table(self):
@@ -53,22 +36,32 @@ class SegmentUtilizationStorage:
 
     def save(self, ds_total, us_total, ds_own, us_own):
         """Store a utilization sample with the current UTC timestamp."""
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts = utc_now()
         self.save_at(ts, ds_total, us_total, ds_own, us_own)
 
     def save_at(self, ts, ds_total, us_total, ds_own, us_own):
         """Store a utilization sample at a specific timestamp (ISO format). Skips duplicates."""
-        with self._lock:
-            with write_transaction(self.db_path) as conn:
-                conn.execute(
-                    "INSERT OR IGNORE INTO segment_utilization (timestamp, ds_total, us_total, ds_own, us_own) VALUES (?, ?, ?, ?, ?)",
-                    (ts, ds_total, us_total, ds_own, us_own),
-                )
+        with write_transaction(self.db_path) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO segment_utilization (timestamp, ds_total, us_total, ds_own, us_own) VALUES (?, ?, ?, ?, ?)",
+                (ts, ds_total, us_total, ds_own, us_own),
+            )
+
+    def save_batch(self, rows):
+        """Store (timestamp, ds_total, us_total, ds_own, us_own) samples in one transaction.
+
+        Skips duplicates; returns the number of inserted rows.
+        """
+        return bulk_write(
+            self.db_path,
+            "INSERT OR IGNORE INTO segment_utilization (timestamp, ds_total, us_total, ds_own, us_own) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
 
     def get_range(self, start_ts, end_ts):
         """Return records within a time range, sorted by timestamp ascending."""
-        start_ts = _normalize_range_ts(start_ts, "T")
-        end_ts = _normalize_range_ts(end_ts, "T")
+        start_ts = normalize_range_ts(start_ts, "T")
+        end_ts = normalize_range_ts(end_ts, "T")
         with open_read(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT timestamp, ds_total, us_total, ds_own, us_own FROM segment_utilization WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp",
@@ -87,8 +80,8 @@ class SegmentUtilizationStorage:
 
     def get_stats(self, start_ts, end_ts):
         """Return min/max/avg statistics for the given time range."""
-        start_ts = _normalize_range_ts(start_ts, "T")
-        end_ts = _normalize_range_ts(end_ts, "T")
+        start_ts = normalize_range_ts(start_ts, "T")
+        end_ts = normalize_range_ts(end_ts, "T")
         with open_read(self.db_path) as conn:
             row = conn.execute(
                 """SELECT
@@ -113,33 +106,29 @@ class SegmentUtilizationStorage:
 
         Before data is downsampled, materialize saturation events at default
         parameters (threshold=80%, min_minutes=3) so that peaks are preserved
-        for the long-term events view even after sample averaging.
+        for the long-term events view even after sample averaging. The fine
+        cutoff moves back to the bucket where an event it runs through starts,
+        so that event stays raw until it is stored whole on a later run.
 
         Returns total number of rows removed by aggregation.
         """
         now = datetime.now(timezone.utc)
-        removed = 0
+        cutoff = _bucket_start(now - timedelta(days=fine_after_days), fine_bucket_min)
+        events = self._detect_events()
+        for ev in sorted(events, key=lambda e: e["start"], reverse=True):
+            if ev["start"] < cutoff.strftime(UTC_FMT) <= ev["end"]:
+                cutoff = _bucket_start(parse_iso_utc(ev["start"]), fine_bucket_min)
+        fine_cutoff = cutoff.strftime(UTC_FMT)
+        # Materialize events BEFORE we lose raw peaks to averaging.
+        self.materialize_events_before(fine_cutoff, events=events)
 
-        # Materialize events BEFORE we lose raw peaks to averaging. Use the
-        # earliest cutoff (fine) so any data that's about to be aggregated is
-        # inspected first.
-        fine_cutoff = (now - timedelta(days=fine_after_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.materialize_events_before(fine_cutoff)
-
-        tiers = [
-            (coarse_after_days, coarse_bucket_min),  # coarse first (older data)
-            (fine_after_days, fine_bucket_min),
-        ]
-
-        for after_days, bucket_min in tiers:
-            cutoff = (now - timedelta(days=after_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            removed += self._downsample_range(cutoff, bucket_min)
-
-        return removed
+        coarse_cutoff = (now - timedelta(days=coarse_after_days)).strftime(UTC_FMT)
+        removed = self._downsample_range(coarse_cutoff, coarse_bucket_min)  # coarse first (older data)
+        return removed + self._downsample_range(fine_cutoff, fine_bucket_min)
 
     def materialize_events_before(self, before_ts,
                                   threshold=EVENT_DEFAULT_THRESHOLD,
-                                  min_minutes=EVENT_DEFAULT_MIN_MINUTES):
+                                  min_minutes=EVENT_DEFAULT_MIN_MINUTES, events=None):
         """Detect saturation events ending before ``before_ts`` and persist them.
 
         Invoked ahead of downsampling so peak samples drive event records that
@@ -148,14 +137,10 @@ class SegmentUtilizationStorage:
 
         Returns the number of newly inserted event rows.
         """
-        before_ts = _normalize_range_ts(before_ts, "T")
-        rows = self.get_range("2000-01-01T00:00:00Z", before_ts)
-        if not rows:
-            return 0
-
-        events = []
-        events.extend(self._detect_runs(rows, "ds_total", "ds_own", "downstream", threshold, min_minutes))
-        events.extend(self._detect_runs(rows, "us_total", "us_own", "upstream", threshold, min_minutes))
+        before_ts = normalize_range_ts(before_ts, "T")
+        if events is None:
+            # All samples, so a run that goes on past ``before_ts`` is seen with its true end.
+            events = self._detect_events(threshold=threshold, min_minutes=min_minutes)
         # Only materialize runs that are fully inside the historical window.
         # Ongoing runs that extend past ``before_ts`` are still visible via
         # live detection on raw data and would just be duplicates here.
@@ -164,28 +149,27 @@ class SegmentUtilizationStorage:
             return 0
 
         inserted = 0
-        with self._lock:
-            with write_transaction(self.db_path) as conn:
-                for ev in events:
-                    cur = conn.execute(
-                        "INSERT OR IGNORE INTO segment_utilization_events "
-                        "(direction, start_ts, end_ts, duration_minutes, peak_total, peak_own, "
-                        " peak_neighbor_load, confidence, threshold, min_minutes) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            ev["direction"], ev["start"], ev["end"], ev["duration_minutes"],
-                            ev["peak_total"], ev["peak_own"], ev["peak_neighbor_load"],
-                            ev["confidence"], threshold, min_minutes,
-                        ),
-                    )
-                    if cur.rowcount:
-                        inserted += 1
+        with write_transaction(self.db_path) as conn:
+            for ev in events:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO segment_utilization_events "
+                    "(direction, start_ts, end_ts, duration_minutes, peak_total, peak_own, "
+                    " peak_neighbor_load, confidence, threshold, min_minutes) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ev["direction"], ev["start"], ev["end"], ev["duration_minutes"],
+                        ev["peak_total"], ev["peak_own"], ev["peak_neighbor_load"],
+                        ev["confidence"], threshold, min_minutes,
+                    ),
+                )
+                if cur.rowcount:
+                    inserted += 1
         return inserted
 
     def _load_materialized_events(self, start_ts, end_ts, threshold, min_minutes):
         """Return materialized events that fall within the requested range."""
-        start_ts = _normalize_range_ts(start_ts, "T")
-        end_ts = _normalize_range_ts(end_ts, "T")
+        start_ts = normalize_range_ts(start_ts, "T")
+        end_ts = normalize_range_ts(end_ts, "T")
         with open_read(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT direction, start_ts, end_ts, duration_minutes, peak_total, peak_own, "
@@ -212,52 +196,53 @@ class SegmentUtilizationStorage:
 
     def _downsample_range(self, before_ts, bucket_minutes):
         """Aggregate all samples before before_ts into bucket_minutes-wide averages."""
-        with self._lock:
-            with write_transaction(self.db_path) as conn:
-                # Bucket key: floor minute to nearest bucket boundary
-                # timestamp format: 2025-03-02T14:23:45Z
-                # substr(timestamp,1,14) = "2025-03-02T14:"
-                # substr(timestamp,15,2) = "23" (minutes)
-                bucket_expr = (
-                    "substr(timestamp,1,14) || "
-                    f"printf('%02d', (CAST(substr(timestamp,15,2) AS INTEGER) / {bucket_minutes}) * {bucket_minutes}) || "
-                    "':00Z'"
+        # Only whole buckets: a bucket cut at the cutoff would be averaged twice.
+        before_ts = _bucket_start(parse_utc_strict(before_ts), bucket_minutes).strftime(UTC_FMT)
+        with write_transaction(self.db_path) as conn:
+            # Bucket key: floor minute to nearest bucket boundary
+            # timestamp format: 2025-03-02T14:23:45Z
+            # substr(timestamp,1,14) = "2025-03-02T14:"
+            # substr(timestamp,15,2) = "23" (minutes)
+            bucket_expr = (
+                "substr(timestamp,1,14) || "
+                f"printf('%02d', (CAST(substr(timestamp,15,2) AS INTEGER) / {bucket_minutes}) * {bucket_minutes}) || "
+                "':00Z'"
+            )
+
+            # Find buckets with >1 sample (only those need aggregation)
+            rows = conn.execute(
+                f"SELECT {bucket_expr} as bucket_ts, "
+                "AVG(ds_total) as ds_total, AVG(us_total) as us_total, "
+                "AVG(ds_own) as ds_own, AVG(us_own) as us_own, "
+                "COUNT(*) as cnt "
+                "FROM segment_utilization "
+                "WHERE timestamp < ? "
+                f"GROUP BY bucket_ts HAVING cnt > 1",
+                (before_ts,),
+            ).fetchall()
+
+            if not rows:
+                return 0
+
+            # Delete all rows in affected buckets, then insert averages
+            removed = 0
+            for row in rows:
+                bucket_ts = row["bucket_ts"]
+                next_bucket_ts = (parse_utc_strict(bucket_ts) + timedelta(minutes=bucket_minutes)).strftime(UTC_FMT)
+                conn.execute(
+                    "DELETE FROM segment_utilization WHERE timestamp >= ? AND timestamp < ?",
+                    (bucket_ts, next_bucket_ts),
                 )
+                deleted = conn.execute("SELECT changes()").fetchone()[0]
+                conn.execute(
+                    "INSERT OR IGNORE INTO segment_utilization "
+                    "(timestamp, ds_total, us_total, ds_own, us_own) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (bucket_ts, row["ds_total"], row["us_total"], row["ds_own"], row["us_own"]),
+                )
+                removed += deleted - 1  # -1 because we re-inserted one averaged row
 
-                # Find buckets with >1 sample (only those need aggregation)
-                rows = conn.execute(
-                    f"SELECT {bucket_expr} as bucket_ts, "
-                    "AVG(ds_total) as ds_total, AVG(us_total) as us_total, "
-                    "AVG(ds_own) as ds_own, AVG(us_own) as us_own, "
-                    "COUNT(*) as cnt "
-                    "FROM segment_utilization "
-                    "WHERE timestamp < ? "
-                    f"GROUP BY bucket_ts HAVING cnt > 1",
-                    (before_ts,),
-                ).fetchall()
-
-                if not rows:
-                    return 0
-
-                # Delete all rows in affected buckets, then insert averages
-                removed = 0
-                for row in rows:
-                    bucket_ts = row["bucket_ts"]
-                    conn.execute(
-                        f"DELETE FROM segment_utilization "
-                        f"WHERE timestamp < ? AND {bucket_expr} = ?",
-                        (before_ts, bucket_ts),
-                    )
-                    deleted = conn.execute("SELECT changes()").fetchone()[0]
-                    conn.execute(
-                        "INSERT OR IGNORE INTO segment_utilization "
-                        "(timestamp, ds_total, us_total, ds_own, us_own) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (bucket_ts, row["ds_total"], row["us_total"], row["ds_own"], row["us_own"]),
-                    )
-                    removed += deleted - 1  # -1 because we re-inserted one averaged row
-
-                return removed
+            return removed
 
     def get_events(self, start_ts, end_ts, threshold=EVENT_DEFAULT_THRESHOLD,
                    min_minutes=EVENT_DEFAULT_MIN_MINUTES):
@@ -275,12 +260,7 @@ class SegmentUtilizationStorage:
         samples. A gap greater than ~90s between adjacent samples breaks a
         raw run.
         """
-        rows = self.get_range(start_ts, end_ts)
-        detected = []
-        if rows:
-            detected.extend(self._detect_runs(rows, "ds_total", "ds_own", "downstream", threshold, min_minutes))
-            detected.extend(self._detect_runs(rows, "us_total", "us_own", "upstream", threshold, min_minutes))
-
+        detected = self._detect_events(start_ts, end_ts, threshold, min_minutes)
         stored = self._load_materialized_events(start_ts, end_ts, threshold, min_minutes)
 
         merged = {}
@@ -291,6 +271,15 @@ class SegmentUtilizationStorage:
             merged[(ev["direction"], ev["start"])] = ev
 
         return sorted(merged.values(), key=lambda e: (e["start"], e["direction"]))
+
+    def _detect_events(self, start_ts="2000-01-01T00:00:00Z", end_ts="9999-12-31T23:59:59Z",
+                       threshold=EVENT_DEFAULT_THRESHOLD, min_minutes=EVENT_DEFAULT_MIN_MINUTES):
+        """Downstream and upstream runs in the samples from start_ts to end_ts."""
+        rows = self.get_range(start_ts, end_ts)
+        return [
+            *self._detect_runs(rows, "ds_total", "ds_own", "downstream", threshold, min_minutes),
+            *self._detect_runs(rows, "us_total", "us_own", "upstream", threshold, min_minutes),
+        ]
 
     @staticmethod
     def _detect_runs(rows, total_key, own_key, direction, threshold, min_minutes):
@@ -322,7 +311,7 @@ class SegmentUtilizationStorage:
         for row in rows:
             total = row.get(total_key)
             ts_str = row["timestamp"]
-            dt = _parse_ts(ts_str)
+            dt = parse_iso_utc(ts_str)
             if total is None or dt is None:
                 flush()
                 run = []
@@ -347,10 +336,11 @@ class SegmentUtilizationStorage:
 
     def cleanup(self, days=365):
         """Delete records older than the given number of days. Returns count deleted."""
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with self._lock:
-            with write_transaction(self.db_path) as conn:
-                cursor = conn.execute(
-                    "DELETE FROM segment_utilization WHERE timestamp < ?", (cutoff,)
-                )
-                return cursor.rowcount
+        cutoff = utc_cutoff(days=days)
+        with write_transaction(self.db_path) as conn:
+            cursor = conn.execute(
+                "DELETE FROM segment_utilization WHERE timestamp < ?", (cutoff,)
+            )
+            deleted = cursor.rowcount
+            conn.execute("DELETE FROM segment_utilization_events WHERE end_ts < ?", (cutoff,))
+            return deleted

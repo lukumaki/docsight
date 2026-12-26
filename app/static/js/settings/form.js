@@ -1,5 +1,5 @@
 'use strict';
-DOCSightSettings.form = function({state, showsSaveFooter}) {
+DOCSightSettings.form = function({state, showsSaveFooter, revealField}) {
 /* ── Toast ── */
 var toastTimer = null;
 function showToast(msg, ok) {
@@ -10,13 +10,34 @@ function showToast(msg, ok) {
     toastTimer = setTimeout(function() { el.classList.remove('show'); }, 3000);
 }
 
+/* The loading/ok/fail line under a test or backup button. */
+function showTestResult(el, state, text) {
+    el.className = 'test-result test-' + state;
+    el.style.display = 'flex';
+    el.textContent = '';
+    var mark = document.createElement('span');
+    mark.textContent = {loading: '\u23F3', ok: '\u2713', warn: '!', fail: '\u2717'}[state];
+    if (state === 'ok') mark.className = 'check-icon';
+    el.appendChild(mark);
+    el.appendChild(document.createTextNode(' ' + text));
+}
+
+/* Calls fn(key, toggle, input, eventKey) for each notification cooldown row;
+   key is "event:severity" for rows with a severity. */
+function forEachCooldownRow(fn) {
+    document.querySelectorAll('.notify-event-row').forEach(function(row) {
+        var eventKey = row.getAttribute('data-event');
+        var severity = row.getAttribute('data-severity');
+        fn(severity ? eventKey + ':' + severity : eventKey,
+            row.querySelector('.notify-toggle'), row.querySelector('.notify-cooldown-input'), eventKey);
+    });
+}
+
 /* ── Form Data ── */
 var MASK = '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022';
 var SECRET_FIELDS = ['modem_password', 'mqtt_password', 'admin_password', 'speedtest_tracker_token', 'notify_webhook_token', 'notify_apprise_key', 'notify_apprise_token', 'notify_pwa_push_vapid_private_key']
-    .concat(typeof MODULE_SECRET_FIELDS !== 'undefined' ? MODULE_SECRET_FIELDS : []);
-var SAVED_SECRET_FIELDS = typeof SAVED_MODULE_SECRET_FIELDS !== 'undefined'
-    ? SAVED_MODULE_SECRET_FIELDS
-    : [];
+    .concat(MODULE_SECRET_FIELDS);
+var SAVED_SECRET_FIELDS = SAVED_MODULE_SECRET_FIELDS;
 
 function _isConfigSecretField(inp) {
     return !!(
@@ -35,6 +56,7 @@ function getFormData() {
     var form = document.getElementById('settings-form');
     var data = {};
     form.querySelectorAll('input:not(#theme-toggle-appearance):not(#isp_other_input):not(.notify-toggle):not(.notify-cooldown-input):not(.module-toggle-input), select:not(#isp_select), textarea').forEach(function(inp) {
+        if (!inp.name) return;  // one-off action inputs, such as the restore file, are no settings
         if (inp.type === 'checkbox') {
             data[inp.name] = inp.checked ? inp.value : 'false';
             return;
@@ -58,12 +80,7 @@ function getFormData() {
     }
     data.theme = document.documentElement.getAttribute('data-theme') || 'dark';
     var cooldowns = {};
-    document.querySelectorAll('.notify-event-row').forEach(function(row) {
-        var eventKey = row.getAttribute('data-event');
-        var severity = row.getAttribute('data-severity') || '';
-        var key = severity ? eventKey + ':' + severity : eventKey;
-        var toggle = row.querySelector('.notify-toggle');
-        var inp = row.querySelector('.notify-cooldown-input');
+    forEachCooldownRow(function(key, toggle, inp) {
         if (!toggle.checked) {
             cooldowns[key] = 0;
         } else if (inp.value.trim() !== '') {
@@ -99,7 +116,6 @@ function _shouldTreatSavedSecretEventAsUserEdit(e) {
 
 /* ── Timezone Hint ── */
 function initTimezoneHint() {
-    if (typeof serverOffsetMin === 'undefined') return;
     var browserOffsetMin = -new Date().getTimezoneOffset();
     var diffMin = browserOffsetMin - serverOffsetMin;
     if (diffMin === 0) return;
@@ -200,7 +216,7 @@ function syncSaveFooter() {
     if (visible) {
         var changes = changedRecords(current, true);
         if (!changes.length) changes = changedRecords(current, false);
-        document.getElementById('save-bar-count').textContent = (T.unsaved_changes || 'Unsaved changes') + ' (' + changes.length + ')';
+        document.getElementById('save-bar-count').textContent = T.unsaved_changes + ' (' + changes.length + ')';
         document.getElementById('save-bar-sections').textContent = sectionTitles(changes).join(', ');
     }
     footer.classList.toggle('visible', visible);
@@ -211,6 +227,13 @@ function syncSaveFooter() {
 
 /* Puts every manually saved field back to its last saved value. */
 function discard() {
+    restoreSaved(true);
+    // Change handlers may rewrite dependent fields (the modem URL follows the driver); put those back too.
+    restoreSaved(false);
+    syncSaveFooter();
+}
+
+function restoreSaved(notify) {
     var saved = new Map(baseline.map(function(record) { return [record.key, record]; }));
     changedRecords(capture(), true).forEach(function(record) {
         var el = fieldsByKey.get(record.key), before = saved.get(record.key);
@@ -226,11 +249,11 @@ function discard() {
         else if (el.tagName === 'SELECT' && el.multiple) {
             Array.from(el.options).forEach(function(opt) { opt.selected = before.value.indexOf(opt.value) !== -1; });
         } else el.value = before.value;
+        if (!notify) return;
         // Fields that show or hide others follow the restored value.
         el.dispatchEvent(new Event('input', {bubbles: true}));
         el.dispatchEvent(new Event('change', {bubbles: true}));
     });
-    syncSaveFooter();
 }
 
 function acknowledgeSecrets(sent, data) {
@@ -255,7 +278,7 @@ function post(url, data) {
         body: JSON.stringify(data)
     }).then(function(response) {
         return response.json().then(function(result) {
-            if (!response.ok || !result.success) throw new Error(result.error || T.save_failed || 'Save failed');
+            if (!response.ok || !result.success) throw new Error(result.error || T.save_failed);
             return result;
         });
     });
@@ -279,7 +302,7 @@ function saveAll(options) {
         showRestartBanner(result);
         failed = false;
         syncSaveFooter();
-        showToast(T.settings_saved || 'Settings saved', true);
+        showToast(T.settings_saved, true);
         scheduleReload();
         return true;
     });
@@ -303,14 +326,63 @@ function scheduleReload() {
     }, 800);
 }
 
+/* Field errors: the browser's message under the field, linked for screen readers. */
+function _fieldErrorId(field) {
+    return (field.id || field.name) + '-error';
+}
+
+function showFieldError(field) {
+    var id = _fieldErrorId(field);
+    var message = document.getElementById(id);
+    if (!message) {
+        message = document.createElement('span');
+        message.id = id;
+        message.className = 'field-error';
+        field.insertAdjacentElement('afterend', message);
+        field.setAttribute('aria-describedby', ((field.getAttribute('aria-describedby') || '') + ' ' + id).trim());
+    }
+    message.textContent = field.validationMessage;
+    field.setAttribute('aria-invalid', 'true');
+}
+
+function syncFieldError(field) {
+    if (field.getAttribute('aria-invalid') !== 'true') return;
+    if (!field.validity.valid) {
+        showFieldError(field);
+        return;
+    }
+    field.removeAttribute('aria-invalid');
+    var message = document.getElementById(_fieldErrorId(field));
+    if (message) message.textContent = '';
+}
+
+/* min, max and required are checked before anything is sent. The first invalid
+   field that can be shown is opened and pointed at; fields that stay hidden are
+   left to the server. */
+function reportInvalidField() {
+    var fields = document.getElementById('settings-form').querySelectorAll('input, select, textarea');
+    for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        if (!field.willValidate || field.checkValidity()) continue;
+        revealField(field);
+        if (!field.getClientRects().length) continue;
+        // Centered, so the fixed save bar does not cover it.
+        field.scrollIntoView({block: 'center'});
+        field.reportValidity();
+        return true;
+    }
+    return false;
+}
+
 function save(options) {
+    if (!(options && options.instant) && reportInvalidField()) return Promise.resolve(false);
     pending++;
     queue = queue.catch(function() {}).then(function() {
         var error = document.getElementById('global-error');
         error.style.display = 'none';
         options = options || {};
         return (options.instant ? saveInstantRecords(options) : saveAll(options)).catch(function(err) {
-            error.textContent = err.message || T.save_failed || T.network_error || 'Save failed';
+            error.textContent = err.message || T.save_failed || T.network_error;
             error.style.display = 'block';
             failed = true;
             syncSaveFooter();
@@ -355,10 +427,10 @@ function saveInstantly(options) {
 function guardUnsaved() {
     if (!pending && !state.dirty(capture(), baseline)) return Promise.resolve(true);
     return docsightConfirm({
-        title: T.unsaved_changes || 'Unsaved changes',
-        message: T.unsaved_confirm || 'You have unsaved settings changes. Save them before continuing?',
-        confirmText: T.save || 'Save',
-        cancelText: T.cancel || 'Cancel'
+        title: T.unsaved_changes,
+        message: T.unsaved_confirm,
+        confirmText: T.save,
+        cancelText: T.cancel
     }).then(function(confirmed) {
         return confirmed ? save().then(function(ok) { return ok && !pending && !state.dirty(capture(), baseline); }) : false;
     });
@@ -376,6 +448,8 @@ function init() {
     }
     form.addEventListener('input', changed);
     form.addEventListener('change', changed);
+    form.addEventListener('invalid', function(e) { showFieldError(e.target); }, true);
+    form.addEventListener('input', function(e) { syncFieldError(e.target); });
     form.addEventListener('submit', function(e) {
         e.preventDefault();
         save();
@@ -403,5 +477,5 @@ function init() {
     initTimezoneHint();
     syncSaveFooter();
 }
-return {init, getFormData, showToast, syncSaveFooter, save, saveInstantly, guardUnsaved};
+return {init, getFormData, showToast, showTestResult, forEachCooldownRow, syncSaveFooter, save, saveInstantly, guardUnsaved};
 };

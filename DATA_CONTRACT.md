@@ -10,7 +10,8 @@ Local monitoring, storage, report generation, backups, and dismissal state remai
 
 ## Gaming Quality
 
-Gaming Quality is a heuristic summary of the latest Speedtest Tracker result.
+Gaming Quality is a heuristic summary of the latest finished Speedtest Tracker
+result that DOCSight has cached.
 It requires finite, non-negative latency, jitter and packet-loss measurements
 (packet loss must not exceed 100%). Missing inputs produce no score or grade.
 The overall score is the lowest of the three component scores; DOCSIS health
@@ -20,9 +21,60 @@ does not contribute. This is not a measurement of performance to game servers.
 The former `weight`, DOCSIS/SNR components, and `genres` predictions have been
 removed. MQTT score and grade retained messages are cleared when unavailable.
 
-New Speedtest results preserve missing measurements as null, including storage
-and display. Previously stored zeros cannot be distinguished from real zero
-measurements and are not rewritten.
+New Speedtest results preserve missing download, upload, latency, jitter and
+packet-loss measurements as null, including storage and display. Real zero
+measurements remain 0. Failed or incomplete tests without both speeds show no
+contract share or success state and do not link Smart Capture executions.
+Smart Capture checks the configured time window even on the first import.
+Previously stored zeros cannot be distinguished from real zero measurements and
+are not rewritten.
+
+Speedtest Tracker results that are still running are not cached. A delta sync
+rechecks the ids above the tenth newest cached row. It imports a result once it
+has finished, also after a newer test finished first, as long as fewer than ten
+newer rows are cached. It also fetches the cached rows without measurements in
+that range again, at most nine per sync, such as failed tests. A delta sync
+pages through 500 results at a time until the last page or a page entirely at
+or below that tenth newest row. It deduplicates ids that shift between pages.
+On an error or an empty or last page that still links to more results, it
+imports nothing so the next sync can catch up. This assumes that Speedtest Tracker
+returns results in creation order, as it does today. When a result is fetched
+again, values it omits keep their stored value. Its time is the measurement
+timestamp or, when that is missing or empty, the creation time. Only in that
+fallback: a creation time that is missing or null keeps the stored time, and
+any other creation time replaces it, an empty one with an empty time. A new
+result without any time is stored with an empty one. A reply without a list of
+results with integer ids counts as an error, not as an empty Speedtest Tracker.
+While a sync runs, the Speedtest page shows the cache as it was, which can be
+empty, until the next refresh.
+
+Older versions could cache a running result as a failed test. The first sync
+after the update rereads the newest 2,000 results, and every sync does so while
+fewer than 50 results are cached. This corrects such rows when Speedtest
+Tracker returns them with measurements. A reread is complete when it reaches an
+empty page or the page Speedtest Tracker reports as the last one, and that page
+does not link to more results; a valid empty reread is complete as well and is
+not repeated. It is also complete once a page brings it to 2,000 finished
+results, even if Speedtest Tracker holds older ones. A page without a last page
+number counts as the last one. A reread that ends with an error is repeated by
+the next sync: after a failed request, also one that leaves the reread empty,
+or when an empty page or the page reported as the last one still links to more
+results, even if that page reaches the 2,000 results. A row whose test was
+still running during the reread is corrected by a later delta sync once the
+test has finished, as long as fewer than nine newer rows are cached, so that
+its id lies above the tenth newest cached row. Older rows keep their stored
+values. Clear Cache in the Speedtest settings deletes the local speedtest
+history and clears the dashboard tile; the next successful sync can then import
+up to 2,000 finished results that Speedtest Tracker still holds.
+
+## Missing signal measurements
+
+DOCSIS power and SNR summaries are null when no channel of a direction reports
+the value. Older versions stored 0 instead; on update, stored snapshots whose
+summary is 0 while none of their channels reported that value are rewritten to
+null. Snapshots backed by a channel value, including a measured 0, are kept.
+Their MQTT topics publish `None` for a missing value, which Home Assistant shows
+as unknown.
 
 ## User-owned local data
 
@@ -248,8 +300,9 @@ All optional remote behavior must follow these constraints:
 Setup can look for a modem on the local network, but only when the user clicks **Search my network for the modem**. Nothing is probed automatically, on startup, or in the background.
 
 - DOCSight sends one GET request for the start page (`/`) to each of four fixed private addresses: `192.168.100.1`, `192.168.0.1`, `192.168.178.1`, and `10.0.0.1`. HTTPS is tried for an address only when HTTP fails.
-- Each request has a 2-second timeout. At most 64 KiB of the start page are read.
-- The requests carry no credentials, do not log in, and do not change anything on the device. The browser cannot supply other addresses.
+- Hitron login pages show their model name only after a script reads it from `/1/Device/CM/Version`, which answers without a login. When a start page loads that script (`jquery.hitronext.js`) and no model name matched, DOCSight sends one more GET to that endpoint on the same address and uses only its `modelName`.
+- Each request has a 2-second timeout. At most 64 KiB of each reply are retained and inspected.
+- The requests carry no credentials, do not log in, and do not change anything on the device. Credentials and proxies from the environment are not used, and redirects are followed only on the same address. The browser cannot supply other addresses.
 - The start page is only searched for model names of the built-in drivers. Neither the page nor the result is stored or logged. The user confirms any suggestion before it is used.
 - No traffic leaves the local network.
 

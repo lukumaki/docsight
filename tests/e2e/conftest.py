@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from tests.e2e.prefix_proxy import serve_prefix_proxy
 from tests.e2e.support.browser_errors import BrowserErrors
 from tests.e2e.support.application import (
+    SEED_CACHE_ENV,
     seed_fritzbox_segment_data,
     serve_server,
 )
@@ -19,6 +22,7 @@ from tests.e2e.support.lifecycle import (
     reserve_local_port,
     running_processes,
 )
+from tests.e2e.support.connection_monitor import seed_connection_monitor_events
 from tests.e2e.support.profiles import ServerProfile, ServerTarget
 from tests.e2e.support.vodafone import seed_vodafone_tg_data
 
@@ -28,6 +32,7 @@ CONFIGURED_PROFILE = ServerProfile(
     "configured", configured=True, demo_mode=False
 )
 SETUP_PROFILE = ServerProfile("setup", configured=False, demo_mode=False)
+PASSWORD_SETUP_PROFILE = ServerProfile("password-setup", configured=False, demo_mode=False, password_setup=True)
 FIRST_RUN_PROFILE = ServerProfile(
     "first-run-production-startup",
     configured=False,
@@ -66,6 +71,31 @@ VODAFONE_TG_PROFILE = ServerProfile(
     "vodafone-tg", configured=True, demo_mode=False,
     modem_type="vodafone_station", seed_callback=seed_vodafone_tg_data,
 )
+
+CM_EVENTS_PROFILE = ServerProfile(
+    "cm-events", configured=True, demo_mode=False,
+    seed_callback=seed_connection_monitor_events,
+)
+
+
+def pytest_configure(config):
+    """Give this run one seed cache that every worker's servers share.
+
+    xdist workers inherit the controller's environment, so only the process
+    that creates the directory removes it again.
+    """
+    if os.environ.get(SEED_CACHE_ENV):
+        return
+    directory = tempfile.mkdtemp(prefix="docsight-e2e-seed-")
+    os.environ[SEED_CACHE_ENV] = directory
+    config._docsight_seed_cache = directory
+
+
+def pytest_unconfigure(config):
+    directory = getattr(config, "_docsight_seed_cache", None)
+    if directory:
+        os.environ.pop(SEED_CACHE_ENV, None)
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")
@@ -175,6 +205,15 @@ def live_server(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def cm_events_server(tmp_path_factory):
+    target, spec = _new_target(
+        "cm-events", tmp_path_factory.mktemp("docsight_e2e_cm_events"), CM_EVENTS_PROFILE
+    )
+    with running_processes([spec]):
+        yield target.base_url
+
+
+@pytest.fixture(scope="session")
 def vodafone_tg_server(tmp_path_factory):
     target, spec = _new_target(
         "vodafone-tg", tmp_path_factory.mktemp("docsight_e2e_tg"), VODAFONE_TG_PROFILE
@@ -211,6 +250,14 @@ def first_run_server(tmp_path):
     target, spec = _new_target(
         "first-run", tmp_path / "first-run", FIRST_RUN_PROFILE
     )
+    with running_processes([spec]):
+        yield target.base_url
+
+
+@pytest.fixture()
+def password_setup_server(tmp_path):
+    """A fresh install without an admin password."""
+    target, spec = _new_target("password-setup", tmp_path / "password-setup", PASSWORD_SETUP_PROFILE)
     with running_processes([spec]):
         yield target.base_url
 

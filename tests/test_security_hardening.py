@@ -11,9 +11,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 from flask import Flask
 
-from app.theme_registry import _is_trusted_url, download_theme
+from app.module_loader import ModuleLoader
+from app.theme_registry import download_theme
+from tests.module_loader.test_atomic_registration import _manifest, _write_module
 from app.collectors import _ModuleConfigProxy
-from app.config import ConfigManager, SECRET_KEYS, HASH_KEYS
+from app.config import ConfigManager
 from app.runtime import current_runtime
 from tests.test_auth import _login_csrf
 from tests.fs_helpers import symlink_or_skip
@@ -34,8 +36,6 @@ class TestClientIPWithoutProxy:
 
     def test_rate_limit_uses_remote_addr(self, client):
         """Rate limiting should use real remote_addr, not spoofed XFF."""
-        current_runtime().login_rate_limiter.prune(float("inf"))
-
         # Simulate 6 failed logins with different spoofed IPs
         for i in range(6):
             response = client.post(
@@ -59,26 +59,14 @@ class TestClientIPWithoutProxy:
 class TestThemeURLValidation:
     """Theme downloads must only fetch from trusted GitHub domains."""
 
-    @pytest.mark.parametrize("url,expected", [
-        ("https://raw.githubusercontent.com/user/repo/main/file.json", True),
-        ("https://api.github.com/repos/user/repo/contents/theme", True),
-        ("https://github.com/user/repo", True),
-        ("http://raw.githubusercontent.com/user/repo/main/file.json", False),
-        ("https://evil.com/theme.json", False),
-        ("https://localhost:8080/steal", False),
-        ("file:///etc/passwd", False),
-        ("gopher://internal:25/", False),
-        ("", False),
-    ])
-    def test_is_trusted_url(self, url, expected):
-        assert _is_trusted_url(url) is expected
-
     def test_download_rejects_untrusted_url(self, tmp_path):
         """download_theme should refuse untrusted download URLs."""
-        result = download_theme("http://evil.com/theme", str(tmp_path / "evil_theme"))
+        with patch("app.module_download._open_trusted_url") as urlopen:
+            result = download_theme("http://evil.com/theme", str(tmp_path / "evil_theme"))
         assert result is False
+        urlopen.assert_not_called()
 
-    @patch("app.module_download.urllib.request.urlopen")
+    @patch("app.module_download._open_trusted_url")
     def test_download_skips_untrusted_file_urls(self, mock_urlopen, tmp_path):
         """File entries with untrusted download_url should be skipped."""
         # Mock the directory listing response
@@ -168,41 +156,33 @@ class TestModuleConfigProxy:
 # ── Community module route protection ──
 
 
+def _loader_error(tmp_path, path, app=None):
+    """Load a community module whose blueprint registers path through the real ModuleLoader; return its error."""
+    root = tmp_path / (path.strip("/").replace("/", "_") or "root")
+    root.mkdir()
+    _write_module(root, "probe", _manifest("community.probe", {"routes": "routes.py"}),
+                  f'from flask import Blueprint\nbp = Blueprint("probe_bp", __name__)\nbp.add_url_rule("{path}", "p", lambda: "x")\n')
+    return ModuleLoader(app or Flask(__name__), search_paths=[str(root)]).load_all()[0].error
+
+
 class TestCommunityRouteProtection:
     """Community modules must not shadow core routes."""
 
-    def test_blocks_login_route(self):
-        """A community module trying to register /login should be blocked."""
-        from flask import Blueprint
-        from app.module_loader import load_module_routes
+    def test_blocks_login_route(self, tmp_path):
+        """A community module trying to register /login or / should be blocked."""
+        for path in ("/login", "/"):
+            assert "protected route conflicts" in (_loader_error(tmp_path, path) or ""), path
 
-        app = Flask(__name__)
-        # Register a core /login route first
-        @app.route("/login")
-        def login():
-            return "core login"
+    def test_api_config_prefix_protected(self, tmp_path):
+        # The prefix itself and a route below it are both blocked; both outcomes are reported together.
+        blocked = {path: "protected route conflicts" in (_loader_error(tmp_path, path) or "") for path in ("/api/config", "/api/config/steal")}
+        assert blocked == {"/api/config": True, "/api/config/steal": True}
 
-        # Can't easily test without a real module file, so test the
-        # protection constants directly
-        from app.module_loader import _PROTECTED_ROUTES, _PROTECTED_API_PREFIXES
-        assert "/login" in _PROTECTED_ROUTES
-        assert "/" in _PROTECTED_ROUTES
-        assert any(p.startswith("/api/config") for p in _PROTECTED_API_PREFIXES)
-
-    def test_api_config_prefix_protected(self):
-        from app.module_loader import _PROTECTED_API_PREFIXES
-        # A route like /api/config/steal should be blocked
-        test_route = "/api/config/steal"
-        blocked = any(test_route.startswith(p) for p in _PROTECTED_API_PREFIXES)
-        assert blocked is True
-
-    def test_module_api_route_allowed(self):
+    def test_module_api_route_allowed(self, tmp_path):
         """Module-specific API routes like /api/weather/... should be allowed."""
-        from app.module_loader import _PROTECTED_ROUTES, _PROTECTED_API_PREFIXES
-        test_route = "/api/weather/current"
-        in_protected = test_route in _PROTECTED_ROUTES
-        prefix_blocked = any(test_route.startswith(p) for p in _PROTECTED_API_PREFIXES)
-        assert not in_protected and not prefix_blocked
+        app = Flask(__name__)
+        assert _loader_error(tmp_path, "/api/weather/current", app) is None
+        assert "/api/weather/current" in {rule.rule for rule in app.url_map.iter_rules()}
 
 
 # ── Path safety helpers ──
@@ -237,7 +217,7 @@ class TestSafeChildPath:
         with pytest.raises(ValueError, match="Invalid ID"):
             safe_child_path(str(tmp_path), "a/b")
 
-    @pytest.mark.parametrize("child_name", [None, 12, "", "/absolute", r"a\b", r"C:\child"])
+    @pytest.mark.parametrize("child_name", [None, 12, "", "/absolute", r"a\b", r"C:\child", "child\n"])
     def test_rejects_invalid_ids(self, tmp_path, child_name):
         from app.path_safety import safe_child_path
 
@@ -300,6 +280,55 @@ class TestSafeChildPath:
         else:
             with pytest.raises(ValueError):
                 path_safety.safe_child_path(base, "child")
+
+
+class TestEnsureContained:
+    """All path helpers share one case-normalized, cross-drive-safe containment check."""
+
+    @pytest.fixture
+    def nt_paths(self, monkeypatch):
+        from app import path_safety
+
+        path_ops = SimpleNamespace(
+            join=ntpath.join,
+            realpath=ntpath.normpath,
+            normcase=ntpath.normcase,
+            commonpath=ntpath.commonpath,
+        )
+        monkeypatch.setattr(path_safety, "os", SimpleNamespace(path=path_ops, sep=ntpath.sep))
+        return path_safety
+
+    @pytest.mark.parametrize("allow_equal", [False, True])
+    def test_other_drive_raises_the_given_message(self, nt_paths, allow_equal):
+        with pytest.raises(ValueError, match="^escapes$"):
+            nt_paths._ensure_contained(
+                "C:\\Modules", "D:\\Modules\\x", allow_equal=allow_equal, error_message="escapes",
+            )
+
+    def test_equal_path_depends_on_allow_equal(self, nt_paths):
+        assert nt_paths._ensure_contained("C:\\Modules", "c:\\MODULES", allow_equal=True, error_message="x") == "c:\\MODULES"
+        with pytest.raises(ValueError, match="^x$"):
+            nt_paths._ensure_contained("C:\\Modules", "c:\\MODULES", error_message="x")
+
+    def test_case_insensitive_descendant_keeps_original_case(self, nt_paths):
+        assert nt_paths.safe_manifest_ref("C:\\Modules", "Theme.json") == "C:\\Modules\\Theme.json"
+        assert nt_paths.safe_child_file("C:\\Modules", "manifest.json") == "C:\\Modules\\manifest.json"
+
+    def test_manifest_ref_rejects_symlink_to_module_dir(self, tmp_path):
+        from app.path_safety import safe_manifest_ref
+
+        symlink_or_skip(tmp_path / "self.json", tmp_path, target_is_directory=True)
+        with pytest.raises(ValueError, match="escapes module directory"):
+            safe_manifest_ref(str(tmp_path), "self.json")
+
+    def test_manifest_ref_rejects_symlink_outside(self, tmp_path):
+        from app.path_safety import safe_manifest_ref
+
+        module_dir = tmp_path / "mod"
+        module_dir.mkdir()
+        symlink_or_skip(module_dir / "evil.json", tmp_path / "outside.json")
+        with pytest.raises(ValueError, match="escapes module directory"):
+            safe_manifest_ref(str(module_dir), "evil.json")
 
 
 class TestSafeChildFile:
@@ -403,24 +432,19 @@ class TestSafeManifestRef:
         with pytest.raises(ValueError, match="Unsafe manifest reference"):
             safe_manifest_ref(str(tmp_path), "subdir/theme.json")
 
-    def test_empty_string_blocked(self, tmp_path):
+    @pytest.mark.parametrize("filename", ["", "..", "theme.json\n"])
+    def test_invalid_filename_blocked(self, tmp_path, filename):
         from app.path_safety import safe_manifest_ref
 
         with pytest.raises(ValueError, match="Unsafe manifest reference"):
-            safe_manifest_ref(str(tmp_path), "")
-
-    def test_dot_dot_filename_blocked(self, tmp_path):
-        from app.path_safety import safe_manifest_ref
-
-        with pytest.raises(ValueError, match="Unsafe manifest reference"):
-            safe_manifest_ref(str(tmp_path), "..")
+            safe_manifest_ref(str(tmp_path), filename)
 
 
 # ── Test fixtures ──
 
 
 @pytest.fixture
-def client():
+def client(route_app):
     """Flask test client with minimal config for auth testing."""
     from app.config import ConfigManager
     import tempfile
@@ -432,6 +456,5 @@ def client():
         current_runtime().storage = None
         current_runtime().modem_collector = None
         current_runtime().collectors = []
-        app.config["TESTING"] = True
-        with app.test_client() as c:
+        with route_app.test_client() as c:
             yield c

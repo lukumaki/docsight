@@ -6,8 +6,6 @@ var SETUP_INDEX_URL = docsightUrl(setupBootstrap.indexUrl);
 var SETUP_LOGIN_URL = docsightUrl(setupBootstrap.loginUrl);
 let currentStep = 1;
 var SETUP_T = setupBootstrap.translations;
-var demoStartAccepted = false;
-var demoWaitDeadline = 0;
 
 function nextStep(step) {
     if (step > currentStep && !validateStep(currentStep)) return;
@@ -15,6 +13,7 @@ function nextStep(step) {
     document.querySelectorAll('.stepper-step').forEach(el => {
         el.classList.remove('active');
         el.classList.remove('done');
+        el.removeAttribute('aria-current');
     });
 
     for(let i = 1; i < step; i++) {
@@ -22,7 +21,9 @@ function nextStep(step) {
     }
 
     document.querySelector(`.step-content[data-step="${step}"]`).classList.add('active');
-    document.querySelector(`.stepper-step[data-step="${step}"]`).classList.add('active');
+    var stepperStep = document.querySelector(`.stepper-step[data-step="${step}"]`);
+    stepperStep.classList.add('active');
+    stepperStep.setAttribute('aria-current', 'step');
 
     if(step === 3) {
         updateReview();
@@ -30,6 +31,8 @@ function nextStep(step) {
 
     currentStep = step;
     window.scrollTo({top: 0, behavior: 'smooth'});
+    // The button that was pressed is now hidden; continue reading at the new step's heading.
+    document.querySelector(`.step-content[data-step="${step}"] .card-title`).focus({preventScroll: true});
 }
 
 function prevStep(step) {
@@ -411,6 +414,8 @@ function _setActiveModemOption(option) {
 }
 
 function _onModemSearchKey(event) {
+    // While an input method composes text, Enter and the arrows belong to it.
+    if (event.isComposing) return;
     var visible = _modemOptions(true);
     var active = document.querySelector('#modem-options .is-active');
     var index = visible.indexOf(active);
@@ -545,31 +550,6 @@ function _showDemoFailure(message, retryFn) {
     result.appendChild(retry);
 }
 
-async function waitForDemoData(resetDeadline) {
-    if (resetDeadline || !demoWaitDeadline) {
-        demoWaitDeadline = Date.now() + 45000;
-    }
-    _showDemoStatus(SETUP_T.setup_demo_waiting);
-    try {
-        var response = await fetch(docsightUrl('/health'), {cache: 'no-store'});
-        var health = await response.json();
-        if (response.ok && health.docsis_health !== 'waiting') {
-            window.location.assign(SETUP_INDEX_URL);
-            return;
-        }
-    } catch(err) {
-        // Keep polling until the actionable timeout state is reached.
-    }
-    if (Date.now() >= demoWaitDeadline) {
-        _showDemoFailure(
-            SETUP_T.setup_demo_timeout,
-            function() { waitForDemoData(true); }
-        );
-        return;
-    }
-    window.setTimeout(function() { waitForDemoData(false); }, 500);
-}
-
 async function startDemo() {
     document.getElementById('setup-start').hidden = false;
     document.getElementById('setup-start').classList.add('active');
@@ -578,13 +558,6 @@ async function startDemo() {
     document.getElementById('restore-section').hidden = true;
 
     var button = document.getElementById('start-demo-btn');
-    if (demoStartAccepted) {
-        button.disabled = true;
-        _setButtonLoading(button, 'loader-2', SETUP_T.setup_demo_waiting);
-        waitForDemoData(true);
-        return;
-    }
-
     button.disabled = true;
     _setButtonLoading(button, 'loader-2', SETUP_T.setup_demo_starting);
     _showDemoStatus(SETUP_T.setup_demo_starting);
@@ -603,9 +576,9 @@ async function startDemo() {
             _showDemoFailure(SETUP_T.setup_demo_failed, startDemo);
             return;
         }
-        demoStartAccepted = true;
+        // The dashboard shows its loading state until the demo data is in and fills itself.
         _setButtonLoading(button, 'loader-2', SETUP_T.setup_demo_waiting);
-        waitForDemoData(true);
+        window.location.assign(SETUP_INDEX_URL);
     } catch(err) {
         _showDemoFailure(
             SETUP_T.setup_demo_failed + ' ' + SETUP_T.network_error + ': ' + err.message,
@@ -620,33 +593,22 @@ function startRestore() {
 }
 
 function backToStart() {
+    var fileInput = document.getElementById('restore-file');
+    if (fileInput.disabled) return;
     document.getElementById('restore-section').hidden = true;
     document.getElementById('setup-stepper').hidden = true;
     document.getElementById('setup-form').hidden = true;
     document.getElementById('setup-start').hidden = false;
     document.getElementById('setup-start').classList.add('active');
-    document.getElementById('restore-file').value = '';
+    fileInput.value = '';
     document.getElementById('restore-meta').hidden = true;
     document.getElementById('restore-result').style.display = 'none';
 }
 
 /* ── Restore Flow ── */
-var T_setup = {
-    validating: SETUP_T.restore_validating,
-    restoring: SETUP_T.restore_restoring,
-    success: SETUP_T.restore_success,
-    version: SETUP_T.restore_version,
-    date: SETUP_T.restore_date,
-    tables: SETUP_T.restore_tables,
-    network_error: SETUP_T.network_error
-};
-
 function _showResultLoading(resultDiv, text) {
-    resultDiv.className = 'test-result';
+    resultDiv.className = 'test-result loading';
     resultDiv.style.display = 'block';
-    resultDiv.style.background = 'var(--amethyst-muted)';
-    resultDiv.style.border = '1px solid rgba(124,58,237,0.2)';
-    resultDiv.style.color = 'var(--text-secondary)';
     // Build DOM nodes instead of innerHTML
     while (resultDiv.firstChild) resultDiv.removeChild(resultDiv.firstChild);
     var icon = document.createElement('i');
@@ -660,94 +622,60 @@ function _showResultLoading(resultDiv, text) {
 
 function _showResultError(resultDiv, msg) {
     resultDiv.className = 'test-result error';
-    resultDiv.style.background = '';
-    resultDiv.style.border = '';
-    resultDiv.style.color = '';
     resultDiv.textContent = '✗ ' + msg;
-}
-
-function _buildMetaInfo(container, meta) {
-    while (container.firstChild) container.removeChild(container.firstChild);
-    /* No time zone is configured yet during setup, so the browser zone applies. */
-    var date = meta.timestamp ? DOCSightBrowserContracts.formatTimestamp(meta.timestamp, {
-        locale: document.documentElement.lang || undefined
-    }) : '?';
-
-    var b1 = document.createElement('strong');
-    b1.textContent = T_setup.version + ':';
-    container.appendChild(b1);
-    container.appendChild(document.createTextNode(' ' + (meta.app_version || '?')));
-    container.appendChild(document.createElement('br'));
-
-    var b2 = document.createElement('strong');
-    b2.textContent = T_setup.date + ':';
-    container.appendChild(b2);
-    container.appendChild(document.createTextNode(' ' + date));
-
-    if (meta.tables) {
-        var tkeys = Object.keys(meta.tables);
-        var tables = tkeys.map(function(k) { return k + ': ' + meta.tables[k]; }).join(', ');
-        container.appendChild(document.createElement('br'));
-        var b3 = document.createElement('strong');
-        b3.textContent = T_setup.tables + ':';
-        container.appendChild(b3);
-        container.appendChild(document.createTextNode(' ' + tables));
-    }
 }
 
 async function validateRestoreFile() {
     var fileInput = document.getElementById('restore-file');
+    var file = fileInput.files[0];
     var metaDiv = document.getElementById('restore-meta');
     var resultDiv = document.getElementById('restore-result');
     metaDiv.hidden = true;
     resultDiv.style.display = 'none';
 
-    if (!fileInput.files.length) return;
+    if (!file) return;
 
-    _showResultLoading(resultDiv, T_setup.validating);
-
-    var formData = new FormData();
-    formData.append('file', fileInput.files[0]);
+    _showResultLoading(resultDiv, SETUP_T.restore_validating);
 
     try {
-        var response = await fetch(docsightUrl('/api/restore/validate'), { method: 'POST', body: formData });
-        var res = await response.json();
+        var res = await DOCSightRestore.validate(file);
+        if (fileInput.files[0] !== file) return;
 
         if (res.valid) {
             resultDiv.style.display = 'none';
-            _buildMetaInfo(document.getElementById('restore-meta-info'), res.meta);
+            /* No time zone is configured yet during setup, so the browser zone applies. */
+            DOCSightRestore.describe(document.getElementById('restore-meta-info'), res.meta,
+                {version: SETUP_T.restore_version, date: SETUP_T.restore_date, tables: SETUP_T.restore_tables},
+                function(timestamp) {
+                    return DOCSightBrowserContracts.formatTimestamp(timestamp, {locale: document.documentElement.lang || undefined});
+                });
             metaDiv.hidden = false;
         } else {
             _showResultError(resultDiv, res.error || SETUP_T.invalid_backup);
         }
     } catch(err) {
-        _showResultError(resultDiv, T_setup.network_error + ': ' + err.message);
+        if (fileInput.files[0] !== file) return;
+        _showResultError(resultDiv, SETUP_T.network_error + ': ' + err.message);
     }
 }
 
 async function doRestore() {
     var fileInput = document.getElementById('restore-file');
+    var file = fileInput.files[0];
     var btn = document.getElementById('restore-confirm-btn');
     var resultDiv = document.getElementById('restore-result');
 
-    if (!fileInput.files.length) return;
+    if (!file || fileInput.disabled) return;
 
-    btn.disabled = true;
-    _showResultLoading(resultDiv, T_setup.restoring);
-
-    var formData = new FormData();
-    formData.append('file', fileInput.files[0]);
+    btn.disabled = fileInput.disabled = true;
+    _showResultLoading(resultDiv, SETUP_T.restore_restoring);
 
     try {
-        var response = await fetch(docsightUrl('/api/restore'), { method: 'POST', body: formData });
-        var res = await response.json();
+        var res = await DOCSightRestore.restore(file);
 
         if (res.success) {
             resultDiv.className = 'test-result success';
-            resultDiv.style.background = '';
-            resultDiv.style.border = '';
-            resultDiv.style.color = '';
-            resultDiv.textContent = '✓ ' + T_setup.success;
+            resultDiv.textContent = '✓ ' + SETUP_T.restore_success;
             if (res.configured) {
                 setTimeout(function() { window.location.href = SETUP_INDEX_URL; }, 2000);
             } else {
@@ -759,10 +687,10 @@ async function doRestore() {
             }
         } else {
             _showResultError(resultDiv, res.error || SETUP_T.restore_failed);
-            btn.disabled = false;
+            btn.disabled = fileInput.disabled = false;
         }
     } catch(err) {
-        _showResultError(resultDiv, T_setup.network_error + ': ' + err.message);
-        btn.disabled = false;
+        _showResultError(resultDiv, SETUP_T.network_error + ': ' + err.message);
+        btn.disabled = fileInput.disabled = false;
     }
 }

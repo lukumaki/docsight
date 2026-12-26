@@ -2,8 +2,7 @@
    Opens a case as a timeline: header with the PDF report, the channel status
    track, a chart of signal, speed tests and journal entries over the case window,
    and the table of everything that happened. Loaded with the journal tab; the
-   case steps and cards live in main.js. */
-var _timelineChartInstance = null;
+   case steps and cards live in journal-cases.js. */
 
 window.openIncidentTimeline = function(incidentId) {
     // Hide journal UI elements
@@ -24,7 +23,7 @@ window.openIncidentTimeline = function(incidentId) {
     var caseCards = document.getElementById('case-cards');
     if (caseCards) caseCards.hidden = true;
     var header = document.getElementById('incident-timeline-header');
-    header.innerHTML = '<div class="spinner incident-timeline-spinner"></div>';
+    header.innerHTML = docsightHTML('<div class="spinner incident-timeline-spinner"></div>');
 
     _timelineActive = true;
     _timelineIncidentId = incidentId;
@@ -33,13 +32,13 @@ window.openIncidentTimeline = function(incidentId) {
         .then(function(r) { return r.json(); })
         .then(function(data) {
             if (data.error) {
-                header.innerHTML = '<div class="incident-timeline-empty">' + escapeHtml(data.error) + '</div>';
+                header.innerHTML = docsightHTML('<div class="incident-timeline-empty">' + escapeHtml(data.error) + '</div>');
                 return;
             }
             renderIncidentTimeline(data);
         })
         .catch(function() {
-            header.innerHTML = '<div class="incident-timeline-empty">' + (T.network_error || 'Error') + '</div>';
+            header.innerHTML = docsightHTML('<div class="incident-timeline-empty">' + T.network_error + '</div>');
         });
 };
 
@@ -52,18 +51,13 @@ window.closeIncidentTimeline = function() {
     var caseSteps = document.getElementById('incident-timeline-steps');
     if (caseSteps) caseSteps.hidden = true;
 
-    // Destroy chart to free memory
-    if (_timelineChartInstance) {
-        _timelineChartInstance = null;
-    }
-
     // Re-show journal
     loadJournal();
 };
 
 function renderIncidentPdfButton(btn) {
-    btn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
-    btn.appendChild(document.createTextNode(' ' + (T.incident_download_pdf || 'Download PDF Report')));
+    btn.innerHTML = docsightHTML('<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>');
+    btn.appendChild(document.createTextNode(' ' + T.incident_download_pdf));
 }
 
 window.downloadIncidentPdf = function(incidentId, incidentName) {
@@ -80,18 +74,14 @@ window.downloadIncidentPdf = function(incidentId, incidentName) {
     if (btn) { btn.disabled = true; btn.textContent = '\u23F3'; }
     fetch(docsightUrl('/api/incidents/' + incidentId + '/report?' + params.toString()))
         .then(function(r) {
-            if (!r.ok) throw new Error('Failed');
+            if (!r.ok) return r.json().catch(function() { return {}; }).then(function(d) { throw {server: d.error}; });
             return r.blob();
         })
         .then(function(blob) {
-            var a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = 'DOCSight_Beschwerde_' + incidentName.replace(/[^a-zA-Z0-9]/g, '_') + '_' + new Date().toISOString().slice(0, 10) + '.pdf';
-            a.click();
-            URL.revokeObjectURL(a.href);
+            docsightDownloadBlob(blob, 'DOCSight_Beschwerde_' + incidentName.replace(/[^a-zA-Z0-9]/g, '_') + '_' + new Date().toISOString().slice(0, 10) + '.pdf');
         })
-        .catch(function() {
-            showToast(T.network_error || 'Error generating report', 'error');
+        .catch(function(e) {
+            showToast(e.server || T.network_error, 'error');
         })
         .finally(function() {
             if (btn) { btn.disabled = false; renderIncidentPdfButton(btn); }
@@ -133,8 +123,7 @@ function renderIncidentTimeline(data) {
 
     // -- 1. Header Card --
     var header = document.getElementById('incident-timeline-header');
-    var statusLabel = T['incident_status_' + inc.status] || inc.status;
-    var statusClass = 'incident-summary-status-' + inc.status;
+    var statusClass = 'incident-summary-status-' + journalCaseStatus(inc.status);
 
     var dateRange = '';
     var durationText = '';
@@ -144,38 +133,38 @@ function renderIncidentTimeline(data) {
             dateRange += ' \u2013 ' + formatDateDE(inc.end_date);
             var d1 = new Date(inc.start_date), d2 = new Date(inc.end_date);
             var diffDays = Math.ceil((d2 - d1) / (1000 * 60 * 60 * 24));
-            durationText = diffDays + ' ' + (T.incident_duration_days || 'days');
+            durationText = diffDays + ' ' + T.incident_duration_days;
         } else {
-            dateRange += ' \u2013 ' + (T.incident_duration_ongoing || 'ongoing');
+            dateRange += ' \u2013 ' + T.incident_duration_ongoing;
         }
     }
 
     var hHtml = '<div class="incident-timeline-header-title">';
     hHtml += escapeHtml(inc.name);
-    hHtml += ' <span class="incident-summary-badge ' + statusClass + '">' + statusLabel + '</span>';
+    hHtml += ' <span class="incident-summary-badge ' + statusClass + '">' + journalCaseStatusLabel(inc.status) + '</span>';
     hHtml += '</div>';
     hHtml += '<div class="incident-timeline-meta">';
     if (dateRange) {
         hHtml += '<span class="incident-timeline-meta-item">';
         hHtml += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>';
-        hHtml += dateRange;
+        hHtml += escapeHtml(dateRange);
         hHtml += '</span>';
     }
     if (durationText) {
         hHtml += '<span class="incident-timeline-meta-item">';
         hHtml += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
-        hHtml += durationText;
+        hHtml += escapeHtml(durationText);
         hHtml += '</span>';
     }
     hHtml += '<span class="incident-timeline-meta-item">';
     hHtml += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
-    hHtml += entries.length + ' ' + (T.incident_entry_count || 'Entries');
+    hHtml += escapeHtml(entries.length + ' ' + T.incident_entry_count);
     hHtml += '</span>';
     hHtml += '</div>';
     if (inc.description) {
         hHtml += '<div class="incident-timeline-desc">' + escapeHtml(inc.description) + '</div>';
     }
-    header.innerHTML = hHtml;
+    header.innerHTML = docsightHTML(hHtml);
     var pdfBtn = document.createElement('button');
     pdfBtn.type = 'button';
     pdfBtn.className = 'incident-timeline-pdf-btn';
@@ -194,27 +183,27 @@ function renderIncidentTimeline(data) {
         entriesDiv.hidden = false;
         var eHtml = '<div class="incident-timeline-section-title">';
         eHtml += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 3H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2V5a2 2 0 00-2-2z"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>';
-        eHtml += (T.incident_journal_entries || 'Journal Entries');
+        eHtml += escapeHtml(T.incident_journal_entries);
         eHtml += '</div>';
         eHtml += '<div class="incident-timeline-entries-grid">';
         entries.forEach(function(entry) {
             var icon = _getEntryIcon(entry);
-            eHtml += '<div class="incident-timeline-entry" role="button" tabindex="0" data-action="openEntryModal" data-action-args="[' + entry.id + ']">';
+            eHtml += '<div class="incident-timeline-entry" role="button" tabindex="0" data-action="openEntryModal" data-action-args="' + escapeHtml(JSON.stringify([entry.id])) + '">';
             eHtml += '<div class="incident-timeline-entry-icon">' + icon + '</div>';
             eHtml += '<div class="incident-timeline-entry-body">';
-            eHtml += '<div class="incident-timeline-entry-date">' + formatDateDE(entry.date) + '</div>';
+            eHtml += '<div class="incident-timeline-entry-date">' + escapeHtml(formatDateDE(entry.date)) + '</div>';
             eHtml += '<div class="incident-timeline-entry-title">' + escapeHtml(entry.title) + '</div>';
             if (entry.description) {
                 var desc = entry.description.length > 120 ? entry.description.substring(0, 120) + '\u2026' : entry.description;
                 eHtml += '<div class="incident-timeline-entry-desc">' + escapeHtml(desc) + '</div>';
             }
             if (entry.attachment_count) {
-                eHtml += '<div class="incident-timeline-entry-att">\uD83D\uDCCE ' + entry.attachment_count + '</div>';
+                eHtml += '<div class="incident-timeline-entry-att">\uD83D\uDCCE ' + escapeHtml(entry.attachment_count) + '</div>';
             }
             eHtml += '</div></div>';
         });
         eHtml += '</div>';
-        entriesDiv.innerHTML = eHtml;
+        entriesDiv.innerHTML = docsightHTML(eHtml);
     }
 
     // -- 3. Channel status during the case window (its own request, started first) --
@@ -223,11 +212,11 @@ function renderIncidentTimeline(data) {
     // -- 4. Signal Timeline Chart --
     var chartCard = document.getElementById('incident-timeline-chart-card');
     if (timeline.length === 0) {
-        chartCard.querySelector('.incident-timeline-chart-wrap').innerHTML =
-            '<div class="incident-timeline-empty">' + (T.timeline_no_data || 'No signal data for this period') + '</div>';
+        chartCard.querySelector('.incident-timeline-chart-wrap').innerHTML = docsightHTML(
+            '<div class="incident-timeline-empty">' + escapeHtml(T.timeline_no_data) + '</div>');
     } else {
-        chartCard.querySelector('.incident-timeline-chart-wrap').innerHTML =
-            '<canvas id="incident-timeline-canvas"></canvas>';
+        chartCard.querySelector('.incident-timeline-chart-wrap').innerHTML = docsightHTML(
+            '<canvas id="incident-timeline-canvas"></canvas>');
         _renderTimelineChart(timeline);
     }
 
@@ -248,20 +237,19 @@ function renderIncidentTimeline(data) {
         bnetzDiv.hidden = false;
         var bHtml = '<div class="incident-timeline-section-title">';
         bHtml += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/></svg>';
-        bHtml += (T.incident_bnetz_measurements || 'BNetzA Measurements');
+        bHtml += escapeHtml(T.incident_bnetz_measurements);
         bHtml += '</div>';
         bnetz.forEach(function(m) {
-            var hasDeviation = m.verdict_download === 'deviation' || m.verdict_upload === 'deviation';
-            var verdictText = hasDeviation ? (T.bnetz_verdict_deviation || 'Deviation') : (T.bnetz_verdict_ok || 'OK');
-            var verdictClass = hasDeviation ? 'val-crit' : 'val-good';
+            var verdictText = T['bnetz_verdict_' + m.verdict] || m.verdict || '';
+            var verdictClass = m.verdict === 'deviation' ? 'val-crit' : m.verdict === 'ok' ? 'val-good' : 'val-muted';
             bHtml += '<div class="incident-timeline-bnetz-item">';
-            bHtml += '<span>' + formatDateDE(m.date) + '</span>';
-            bHtml += '<span>\u2193 ' + (m.download_measured_avg || 0).toFixed(1) + ' / ' + (m.download_max_tariff || 0).toFixed(0) + ' Mbps</span>';
-            bHtml += '<span>\u2191 ' + (m.upload_measured_avg || 0).toFixed(1) + ' / ' + (m.upload_max_tariff || 0).toFixed(0) + ' Mbps</span>';
-            bHtml += '<span class="incident-timeline-bnetz-verdict ' + verdictClass + '">' + verdictText + '</span>';
+            bHtml += '<span>' + escapeHtml(formatDateDE(m.date)) + '</span>';
+            if (m.download_measured_avg != null) bHtml += '<span>\u2193 ' + m.download_measured_avg.toFixed(1) + ' / ' + (m.download_max_tariff || 0).toFixed(0) + ' Mbps</span>';
+            if (m.upload_measured_avg != null) bHtml += '<span>\u2191 ' + m.upload_measured_avg.toFixed(1) + ' / ' + (m.upload_max_tariff || 0).toFixed(0) + ' Mbps</span>';
+            bHtml += '<span class="incident-timeline-bnetz-verdict ' + verdictClass + '">' + escapeHtml(verdictText) + '</span>';
             bHtml += '</div>';
         });
-        bnetzDiv.innerHTML = bHtml;
+        bnetzDiv.innerHTML = docsightHTML(bHtml);
     }
 
     // Re-initialize Lucide icons
@@ -274,6 +262,16 @@ function _timelineMs(point) {
     return point._ms;
 }
 
+/* Math.min/max.apply overflow the call stack on very large arrays. */
+function _minMax(values) {
+    var min = Infinity, max = -Infinity;
+    for (var i = 0; i < values.length; i++) {
+        if (values[i] < min) min = values[i];
+        if (values[i] > max) max = values[i];
+    }
+    return { min: min, max: max };
+}
+
 /* Plot box and scales of the case chart: SNR on the left, speed on the right, time below. */
 function journalTimelineScales(data, width, height) {
     var pad = { top: 20, right: 60, bottom: 40, left: 60 };
@@ -282,17 +280,22 @@ function journalTimelineScales(data, width, height) {
     var modem = data.filter(function(d) { return d.source === 'modem'; });
     var speedtest = data.filter(function(d) { return d.source === 'speedtest'; });
 
-    var allTs = data.map(_timelineMs);
-    var tMin = Math.min.apply(null, allTs);
-    var tMax = Math.max.apply(null, allTs);
+    var tRange = _minMax(data.map(_timelineMs));
+    var tMin = tRange.min;
+    var tMax = tRange.max;
     if (tMin === tMax) tMax = tMin + 86400000;
 
-    var snrValues = modem.map(function(d) { return d.ds_snr_min || 0; }).filter(function(v) { return v > 0; });
-    var snrMin = snrValues.length ? Math.floor(Math.min.apply(null, snrValues) - 2) : 20;
-    var snrMax = snrValues.length ? Math.ceil(Math.max.apply(null, snrValues) + 2) : 45;
+    var snrValues = modem.map(function(d) { return d.ds_snr_min; }).filter(Number.isFinite);
+    var snrRange = _minMax(snrValues);
+    var snrMin = snrValues.length ? Math.floor(snrRange.min - 2) : 20;
+    var snrMax = snrValues.length ? Math.ceil(snrRange.max + 2) : 45;
 
-    var dlValues = speedtest.map(function(d) { return d.download_mbps || 0; });
-    var speedMax = dlValues.length ? Math.ceil(Math.max.apply(null, dlValues) * 1.1) : 500;
+    var speedValues = [];
+    for (var j = 0; j < speedtest.length; j++) {
+        if (Number.isFinite(speedtest[j].download_mbps)) speedValues.push(speedtest[j].download_mbps);
+        if (Number.isFinite(speedtest[j].upload_mbps)) speedValues.push(speedtest[j].upload_mbps);
+    }
+    var speedMax = speedValues.length ? Math.ceil(_minMax(speedValues).max * 1.1) : 500;
     if (speedMax < 10) speedMax = 100;
 
     return {
@@ -322,13 +325,14 @@ function _renderTimelineChart(data) {
 
     var modem = data.filter(function(d) { return d.source === 'modem'; });
     var speedtest = data.filter(function(d) { return d.source === 'speedtest'; });
+    var hasSpeed = speedtest.some(function(d) { return Number.isFinite(d.download_mbps) || Number.isFinite(d.upload_mbps); });
     var events = data.filter(function(d) { return d.source === 'event'; });
 
-    if (modem.length === 0 && speedtest.length === 0) {
+    if (modem.length === 0 && !hasSpeed) {
         ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--muted').trim() || '#888';
         ctx.font = '13px system-ui, sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText(T.timeline_no_data || 'No signal data', W / 2, H / 2);
+        ctx.fillText(T.timeline_no_data, W / 2, H / 2);
         return;
     }
 
@@ -379,7 +383,7 @@ function _renderTimelineChart(data) {
     }
 
     // Right axis labels (Speed)
-    if (speedtest.length > 0) {
+    if (hasSpeed) {
         ctx.textAlign = 'left';
         ctx.fillStyle = goodColor;
         for (var v = 0; v <= speedMax; v += sc.speedStep) {
@@ -389,7 +393,7 @@ function _renderTimelineChart(data) {
 
     // SNR line (modem)
     if (modem.length > 1) {
-        var sorted = modem.slice().sort(function(a, b) {
+        var sorted = modem.filter(function(d) { return Number.isFinite(d.ds_snr_min); }).sort(function(a, b) {
             return _timelineMs(a) - _timelineMs(b);
         });
         ctx.strokeStyle = accentColor;
@@ -397,25 +401,24 @@ function _renderTimelineChart(data) {
         ctx.beginPath();
         sorted.forEach(function(d, i) {
             var x = xScale(_timelineMs(d));
-            var y = ySnr(d.ds_snr_min || snrMin);
+            var y = ySnr(d.ds_snr_min);
             if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
         });
         ctx.stroke();
     }
 
     // Speed dots
+    var drawSpeedDot = function(x, value, color, radius) {
+        if (!Number.isFinite(value)) return;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, yDl(value), radius, 0, Math.PI * 2);
+        ctx.fill();
+    };
     speedtest.forEach(function(d) {
         var x = xScale(_timelineMs(d));
-        // Download dot
-        ctx.fillStyle = goodColor;
-        ctx.beginPath();
-        ctx.arc(x, yDl(d.download_mbps || 0), 4, 0, Math.PI * 2);
-        ctx.fill();
-        // Upload dot (smaller)
-        ctx.fillStyle = uploadColor;
-        ctx.beginPath();
-        ctx.arc(x, yDl(d.upload_mbps || 0), 3, 0, Math.PI * 2);
-        ctx.fill();
+        drawSpeedDot(x, d.download_mbps, goodColor, 4);
+        drawSpeedDot(x, d.upload_mbps, uploadColor, 3);
     });
 
     // Event markers
@@ -452,7 +455,7 @@ function _renderTimelineChart(data) {
         ctx.fillText('SNR', lx + 16, legendY);
         lx += 50;
     }
-    if (speedtest.length > 0) {
+    if (hasSpeed) {
         ctx.fillStyle = goodColor;
         ctx.beginPath(); ctx.arc(lx + 4, legendY - 4, 3, 0, Math.PI * 2); ctx.fill();
         ctx.fillStyle = textColor;
@@ -473,7 +476,7 @@ function _renderTimelineChart(data) {
         ctx.closePath();
         ctx.fill();
         ctx.fillStyle = textColor;
-        ctx.fillText(T.timeline_source_event || 'Event', lx + 12, legendY);
+        ctx.fillText(T.timeline_source_event, lx + 12, legendY);
     }
 }
 
@@ -481,20 +484,20 @@ function _renderTimelineTable(data) {
     var div = document.getElementById('incident-timeline-signals');
 
     var healthLabels = {
-        good: T.health_good || 'Good',
-        tolerated: T.health_tolerated || 'Tolerated',
-        marginal: T.health_marginal || 'Marginal',
-        critical: T.health_critical || 'Critical'
+        good: T.health_good,
+        tolerated: T.health_tolerated,
+        marginal: T.health_marginal,
+        critical: T.health_critical
     };
 
     var tHtml = '<div class="incident-timeline-section-title">';
     tHtml += '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>';
-    tHtml += (T.correlation_timeline || 'Unified Timeline');
+    tHtml += escapeHtml(T.correlation_timeline);
     tHtml += '</div>';
     tHtml += '<table class="data-table data-table-compact data-table-list" id="incident-timeline-table"><thead><tr>';
-    tHtml += '<th>' + (T.timestamp || 'Timestamp') + '</th>';
-    tHtml += '<th>' + (T.source || 'Source') + '</th>';
-    tHtml += '<th>' + (T.event_details || 'Details') + '</th>';
+    tHtml += '<th>' + escapeHtml(T.timestamp) + '</th>';
+    tHtml += '<th>' + escapeHtml(T.source) + '</th>';
+    tHtml += '<th>' + escapeHtml(T.event_details) + '</th>';
     tHtml += '</tr></thead><tbody>';
 
     // Show newest first, limit to 200
@@ -520,20 +523,23 @@ function _renderTimelineTable(data) {
         var details = '';
 
         if (e.source === 'modem') {
-            srcBadge = '<span class="timeline-source-badge timeline-source-badge-modem">' + (T.timeline_source_modem || 'Modem') + '</span>';
-            var hLabel = healthLabels[e.health] || e.health;
-            details = '<span class="st-health-badge health-' + (e.health || 'unknown') + '">' + hLabel + '</span>';
-            details += ' SNR ' + (e.ds_snr_min != null ? e.ds_snr_min + ' dB' : '-');
-            details += ' | ' + (T.event_power || 'Power') + ' ' + (e.ds_power_avg != null ? e.ds_power_avg + ' dBmV' : '-');
+            srcBadge = '<span class="timeline-source-badge timeline-source-badge-modem">' + escapeHtml(T.timeline_source_modem) + '</span>';
+            var health = docsightHealthClass(e.health);
+            var modemText = ' SNR ' + (e.ds_snr_min != null ? e.ds_snr_min + ' dB' : '-');
+            modemText += ' | ' + T.event_power + ' ' + (e.ds_power_avg != null ? e.ds_power_avg + ' dBmV' : '-');
             if (e.ds_uncorrectable_errors != null) {
-                details += ' | ' + (T.correlation_tt_errors || 'Errors') + ' ' + e.ds_uncorrectable_errors;
+                modemText += ' | ' + T.correlation_tt_errors + ' ' + e.ds_uncorrectable_errors;
             }
+            details = '<span class="st-health-badge health-' + health + '">' + escapeHtml(healthLabels[health] || health) + '</span>' + escapeHtml(modemText);
         } else if (e.source === 'speedtest') {
-            srcBadge = '<span class="timeline-source-badge timeline-source-badge-speedtest">' + (T.timeline_source_speedtest || 'Speedtest') + '</span>';
-            details = (e.download_mbps ? e.download_mbps.toFixed(1) + ' / ' + (e.upload_mbps || 0).toFixed(1) + ' Mbps' : '');
-            if (e.ping_ms) details += ' | Ping ' + e.ping_ms + ' ms';
+            srcBadge = '<span class="timeline-source-badge timeline-source-badge-speedtest">' + escapeHtml(T.timeline_source_speedtest) + '</span>';
+            var hasDl = Number.isFinite(e.download_mbps), hasUl = Number.isFinite(e.upload_mbps);
+            var parts = [!hasDl && !hasUl ? T.settings_status_failed
+                : (hasDl ? e.download_mbps.toFixed(1) : '\u2014') + ' / ' + (hasUl ? e.upload_mbps.toFixed(1) : '\u2014') + ' Mbps'];
+            if (e.ping_ms != null) parts.push('Ping ' + e.ping_ms + ' ms');
+            details = escapeHtml(parts.join(' | '));
         } else if (e.source === 'event') {
-            srcBadge = '<span class="timeline-source-badge timeline-source-badge-event">' + (T.timeline_source_event || 'Event') + '</span>';
+            srcBadge = '<span class="timeline-source-badge timeline-source-badge-event">' + escapeHtml(T.timeline_source_event) + '</span>';
             details = typeof formatEventMessage === 'function' ? formatEventMessage(e) : escapeHtml(e.message || '');
         }
 
@@ -544,8 +550,8 @@ function _renderTimelineTable(data) {
     }
 
     tHtml += '</tbody></table>';
-    div.innerHTML = tHtml;
+    div.innerHTML = docsightHTML(tHtml);
     labelDataTable(document.getElementById('incident-timeline-table'));
     // Event messages carry arrow icons.
-    if (typeof lucide !== 'undefined') lucide.createIcons();
+    if (typeof lucide !== 'undefined') lucide.createIcons({nodes: [div]});
 }

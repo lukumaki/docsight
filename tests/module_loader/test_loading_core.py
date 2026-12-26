@@ -1,18 +1,22 @@
 """Tests for core module loading helpers and asset wiring."""
 
 # tests/test_module_loader.py
-import importlib
 import json
 import os
 import tempfile
-import textwrap
 from types import SimpleNamespace
 
 import pytest
 from flask import Flask
 from werkzeug.exceptions import NotFound
-import app.module_loader as module_loader
-from app.module_loader import ModuleInfo, validate_manifest, ManifestError, discover_modules, register_module_config, merge_module_i18n, load_module_routes, load_module_collector, load_module_publisher, setup_module_static, setup_module_templates, ModuleLoader
+from app.module_config_registry import register_module_config
+from app.module_contributions import (
+    load_module_collector, load_module_publisher, module_static_endpoint, module_static_url,
+    plan_module_static, resolve_module_i18n, resolve_module_routes, setup_module_templates,
+)
+from app.module_loader import ModuleLoader
+from app.module_registry import ManifestError, ModuleInfo
+from app.registration import apply_module_i18n, register_plan
 from tests.fs_helpers import symlink_or_skip
 
 class TestRegisterModuleConfig:
@@ -204,7 +208,7 @@ class TestMergeModuleI18n:
             with open(os.path.join(i18n_dir, "de.json"), "w") as f:
                 json.dump({"greeting": "Hallo vom Modul"}, f)
 
-            merge_module_i18n("test.mymod", i18n_dir)
+            apply_module_i18n("test.mymod", resolve_module_i18n(i18n_dir))
 
             from app.i18n import get_translations
             en = get_translations("en")
@@ -220,16 +224,35 @@ class TestMergeModuleI18n:
             with open(os.path.join(i18n_dir, "en.json"), "w") as f:
                 json.dump({"title": "English module title"}, f)
 
-            merge_module_i18n("test.english_only", i18n_dir)
+            apply_module_i18n("test.english_only", resolve_module_i18n(i18n_dir))
 
             from app.i18n import get_translations
             assert get_translations("en").get("test.english_only.title") == "English module title"
             assert get_translations("de").get("test.english_only.title") == "English module title"
 
+    def test_language_only_a_module_ships_uses_the_english_catalog(self):
+        with tempfile.TemporaryDirectory() as d:
+            i18n_dir = os.path.join(d, "i18n")
+            os.makedirs(i18n_dir)
+            for lang, text in (("en", "Hello"), ("ja", "Konnichiwa")):
+                with open(os.path.join(i18n_dir, f"{lang}.json"), "w") as f:
+                    json.dump({"greeting": text}, f)
+
+            apply_module_i18n("test.japanese", resolve_module_i18n(i18n_dir))
+
+            from app.i18n import get_translations
+            assert get_translations("ja") is get_translations("en")
+
     def test_missing_i18n_dir_skipped(self):
         """Non-existent i18n directory is silently skipped."""
-        merge_module_i18n("test.missing", "/nonexistent/i18n")
-        # Should not raise
+        from app.i18n import _TRANSLATIONS
+
+        before = {lang: dict(strings) for lang, strings in _TRANSLATIONS.items()}
+        catalogs = resolve_module_i18n("/nonexistent/i18n")
+        apply_module_i18n("test.missing", catalogs)
+
+        assert catalogs == {}
+        assert _TRANSLATIONS == before
 
 
 class TestLoadModuleRoutes:
@@ -240,9 +263,9 @@ class TestLoadModuleRoutes:
         with open(os.path.join(mod_dir, "routes.py"), "w") as f:
             f.write(content)
 
-    def test_load_blueprint_from_routes(self):
+    def test_load_blueprint_from_routes(self, make_app):
         """Load a Blueprint from a module's routes.py."""
-        app = Flask(__name__)
+        app = make_app()
         with tempfile.TemporaryDirectory() as d:
             mod_dir = os.path.join(d, "testmod")
             os.makedirs(mod_dir)
@@ -254,27 +277,22 @@ bp = Blueprint("testmod_bp", __name__)
 def hello():
     return jsonify({"msg": "hello"})
 """)
-            load_module_routes(app, "test.mod", mod_dir, "routes.py")
+            register_plan(app, resolve_module_routes("test.mod", mod_dir, "routes.py"))
             with app.test_client() as c:
                 resp = c.get("/api/modules/test.mod/hello")
                 assert resp.status_code == 200
                 assert resp.get_json()["msg"] == "hello"
 
-    def test_missing_routes_file_skipped(self):
-        """Non-existent routes.py is gracefully handled."""
-        app = Flask(__name__)
-        # Should not raise
-        load_module_routes(app, "test.missing", "/nonexistent", "routes.py")
-
-    def test_routes_file_without_blueprint_logged(self):
-        """routes.py that doesn't export bp/blueprint is warned."""
-        app = Flask(__name__)
-        with tempfile.TemporaryDirectory() as d:
-            mod_dir = os.path.join(d, "nomod")
-            os.makedirs(mod_dir)
-            self._make_routes_file(mod_dir, "x = 42\n")
-            # Should not raise, just log warning
-            load_module_routes(app, "test.nobp", mod_dir, "routes.py")
+    @pytest.mark.parametrize(("content", "error"), [
+        (None, "file not found"),
+        ("x = 42\n", "does not export a Blueprint"),
+    ])
+    def test_unusable_routes_file_rejected(self, tmp_path, content, error):
+        """A missing routes.py or one without a Blueprint rejects the contribution."""
+        if content is not None:
+            self._make_routes_file(tmp_path, content)
+        with pytest.raises(ManifestError, match=error):
+            resolve_module_routes("test.bad", str(tmp_path), "routes.py")
 
 
 class TestLoadModuleCollector:
@@ -388,7 +406,7 @@ class TestStaticAndTemplates:
             with open(os.path.join(static_dir, "test.js"), "w") as f:
                 f.write("console.log('hello');")
 
-            setup_module_static(app, "test.mod", mod_dir, "static/")
+            register_plan(app, plan_module_static("test.mod", mod_dir, "static/"))
 
             with app.test_client() as c:
                 resp = c.get("/modules/test.mod/static/test.js")
@@ -410,8 +428,8 @@ class TestStaticAndTemplates:
         symlink = static_dir / "escape.js"
         symlink_or_skip(symlink, outside_file)
 
-        setup_module_static(app, "test.mod", str(module_dir), "static/")
-        view = app.view_functions[module_loader.module_static_endpoint("test.mod")]
+        register_plan(app, plan_module_static("test.mod", str(module_dir), "static/"))
+        view = app.view_functions[module_static_endpoint("test.mod")]
 
         with app.test_request_context("/"):
             with pytest.raises(NotFound):
@@ -426,7 +444,7 @@ class TestStaticAndTemplates:
             response.close()
 
     def test_module_static_endpoint_and_url_helper_share_prefix_aware_contract(self):
-        endpoint = module_loader.module_static_endpoint("test.mod")
+        endpoint = module_static_endpoint("test.mod")
         assert endpoint == "module_static_test.mod"
 
         app = Flask(__name__)
@@ -435,17 +453,17 @@ class TestStaticAndTemplates:
             os.makedirs(static_dir)
             with open(os.path.join(static_dir, "test.js"), "w") as f:
                 f.write("console.log('hello');")
-            setup_module_static(app, "test.mod", d, "static/")
+            register_plan(app, plan_module_static("test.mod", d, "static/"))
 
             with app.test_request_context(
                 "/", environ_overrides={"SCRIPT_NAME": "/docsight"}
             ):
-                assert module_loader.module_static_url(
+                assert module_static_url(
                     "test.mod", "test.js", v="1.2.3"
                 ) == "/docsight/modules/test.mod/static/test.js?v=1.2.3"
 
             with app.test_request_context("/"):
-                assert module_loader.module_static_url(
+                assert module_static_url(
                     "test.mod", "test.js", v="1.2.3"
                 ) == "/modules/test.mod/static/test.js?v=1.2.3"
 
@@ -514,9 +532,9 @@ def status():
 
         return mod_dir
 
-    def test_load_modules_end_to_end(self):
+    def test_load_modules_end_to_end(self, make_app):
         """Full load: discover -> validate -> register config + i18n + routes."""
-        app = Flask(__name__)
+        app = make_app()
         with tempfile.TemporaryDirectory() as d:
             self._make_full_module(d, "test.alpha", "Alpha")
             self._make_full_module(d, "test.beta", "Beta")
@@ -616,8 +634,8 @@ class TestModuleAssetDetection:
         assert all(mod.enabled and mod.error is None for mod in loaded)
         assert {mod.id for mod in loader.get_enabled_modules()} == {"foo.bar", "foo_bar"}
 
-        dotted_endpoint = module_loader.module_static_endpoint("foo.bar")
-        underscored_endpoint = module_loader.module_static_endpoint("foo_bar")
+        dotted_endpoint = module_static_endpoint("foo.bar")
+        underscored_endpoint = module_static_endpoint("foo_bar")
         assert dotted_endpoint == "module_static_foo.bar"
         assert underscored_endpoint == "module_static_foo_bar"
         assert dotted_endpoint != underscored_endpoint
@@ -635,10 +653,10 @@ class TestModuleAssetDetection:
         with app.test_request_context(
             "/", environ_overrides={"SCRIPT_NAME": "/docsight"}
         ):
-            assert module_loader.module_static_url(
+            assert module_static_url(
                 "foo.bar", "main.js", v="1.2.3"
             ) == "/docsight/modules/foo.bar/static/main.js?v=1.2.3"
-            assert module_loader.module_static_url(
+            assert module_static_url(
                 "foo_bar", "main.js", v="1.2.3"
             ) == "/docsight/modules/foo_bar/static/main.js?v=1.2.3"
 
@@ -661,18 +679,18 @@ class TestModuleAssetDetection:
         loader.load_all()
 
         mod = loader.get_enabled_modules()[0]
-        endpoint = module_loader.module_static_endpoint(mod.id)
+        endpoint = module_static_endpoint(mod.id)
         assert mod.has_js is True
         assert endpoint in app.view_functions
 
         with app.test_request_context("/"):
-            assert module_loader.module_static_url(
+            assert module_static_url(
                 mod.id, "main.js", v="1.2.3"
             ) == "/modules/community.conventional/static/main.js?v=1.2.3"
         with app.test_request_context(
             "/", environ_overrides={"SCRIPT_NAME": "/docsight"}
         ):
-            assert module_loader.module_static_url(
+            assert module_static_url(
                 mod.id, "main.js", v="1.2.3"
             ) == "/docsight/modules/community.conventional/static/main.js?v=1.2.3"
 
@@ -738,10 +756,3 @@ class TestModuleAssetDetection:
         mod = loader.get_enabled_modules()[0]
         assert mod.has_css is False
         assert mod.has_js is False
-
-
-_VALID_THRESHOLDS = {
-    "downstream_power": {"_default": "256QAM", "256QAM": {"good": [-4, 13], "warning": [-6, 18], "critical": [-8, 20]}},
-    "upstream_power": {"_default": "sc_qam", "sc_qam": {"good": [41, 47], "warning": [37, 51], "critical": [35, 53]}},
-    "snr": {"_default": "256QAM", "256QAM": {"good_min": 33, "warning_min": 31, "critical_min": 30}},
-}

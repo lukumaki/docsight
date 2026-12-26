@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import sqlite3
 
@@ -400,3 +401,109 @@ def test_evidenced_module_legacy_shapes_reach_head_idempotently(
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert migrations.run_migrations(str(db_path), module_migrations) == []
     assert schema_digest(db_path) == first_digest
+
+
+def test_smart_capture_errors_from_older_versions_lose_their_details(tmp_path):
+    migrations = _migrations_module()
+    db_path = tmp_path / "legacy.db"
+    migrations.run_migrations(str(db_path), [m for m in migrations.CORE_MIGRATIONS if m.migration_id < "core-0006"])
+    rows = [  # (action_type, status, stored error, expected error)
+        ("capture", "expired", "STT returned 500: upstream body", "STT returned 500"),
+        ("capture", "expired", "STT returned 5000: body", "Unexpected error, see the DOCSight log"),
+        ("capture", "expired", "STT returned 2xx", "Unexpected error, see the DOCSight log"),
+        ("capture", "expired", "Invalid header b'Bearer leaked'", "Unexpected error, see the DOCSight log"),
+        ("capture", "expired", "no matching result within timeout window", "no matching result within timeout window"),
+        ("capture", "expired", None, None),
+        ("capture", "fired", "trigger response timeout; external run state unknown", "trigger response timeout; external run state unknown"),
+        ("other", "expired", "adapter specific: details", "adapter specific: details"),
+    ]
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO smart_capture_executions (trigger_type, action_type, status, last_error, created_at) "
+            "VALUES ('t', ?, ?, ?, '2026-01-01T00:00:00Z')",
+            [row[:3] for row in rows],
+        )
+
+    migrations.run_migrations(str(db_path), migrations.CORE_MIGRATIONS)
+    with sqlite3.connect(db_path) as conn:  # applying it twice changes nothing
+        migrations._apply_smart_capture_error_scrub(conn)
+
+    with sqlite3.connect(db_path) as conn:
+        errors = [row[0] for row in conn.execute("SELECT last_error FROM smart_capture_executions ORDER BY id")]
+    assert errors == [row[3] for row in rows]
+
+
+def test_unmeasured_zero_summaries_from_older_versions_become_null(tmp_path):
+    migrations = _migrations_module()
+    db_path = tmp_path / "legacy.db"
+    migrations.run_migrations(str(db_path), [m for m in migrations.CORE_MIGRATIONS if m.migration_id < "core-0007"])
+
+    def summary(value, **measured):
+        return {f"{key}_{part}": measured.get(key, value) for key in ("ds_power", "us_power", "ds_snr") for part in ("min", "max", "avg")}
+
+    rows = [  # (summary, downstream channels, upstream channels, expected summary)
+        (summary(0), [], [], summary(None)),
+        (summary(0), [{"power": None, "snr": None}], [{"power": None}], summary(None)),
+        (summary(0, ds_power=3.0), [{"power": 3.0, "snr": None}], [], summary(None, ds_power=3.0)),
+        (summary(0, ds_snr=38.0), [{"power": 0.0, "snr": 38.0}], [{"power": 0.0}], summary(0, ds_snr=38.0)),
+        (summary(0), ["unknown"], [], summary(0, us_power=None)),
+        (summary(0), ['{"power": 0}'], [], summary(0, us_power=None)),
+        (summary(False), [], [], summary(False)),
+        (summary(0), None, {"power": None}, summary(0)),
+        ({**summary(0), "ds_power_min": -1.0, "ds_power_max": 1.0}, [{"power": None, "snr": None}], [],
+         {**summary(None), "ds_power_min": -1.0, "ds_power_avg": 0, "ds_power_max": 1.0}),
+    ]
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO snapshots (timestamp, summary_json, ds_channels_json, us_channels_json) VALUES ('t', ?, ?, ?)",
+            [tuple(json.dumps(value) for value in row[:3]) for row in rows] + [("not json", "[]", "[]")],
+        )
+
+    migrations.run_migrations(str(db_path), migrations.CORE_MIGRATIONS)
+
+    with sqlite3.connect(db_path) as conn:
+        stored = [row[0] for row in conn.execute("SELECT summary_json FROM snapshots ORDER BY id")]
+        migrations._apply_unmeasured_summary_null(conn)  # applying it twice changes nothing
+        assert [row[0] for row in conn.execute("SELECT summary_json FROM snapshots ORDER BY id")] == stored
+    assert [json.loads(value) for value in stored[:-1]] == [row[3] for row in rows]
+    assert stored[-1] == "not json"
+
+
+@pytest.mark.parametrize("fixed_before", [False, True], ids=["older-version", "already-fixed"])
+def test_speedtest_times_with_an_offset_are_stored_in_utc_once(tmp_path, monkeypatch, fixed_before):
+    from app.modules.speedtest.storage import SpeedtestStorage
+
+    db_path = str(tmp_path / "speedtest.db")
+    stored = {1: "2025-01-15T11:30:00+01:00", 2: "2025-01-15T10:30:00Z", 3: "2025-01-15T10:30:00", 4: "late+01:00"}
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("CREATE TABLE speedtest_results (id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL);"
+                           "CREATE TABLE speedtest_meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany("INSERT INTO speedtest_results VALUES (?, ?)", stored.items())
+        if fixed_before:
+            conn.execute("INSERT INTO speedtest_meta VALUES ('ts_migrated', '1')")
+
+    SpeedtestStorage(db_path)
+    for module in ("app.storage.migrations", "app.modules.speedtest.storage"):
+        monkeypatch.setattr(f"{module}.write_transaction", lambda *a: pytest.fail("an up-to-date database is not written"))
+    SpeedtestStorage(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        assert dict(conn.execute("SELECT id, timestamp FROM speedtest_results")) == (
+            stored if fixed_before else {**stored, 1: "2025-01-15T10:30:00Z"})
+
+
+def test_add_column_if_missing_matches_names_case_insensitively(tmp_path):
+    migrations = _migrations_module()
+    with sqlite3.connect(tmp_path / "case.db") as conn:
+        conn.execute("CREATE TABLE things (id INTEGER PRIMARY KEY, Label TEXT)")
+        assert migrations.add_column_if_missing(conn, "things", "Label", "Label TEXT") is False
+        assert migrations.add_column_if_missing(conn, "things", "Note", "Note TEXT") is True
+        assert migrations.add_column_if_missing(conn, "things", "Note", "Note TEXT") is False
+
+
+def test_storage_accepts_a_bare_file_name(tmp_path, monkeypatch):
+    from app.storage import SnapshotStorage
+
+    monkeypatch.chdir(tmp_path)
+    SnapshotStorage("bare.db", max_days=7)
+    assert (tmp_path / "bare.db").exists()

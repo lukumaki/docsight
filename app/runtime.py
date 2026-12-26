@@ -2,62 +2,30 @@
 
 from __future__ import annotations
 
+import logging
 import os
-import secrets
-import stat
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import requests
-from flask import Flask, current_app
+from flask import Flask, current_app, has_app_context
 
+from .config import write_private_file as _write_private_file
 from .drivers import create_driver_registry
 from .drivers.registry import DriverRegistry
 
+if TYPE_CHECKING:
+    from .config import ConfigManager
 
+
+log = logging.getLogger("docsis.runtime")
 DOCSIGHT_EXTENSION_KEY = "docsight"
 _GITHUB_RELEASE_URL = "https://api.github.com/repos/itsDNNS/docsight/releases/latest"
+_SESSION_KEY_BYTES = 32
 _T = TypeVar("_T")
-
-
-def _write_private_file(path: str, value: bytes) -> None:
-    """Atomically replace a private state file with mode 0600."""
-    data_dir = os.path.dirname(path)
-    os.makedirs(data_dir, exist_ok=True)
-    temp_path = f"{path}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
-    fd = None
-    try:
-        fd = os.open(
-            temp_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            stat.S_IRUSR | stat.S_IWUSR,
-        )
-        with os.fdopen(fd, "wb") as handle:
-            fd = None
-            handle.write(value)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-        try:
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-            directory_fd = os.open(data_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        except OSError:
-            pass
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            os.unlink(temp_path)
-        except FileNotFoundError:
-            pass
 
 
 def _version_newer(latest: str, current: str) -> bool:
@@ -191,10 +159,6 @@ class LoginRateLimiter:
             for ip in oldest[:len(self._attempts) - self._max_tracked_ips]:
                 self._attempts.pop(ip, None)
 
-    def prune(self, now: float | None = None) -> None:
-        with self._lock:
-            self._prune_locked(self._clock() if now is None else now)
-
     def retry_after(self, ip: str) -> float:
         now = self._clock()
         with self._lock:
@@ -259,7 +223,12 @@ class UpdateChecker:
                 should_start = True
             latest = self._latest
         if should_start:
-            self._spawn(self._refresh)
+            try:
+                self._spawn(self._refresh)
+            except Exception:
+                with self._lock:
+                    self._checking = False
+                raise
         return latest
 
     def _refresh(self) -> None:
@@ -270,8 +239,8 @@ class UpdateChecker:
             result = tag if latest and latest != current and _version_newer(latest, current) else None
             with self._lock:
                 self._latest = result
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Release update check failed (%s)", type(exc).__name__)
         finally:
             with self._lock:
                 self._checked_at = self._clock()
@@ -297,13 +266,13 @@ class AuthStateStore:
     def load_or_create_session_key(self) -> bytes:
         if os.path.exists(self.key_path):
             with open(self.key_path, "rb") as handle:
-                return handle.read()
-        key = os.urandom(32)
-        _write_private_file(self.key_path, key)
-        return key
+                key = handle.read()
+            if len(key) >= _SESSION_KEY_BYTES:
+                return key
+        return self.rotate_session_key()
 
     def rotate_session_key(self) -> bytes:
-        key = os.urandom(32)
+        key = os.urandom(_SESSION_KEY_BYTES)
         _write_private_file(self.key_path, key)
         return key
 
@@ -311,7 +280,7 @@ class AuthStateStore:
         try:
             with open(self.auth_state_path, "r", encoding="ascii") as handle:
                 value = handle.read().strip()
-        except (FileNotFoundError, OSError, UnicodeError):
+        except (OSError, UnicodeError):
             return None
         if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
             return None
@@ -326,9 +295,9 @@ class DerivedStorageCache:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._values: dict[str, Any] = {}
+        self._values: dict[Hashable, Any] = {}
 
-    def get(self, key: str, factory: Callable[[], _T]) -> _T:
+    def get(self, key: Hashable, factory: Callable[[], _T]) -> _T:
         with self._lock:
             if key not in self._values:
                 self._values[key] = factory()
@@ -342,12 +311,18 @@ class DerivedStorageCache:
         with self._lock:
             self._values[key] = value
 
+    def drop_storages(self, db_paths: set[str]) -> None:
+        """Forget the cached ``(storage class, db path)`` entries of these databases."""
+        with self._lock:
+            for key in [k for k in self._values if isinstance(k, tuple) and len(k) >= 2 and k[1] in db_paths]:
+                del self._values[key]
+
 
 @dataclass(repr=False)
 class DocsightRuntime:
     """All mutable runtime collaborators belonging to one Flask application."""
 
-    config_manager: Any = field(repr=False)
+    config_manager: ConfigManager = field(repr=False)
     auth_state: AuthStateStore = field(repr=False)
     update_checker: UpdateChecker = field(repr=False)
     storage: Any | None = field(default=None, repr=False)
@@ -360,6 +335,13 @@ class DocsightRuntime:
     modem_collector: Any | None = field(default=None, repr=False)
     collectors: list[Any] = field(default_factory=list, repr=False)
     last_manual_poll: float = field(default=0.0, repr=False)
+    smart_capture_ticks: int = field(default=0, repr=False)
+    # time.monotonic() until which the first admin password may be set.
+    password_setup_deadline: float = field(default=0.0, repr=False)
+    password_setup_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    # Guards secret_key rotation and the persisted auth state; reentrant because
+    # the auth helpers that take it call each other.
+    auth_state_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _last_manual_poll_lock: threading.Lock = field(
         default_factory=threading.Lock,
         init=False,
@@ -392,11 +374,6 @@ class DocsightRuntime:
         with self._last_manual_poll_lock:
             self.last_manual_poll = value
 
-    @property
-    def _state(self) -> Mapping[str, object]:
-        """Read-only snapshot retained for collector duck-type compatibility."""
-        return MappingProxyType(self.get_state())
-
 
 def attach_runtime(app: Flask, runtime: DocsightRuntime) -> None:
     if DOCSIGHT_EXTENSION_KEY in app.extensions:
@@ -416,3 +393,16 @@ def get_runtime(app: Flask) -> DocsightRuntime:
 
 def current_runtime() -> DocsightRuntime:
     return get_runtime(current_app._get_current_object())
+
+
+def derived_storage_for(storage_cls: Callable[[str], _T], db_path: str) -> _T:
+    """The current app's cached ``storage_cls(db_path)``; a new one outside an app context."""
+    if not has_app_context():
+        return storage_cls(db_path)
+    return current_runtime().derived_storage.get((storage_cls, db_path), lambda: storage_cls(db_path))
+
+
+def core_derived_storage(storage_cls: Callable[[str], _T]) -> _T | None:
+    """The current app's cached ``storage_cls(core db path)``, or None without core storage."""
+    runtime = current_runtime()
+    return derived_storage_for(storage_cls, runtime.storage.db_path) if runtime.storage else None

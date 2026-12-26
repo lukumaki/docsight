@@ -5,7 +5,7 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 from app.theme_registry import download_theme, fetch_registry
-from app.module_download import validate_registry_entry
+from app.module_download import RegistryFetchError, validate_registry_entry
 
 
 @pytest.mark.parametrize("files,valid", [
@@ -50,7 +50,7 @@ class TestValidateRegistryEntry:
 
 
 class TestFetchRegistry:
-    @patch("app.module_download.urllib.request.urlopen")
+    @patch("app.module_download._open_trusted_url")
     def test_fetches_and_parses_registry(self, mock_urlopen):
         registry = {
             "version": 1,
@@ -75,13 +75,17 @@ class TestFetchRegistry:
         result = fetch_registry("https://raw.githubusercontent.com/user/repo/main/registry.json")
         assert len(result) == 1
         assert result[0]["id"] == "docsight.theme_neon"
+        mock_urlopen.assert_called_once_with(
+            "https://raw.githubusercontent.com/user/repo/main/registry.json", timeout=10)
 
-    @patch("app.module_download.urllib.request.urlopen")
-    def test_returns_empty_on_error(self, mock_urlopen):
+    @patch("app.module_download._open_trusted_url")
+    def test_raises_on_error(self, mock_urlopen):
         mock_urlopen.side_effect = Exception("Network error")
-        result = fetch_registry("https://raw.githubusercontent.com/user/repo/main/registry.json")
-        assert result == []
+        with pytest.raises(RegistryFetchError):
+            fetch_registry("https://raw.githubusercontent.com/user/repo/main/registry.json")
 
-    def test_rejects_untrusted_url(self):
-        result = fetch_registry("https://example.com/registry.json")
-        assert result == []
+    @patch("app.module_download._open_trusted_url")
+    def test_rejects_untrusted_url(self, mock_urlopen):
+        with pytest.raises(RegistryFetchError):
+            fetch_registry("https://example.com/registry.json")
+        mock_urlopen.assert_not_called()

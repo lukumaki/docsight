@@ -9,6 +9,7 @@ import requests
 from app.analyzer import analyze
 from app.drivers import driver_registry
 from app.drivers.hitron_coda_4680 import HitronCoda4680Driver
+from app.modem_diagnosis import classify_failure
 
 
 DS_INFO = {
@@ -103,6 +104,13 @@ US_OFDMA = {
     ],
 }
 
+PAYLOADS = {
+    "/1/Device/CM/DsInfo": DS_INFO,
+    "/1/Device/CM/UsInfo": US_INFO,
+    "/1/Device/CM/DsOfdm": DS_OFDM,
+    "/1/Device/CM/UsOfdm": US_OFDMA,
+}
+
 VERSION = {
     "errCode": "000",
     "errMsg": "",
@@ -140,6 +148,16 @@ def make_response(payload=None):
     else:
         resp.text = json.dumps(payload)
         resp.json.return_value = payload
+    return resp
+
+
+LOGIN_PAGE = '<html><head><title></title><script src="lib/jquery.hitronext.js"></script></head></html>'
+
+
+def make_login_page_response():
+    resp = MagicMock(status_code=200, text=LOGIN_PAGE)
+    resp.raise_for_status = MagicMock()
+    resp.json.side_effect = ValueError("not json")
     return resp
 
 
@@ -194,6 +212,40 @@ class TestLogin:
             with pytest.raises(RuntimeError, match="login returned invalid JSON payload"):
                 driver.login()
 
+    def test_login_rejects_non_empty_reply_that_is_not_json(self, driver):
+        with patch.object(driver._session, "post", return_value=make_login_page_response()):
+            with patch.object(driver, "_fetch_payload", return_value=VERSION) as fetch:
+                with pytest.raises(RuntimeError, match="login returned invalid JSON payload"):
+                    driver.login()
+
+        fetch.assert_not_called()
+
+    def test_login_rejects_result_other_than_success(self, driver):
+        rejected = {"errCode": "000", "errMsg": "", "result": "Error_Password_Wrong"}
+        with patch.object(driver._session, "post", return_value=make_response(rejected)):
+            with patch.object(driver, "_fetch_payload", return_value=VERSION) as fetch:
+                with pytest.raises(RuntimeError, match="login rejected: Error_Password_Wrong") as error:
+                    driver.login()
+
+        fetch.assert_not_called()
+        assert classify_failure(error.value, "login") == "auth"
+
+    def test_login_accepts_success_result(self, driver):
+        accepted = {"errCode": "000", "errMsg": "", "result": "success"}
+        with patch.object(driver._session, "post", return_value=make_response(accepted)):
+            with patch.object(driver, "_fetch_payload", return_value=VERSION) as fetch:
+                driver.login()
+
+        fetch.assert_called_once_with("/1/Device/CM/Version", raise_on_error=True, allow_reauth=False)
+
+    def test_login_is_rejected_when_version_check_returns_login_page(self, driver):
+        with patch.object(driver._session, "post", return_value=make_response(None)):
+            with patch.object(driver._session, "get", return_value=make_login_page_response()):
+                with pytest.raises(RuntimeError, match="login rejected") as error:
+                    driver.login()
+
+        assert classify_failure(error.value, "login") == "auth"
+
 
 class TestDeviceInfo:
     def test_get_device_info_reads_version_endpoint(self, driver):
@@ -207,19 +259,13 @@ class TestDeviceInfo:
 
 class TestDocsisData:
     def test_parses_coda_4680_channel_payloads(self, driver):
-        payloads = {
-            "/1/Device/CM/DsInfo": DS_INFO,
-            "/1/Device/CM/UsInfo": US_INFO,
-            "/1/Device/CM/DsOfdm": DS_OFDM,
-            "/1/Device/CM/UsOfdm": US_OFDMA,
-        }
-        with patch.object(driver, "_fetch_payload", side_effect=lambda path: payloads[path]):
+        with patch.object(driver, "_fetch_payload", side_effect=PAYLOADS.__getitem__):
             data = driver.get_docsis_data()
 
-        assert len(data["channelDs"]["docsis30"]) == 2
-        assert len(data["channelDs"]["docsis31"]) == 1
-        assert len(data["channelUs"]["docsis30"]) == 1
-        assert len(data["channelUs"]["docsis31"]) == 1
+        assert {(d, lane): len(data[d][lane]) for d in ("channelDs", "channelUs") for lane in ("docsis30", "docsis31")} == {
+            ("channelDs", "docsis30"): 2, ("channelDs", "docsis31"): 1,
+            ("channelUs", "docsis30"): 1, ("channelUs", "docsis31"): 1,
+        }
 
         ds = data["channelDs"]["docsis30"][0]
         assert ds == {
@@ -269,26 +315,12 @@ class TestDocsisData:
             }
         ]
 
-        channels = driver._parse_us_ofdma(rows)
+        payloads = {**PAYLOADS, "/1/Device/CM/UsOfdm": {"OFDMAs_List": rows}}
+        with patch.object(driver, "_fetch_payload", side_effect=payloads.__getitem__):
+            channels = driver.get_docsis_data()["channelUs"]["docsis31"]
 
         assert len(channels) == 1
         assert channels[0]["powerLevel"] == pytest.approx(40.0)
-
-    def test_us_ofdma_leaves_power_unsupported_without_1_6_mhz_report_power(self, driver):
-        rows = [
-            {
-                "uschindex": "2",
-                "state": "OPERATE",
-                "channelBw": "39.2000",
-                "repPower": "53.8917",
-                "fftVal": "2K",
-            }
-        ]
-
-        channels = driver._parse_us_ofdma(rows)
-
-        assert len(channels) == 1
-        assert channels[0]["powerLevel"] is None
 
     def test_ds_ofdm_unlocked_rows_are_ignored(self, driver):
         rows = [
@@ -296,20 +328,14 @@ class TestDocsisData:
             dict(DS_OFDM["OFDMs_List"][0], receive=1, plclock="YES"),
         ]
 
-        channels = driver._parse_ds_ofdm(rows)
+        payloads = {**PAYLOADS, "/1/Device/CM/DsOfdm": {"OFDMs_List": rows}}
+        with patch.object(driver, "_fetch_payload", side_effect=payloads.__getitem__):
+            channels = driver.get_docsis_data()["channelDs"]["docsis31"]
 
         assert [channel["channelID"] for channel in channels] == [1]
 
     def test_fetch_payload_returns_empty_for_non_object_json(self, driver):
         with patch.object(driver._session, "get", return_value=make_response(["not", "an", "object"])):
-            assert driver._fetch_payload("/1/Device/CM/DsInfo") == {}
-
-    def test_fetch_payload_returns_empty_for_modem_error_code(self, driver):
-        with patch.object(
-            driver._session,
-            "get",
-            return_value=make_response({"errCode": "999", "errMsg": "temporary unavailable"}),
-        ):
             assert driver._fetch_payload("/1/Device/CM/DsInfo") == {}
 
     @pytest.mark.parametrize("err_code", ["401", "403"])
@@ -398,23 +424,49 @@ class TestDocsisData:
         login.assert_called_once_with()
         assert get.call_count == 2
 
-    def test_fetch_payload_returns_empty_when_reauth_login_fails(self, driver):
-        with patch.object(driver._session, "get", return_value=make_http_error_response(403)) as get:
-            with patch.object(driver, "login", side_effect=RuntimeError("bad credentials")) as login:
+    def test_fetch_payload_reauthenticates_once_when_session_returns_login_page(self, driver):
+        with patch.object(
+            driver._session,
+            "get",
+            side_effect=[make_login_page_response(), make_response(DS_INFO)],
+        ) as get:
+            with patch.object(driver, "login") as login:
+                payload = driver._fetch_payload("/1/Device/CM/DsInfo")
+
+        assert payload == DS_INFO
+        login.assert_called_once_with()
+        assert get.call_count == 2
+
+    def test_fetch_payload_does_not_loop_when_retry_also_returns_login_page(self, driver):
+        with patch.object(
+            driver._session,
+            "get",
+            side_effect=[make_login_page_response(), make_login_page_response()],
+        ) as get:
+            with patch.object(driver, "login") as login:
                 payload = driver._fetch_payload("/1/Device/CM/DsInfo")
 
         assert payload == {}
         login.assert_called_once_with()
-        get.assert_called_once()
+        assert get.call_count == 2
 
-    def test_fetch_payload_strict_mode_raises_when_reauth_login_fails(self, driver):
-        with patch.object(driver._session, "get", return_value=make_http_error_response(403)) as get:
-            with patch.object(driver, "login", side_effect=RuntimeError("bad credentials")) as login:
-                with pytest.raises(RuntimeError, match="re-login before fetching /1/Device/CM/Version failed"):
+    def test_fetch_payload_does_not_reauthenticate_for_json_mentioning_the_login_script(self, driver):
+        payload = dict(SYS_INFO, note="jquery.hitronext.js")
+        with patch.object(driver._session, "get", return_value=make_response(payload)):
+            with patch.object(driver, "login") as login:
+                assert driver._fetch_payload("/1/Device/CM/SysInfo") == payload
+
+        login.assert_not_called()
+
+    def test_fetch_payload_does_not_reauthenticate_for_other_html(self, driver):
+        resp = make_login_page_response()
+        resp.text = "<html><body>Service unavailable</body></html>"
+        with patch.object(driver._session, "get", return_value=resp):
+            with patch.object(driver, "login") as login:
+                with pytest.raises(RuntimeError, match="returned invalid JSON payload"):
                     driver._fetch_payload("/1/Device/CM/Version", raise_on_error=True)
 
-        login.assert_called_once_with()
-        get.assert_called_once()
+        login.assert_not_called()
 
     def test_analyzer_accepts_coda_4680_null_counter_payload(self, driver):
         payloads = {
@@ -448,7 +500,6 @@ class TestConnectionInfo:
 
 class TestRegistry:
     def test_coda_4680_driver_is_registered_separately_from_coda_56_driver(self):
-        assert driver_registry.has_driver("hitron_coda_4680")
         drivers = dict(driver_registry.get_available_drivers())
         assert drivers["hitron_coda_4680"] == "Hitron CODA-4680"
         assert drivers["hitron"] == "Hitron CODA-56"

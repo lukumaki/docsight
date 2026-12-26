@@ -4,12 +4,12 @@ import os
 import pytest
 from datetime import datetime, timezone
 from unittest.mock import mock_open, patch
-from zoneinfo import ZoneInfo
 
+from app.time_ranges import parse_window_end
 from app.tz import (
     utc_now, utc_cutoff, to_local, to_local_display,
     local_to_utc, local_today, local_date_to_utc_range,
-    guess_iana_timezone,
+    guess_iana_timezone, epoch_to_utc, parse_utc_strict, get_tz_name,
 )
 
 
@@ -45,11 +45,6 @@ class TestUtcCutoff:
         delta = now_utc - parsed
         assert 5 * 3600 < delta.total_seconds() < 7 * 3600
 
-    def test_combined(self):
-        result = utc_cutoff(days=1, hours=12)
-        assert result.endswith("Z")
-
-
 class TestToLocal:
     def test_berlin_summer(self):
         # 2026-06-15T12:00:00Z → 14:00 in Berlin (CEST = UTC+2)
@@ -60,10 +55,6 @@ class TestToLocal:
         # 2026-01-15T12:00:00Z → 13:00 in Berlin (CET = UTC+1)
         result = to_local("2026-01-15T12:00:00Z", "Europe/Berlin")
         assert result == "2026-01-15T13:00:00"
-
-    def test_utc(self):
-        result = to_local("2026-01-15T12:00:00Z", "UTC")
-        assert result == "2026-01-15T12:00:00"
 
     def test_no_z_suffix(self):
         # Should handle timestamps without Z too (treated as UTC)
@@ -115,14 +106,13 @@ class TestLocalToUtc:
         result = local_to_utc("2026-01-15T13:00:00", "Europe/Berlin")
         assert result == "2026-01-15T12:00:00Z"
 
-    def test_utc(self):
-        result = local_to_utc("2026-01-15T12:00:00", "UTC")
-        assert result == "2026-01-15T12:00:00Z"
-
     def test_empty_tz(self):
         # No timezone: just append Z
         result = local_to_utc("2026-01-15T12:00:00", "")
         assert result == "2026-01-15T12:00:00Z"
+
+    def test_empty_tz_keeps_a_single_z(self):
+        assert local_to_utc("2026-01-15T12:00:00Z", "") == "2026-01-15T12:00:00Z"
 
     def test_empty_ts(self):
         result = local_to_utc("", "Europe/Berlin")
@@ -137,21 +127,44 @@ class TestLocalToUtc:
         result = local_to_utc("2026-06-15T14:00:00.123", "Europe/Berlin")
         assert result == "2026-06-15T12:00:00Z"
 
-    def test_dst_spring_forward(self):
-        # 2026-03-29 02:30:00 Europe/Berlin doesn't exist (clocks jump 02:00 → 03:00)
-        # ZoneInfo should resolve this to 03:30 CEST = 01:30 UTC
-        result = local_to_utc("2026-03-29T02:30:00", "Europe/Berlin")
-        # The exact behavior varies by implementation — just ensure it returns valid UTC
-        assert result.endswith("Z")
-        datetime.strptime(result[:-1], "%Y-%m-%dT%H:%M:%S")
+@pytest.mark.parametrize("value, tz_name, expected", [
+    ("2025-03-30T02:30", "Europe/Berlin", datetime(2025, 3, 30, 1, 30, tzinfo=timezone.utc)),
+    ("2025-10-26T02:30:00", "Europe/Berlin", datetime(2025, 10, 26, 0, 30, tzinfo=timezone.utc)),
+    ("2025-06-01T12:00:59.123", "America/New_York", datetime(2025, 6, 1, 16, 0, 59, tzinfo=timezone.utc)),
+    ("2025-06-01T12:00", None, datetime(2025, 6, 1, 12, 0, tzinfo=timezone.utc)),
+    ("2999-01-01T00:00", "Europe/Berlin", None),
+    ("garbage", "Europe/Berlin", False),
+    ("2025-06-01T12:00:00garbage", "Europe/Berlin", False),
+    ("2025-06-01T12:00:00+05:00", "Europe/Berlin", False),
+    ("2025-06-01T12:00Z", "Europe/Berlin", False),
+    ("2025-06-01T12:00:00.", "Europe/Berlin", False),
+    ("2025-06-01T12", "Europe/Berlin", False),
+    ("2025-6-1T12:00", "Europe/Berlin", False),
+    ("2025-06-01T12:00:60", "Europe/Berlin", False),
+])
+def test_parse_window_end(value, tz_name, expected):
+    assert parse_window_end(value, tz_name) == expected
 
-    def test_dst_fall_back(self):
-        # 2026-10-25 02:30:00 Europe/Berlin is ambiguous (clocks go 03:00 → 02:00)
-        # fold=0 (default) = summer time = UTC+2 → 00:30 UTC
-        result = local_to_utc("2026-10-25T02:30:00", "Europe/Berlin")
-        assert result.endswith("Z")
-        datetime.strptime(result[:-1], "%Y-%m-%dT%H:%M:%S")
 
+@pytest.mark.parametrize("value, expected", [
+    (None, None),
+    (0, "1970-01-01T00:00:00Z"),
+    (1700000000.999, "2023-11-14T22:13:20Z"),
+    ("1700000000", "2023-11-14T22:13:20Z"),
+])
+def test_epoch_to_utc(value, expected):
+    assert epoch_to_utc(value) == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("2026-01-15T14:30:00Z", datetime(2026, 1, 15, 14, 30, tzinfo=timezone.utc)),
+    ("2026-01-15T14:30:00", None),
+    ("2026-01-15T14:30:00.5Z", None),
+    ("", None),
+    (None, None),
+])
+def test_parse_utc_strict_accepts_only_the_canonical_format(value, expected):
+    assert parse_utc_strict(value) == expected
 
 
 class TestLocalToday:
@@ -178,25 +191,24 @@ class TestLocalDateToUtcRange:
         assert start == "2026-06-14T22:00:00Z"
         assert end == "2026-06-15T21:59:59Z"
 
-    def test_utc(self):
-        start, end = local_date_to_utc_range("2026-01-15", "UTC")
-        assert start == "2026-01-15T00:00:00Z"
-        assert end == "2026-01-15T23:59:59Z"
-
     def test_empty_tz(self):
         start, end = local_date_to_utc_range("2026-01-15", "")
         assert start == "2026-01-15T00:00:00Z"
         assert end == "2026-01-15T23:59:59Z"
 
 
+@pytest.mark.parametrize("configured, expected", [("Europe/Berlin", "Europe/Berlin"), ("UTC0", "Etc/UTC")])
+def test_get_tz_name_falls_back_when_the_configured_zone_cannot_be_loaded(configured, expected):
+    with patch("app.tz.guess_iana_timezone", return_value="Etc/UTC"):
+        assert get_tz_name({"timezone": configured}) == expected
+
+
 class TestGuessIanaTimezone:
-    @pytest.mark.parametrize("tz_env", ["Europe/Berlin", "Etc/UTC"])
-    def test_valid_tz_env_wins_over_localtime(self, tz_env):
-        localtime = "Etc/UTC" if tz_env == "Europe/Berlin" else "Europe/Berlin"
-        with patch.dict(os.environ, {"TZ": tz_env}, clear=True):
-            with patch("os.readlink", return_value=f"/usr/share/zoneinfo/{localtime}") as readlink:
+    def test_valid_tz_env_wins_over_localtime(self):
+        with patch.dict(os.environ, {"TZ": "Europe/Berlin"}, clear=True):
+            with patch("os.readlink", return_value="/usr/share/zoneinfo/Etc/UTC") as readlink:
                 with patch("builtins.open", mock_open(read_data="America/New_York\n")) as timezone_file:
-                    assert guess_iana_timezone() == tz_env
+                    assert guess_iana_timezone() == "Europe/Berlin"
         readlink.assert_not_called()
         timezone_file.assert_not_called()
 

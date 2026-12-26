@@ -22,15 +22,12 @@ import requests
 from cryptography.hazmat.primitives.ciphers.aead import AESCCM
 
 from .base import ModemDriver
-from .formats.primitives import normalize_modulation
+from .format_compat import unwrap
 from .formats.vodafone import (
-    parse_tg_frequency,
-    parse_tg_power,
-    parse_vodafone_number,
     parse_vodafone_station_cga_json,
     parse_vodafone_station_tg_embedded_json,
 )
-from .utils import pbkdf2_sha256
+from .utils import pbkdf2_sha256, request_error_summary
 from ..types import DocsisData, DeviceInfo, ConnectionInfo
 
 log = logging.getLogger("docsis.driver.vodafone_station")
@@ -44,6 +41,10 @@ def _aes_ccm_encrypt_hex(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes)
 def _aes_ccm_decrypt_hex(key: bytes, nonce: bytes, encrypted_hex: str, aad: bytes) -> bytes:
     """Decrypt AES-CCM ciphertext+tag stored as hex."""
     return AESCCM(key, tag_length=16).decrypt(nonce, bytes.fromhex(encrypted_hex), aad)
+
+
+class _RetryFailed(RuntimeError):
+    """A stale-session retry ran out; raised by ``_retry_after_relogin``."""
 
 
 class VodafoneStationDriver(ModemDriver):
@@ -67,8 +68,6 @@ class VodafoneStationDriver(ModemDriver):
 
         # TG-specific state
         self._tg_nonce = None
-        self._tg_key = None
-        self._tg_iv = None
 
     # ── Public API ────────────────────────────────────────────
 
@@ -93,7 +92,9 @@ class VodafoneStationDriver(ModemDriver):
         """Retrieve device model and firmware info."""
         if self._variant == self.VARIANT_CGA:
             return self._get_device_info_cga()
-        return self._get_device_info_tg()
+        elif self._variant == self.VARIANT_TG:
+            return self._get_device_info_tg()
+        raise RuntimeError("Not authenticated. Call login() first.")
 
     def get_connection_info(self) -> ConnectionInfo:
         """Retrieve internet connection info."""
@@ -123,7 +124,6 @@ class VodafoneStationDriver(ModemDriver):
             log.error("TG login attempt also failed: %s", e)
             self._session.cookies.clear()
             self._tg_nonce = None
-            self._tg_key = None
             raise RuntimeError(
                 "Vodafone Station authentication failed. "
                 "Could not detect hardware variant (tried CGA and TG flows). "
@@ -179,13 +179,13 @@ class VodafoneStationDriver(ModemDriver):
         )
         r1.raise_for_status()
         salt_data = r1.json()
-        log.debug("CGA salt response: %s", salt_data)
+        log.debug("CGA salt response keys: %s", list(salt_data))
 
         salt = salt_data.get("salt", "")
         salt_webui = salt_data.get("saltwebui", "")
         if not salt or not salt_webui:
             raise RuntimeError(
-                f"CGA: No salt/saltwebui in response (got: {salt_data})"
+                f"CGA: No salt/saltwebui in response (keys: {list(salt_data)})"
             )
 
         # Step 2: First PBKDF2 -- password + salt -> hash1
@@ -278,29 +278,20 @@ class VodafoneStationDriver(ModemDriver):
         - OFDMA US:  channelidup, CentralFrequency, power, FFT, ChannelType
         """
         try:
-            r = self._cga_request("GET", "/api/v1/sta_docsis_status")
-            raw = r.json()
-        except requests.RequestException as e:
-            # Stale session: re-login and retry once
-            if hasattr(e, 'response') and e.response is not None and e.response.status_code in (400, 401, 403):
-                log.warning("CGA DOCSIS request failed (%s), re-authenticating and retrying", e.response.status_code)
-                self._invalidate_cga_session()
-                try:
-                    self._login_cga()
-                    r = self._cga_request("GET", "/api/v1/sta_docsis_status")
-                    raw = r.json()
-                except Exception as retry_err:
-                    self._invalidate_cga_session()
-                    raise RuntimeError(f"CGA DOCSIS data retrieval failed after retry: {retry_err}")
-            else:
-                self._invalidate_cga_session()
-                raise RuntimeError(f"CGA DOCSIS data retrieval failed: {e}")
-
+            raw = self._retry_after_relogin(
+                "CGA DOCSIS data",
+                lambda: self._cga_request("GET", "/api/v1/sta_docsis_status").json(),
+                self._login_cga,
+                self._invalidate_cga_session,
+            )
+        except _RetryFailed:
+            self._invalidate_cga_session()
+            raise
         data = raw.get("data", raw)
-        parsed = parse_vodafone_station_cga_json(data)
-        if parsed.value is None:
+        parsed = unwrap(parse_vodafone_station_cga_json(data), log)
+        if parsed is None:
             raise TypeError("invalid CGA channel payload")
-        return parsed.value
+        return parsed
 
     def _get_device_info_cga(self) -> DeviceInfo:
         """CGA: Retrieve device info from API."""
@@ -312,7 +303,8 @@ class VodafoneStationDriver(ModemDriver):
                 "model": info.get("modelName", info.get("model", "Vodafone Station")),
                 "sw_version": info.get("softwareVersion", info.get("swVersion", "")),
             }
-        except Exception:
+        except Exception as e:
+            log.warning("CGA device info unavailable: %s", request_error_summary(e))
             return {
                 "manufacturer": "CommScope/Technicolor",
                 "model": "Vodafone Station (CGA6444VF/CGA4322DE)",
@@ -379,26 +371,13 @@ class VodafoneStationDriver(ModemDriver):
         }
 
         try:
-            text, text2 = fetch_status_pages()
-        except requests.RequestException as e:
-            status_code = getattr(getattr(e, "response", None), "status_code", None)
-            if status_code in (400, 401, 403):
-                log.warning(
-                    "TG device info request failed (%s), re-authenticating and retrying",
-                    status_code,
-                )
-                self._invalidate_tg_session()
-                try:
-                    self._login_tg()
-                    text, text2 = fetch_status_pages()
-                except Exception as retry_err:
-                    log.warning("TG device info retrieval failed after retry: %s", retry_err)
-                    self._invalidate_tg_session()
-                    return fallback
-            else:
-                log.warning("TG device info retrieval failed: %s", e)
-                self._invalidate_tg_session()
-                return fallback
+            text, text2 = self._retry_after_relogin(
+                "TG device info", fetch_status_pages, self._login_tg, self._invalidate_tg_session,
+            )
+        except _RetryFailed as e:
+            log.warning("%s", e)
+            self._invalidate_tg_session()
+            return fallback
 
         return {**fallback, **parse_status(text, text2)}
     
@@ -432,8 +411,6 @@ class VodafoneStationDriver(ModemDriver):
         self._logout_tg()
         self._session.cookies.clear()
         self._tg_nonce = None
-        self._tg_key = None
-        self._tg_iv = None
 
         # Step 1: Get login page and extract JS variables
         r = self._session.get(f"{self._url}/", timeout=10)
@@ -454,8 +431,7 @@ class VodafoneStationDriver(ModemDriver):
         # Validate hex format before parsing
         self._validate_hex(salt_hex, "mySalt")
         self._validate_hex(iv_hex, "myIv")
-        log.debug("TG extracted: sessionId=%s..., myIv=%s, mySalt=%s",
-                   session_id[:8], iv_hex, salt_hex)
+        log.debug("TG extracted: sessionId, myIv=%s, mySalt=%s", iv_hex, salt_hex)
 
         # Step 2: Derive AES key via PBKDF2
         key = pbkdf2_sha256(
@@ -506,8 +482,7 @@ class VodafoneStationDriver(ModemDriver):
         if p_status == "AdminMatch":
             log.info("TG login: AdminMatch (existing admin session detected)")
         elif p_status and p_status not in ("OK", "Lockout", "Fail", ""):
-            log.warning("TG login: unexpected p_status=%r (full response: %s)",
-                        p_status, {k: v for k, v in resp.items() if k != "encryptData"})
+            log.warning("TG login: unexpected p_status=%r (keys: %s)", p_status, list(resp))
 
         encrypted_nonce = resp.get("encryptData", "")
         if encrypted_nonce:
@@ -515,13 +490,9 @@ class VodafoneStationDriver(ModemDriver):
             nonce_full = decrypted.decode("utf-8")
             self._tg_nonce = nonce_full[:32]
             if len(nonce_full) > 32:
-                log.debug("TG nonce decrypted: %d chars (using first 32): %s",
-                          len(nonce_full), repr(nonce_full[:64]))
+                log.debug("TG nonce decrypted: %d chars (using first 32)", len(nonce_full))
         else:
             self._tg_nonce = resp.get("nonce", session_id)
-
-        self._tg_key = key
-        self._tg_iv = iv_bytes
 
         # Step 6: Set session-level headers (matches arris-tg3442de-exporter)
         self._session.headers.update({
@@ -543,10 +514,10 @@ class VodafoneStationDriver(ModemDriver):
             log.debug("TG session init failed (non-critical): %s", e)
 
         log.info("TG auth OK")
-        log.debug("TG login: p_status=%s, keys=%s, nonce=%s..., cookies=%d, "
+        log.debug("TG login: p_status=%s, keys=%s, nonce=%s, cookies=%d, "
                   "cookie_names=%s",
                   resp.get("p_status", "?"), list(resp.keys()),
-                  self._tg_nonce[:8] if self._tg_nonce else "None",
+                  "present" if self._tg_nonce else "None",
                   len(self._session.cookies),
                   list(self._session.cookies.keys()))
 
@@ -565,30 +536,21 @@ class VodafoneStationDriver(ModemDriver):
         ("-1.2 dBmV/1158.8 dBuV"), SNRLevel (downstream only).
         """
         if not self._tg_nonce:
-            raise RuntimeError("TG: Not authenticated. Call login() first.")
+            # A failed device info fetch drops the session earlier in the same poll.
+            self._login_tg()
 
         try:
-            r = self._tg_docsis_request()
-        except requests.RequestException as e:
-            # Stale session: re-login and retry once
-            if hasattr(e, 'response') and e.response is not None and e.response.status_code in (400, 401, 403):
-                log.warning("TG DOCSIS request failed (%s), re-authenticating and retrying", e.response.status_code)
-                self._invalidate_tg_session()
-                try:
-                    self._login_tg()
-                    r = self._tg_docsis_request()
-                except Exception as retry_err:
-                    self._invalidate_tg_session()
-                    raise RuntimeError(f"TG DOCSIS data retrieval failed after retry: {retry_err}")
-            else:
-                self._invalidate_tg_session()
-                raise RuntimeError(f"TG DOCSIS data retrieval failed: {e}")
-
-        parsed = parse_vodafone_station_tg_embedded_json(r.text)
-        if parsed.value is None:
+            r = self._retry_after_relogin(
+                "TG DOCSIS data", self._tg_docsis_request, self._login_tg, self._invalidate_tg_session,
+            )
+        except _RetryFailed:
+            self._invalidate_tg_session()
+            raise
+        parsed = unwrap(parse_vodafone_station_tg_embedded_json(r.text), log)
+        if parsed is None:
             self._invalidate_tg_session()
             raise RuntimeError("TG: invalid embedded DOCSIS payload")
-        return parsed.value
+        return parsed
 
     def _tg_docsis_request(self) -> requests.Response:
         """Make a single TG DOCSIS data request.
@@ -601,7 +563,7 @@ class VodafoneStationDriver(ModemDriver):
             timeout=10,
         )
         if r.status_code != 200:
-            log.warning("TG DOCSIS data response %d: %s", r.status_code, r.text[:200])
+            log.warning("TG DOCSIS data response %d (%d bytes)", r.status_code, len(r.text))
         r.raise_for_status()
         return r
 
@@ -647,13 +609,31 @@ class VodafoneStationDriver(ModemDriver):
         """Clear TG session state and session-level headers."""
         self._logout_tg()
         self._tg_nonce = None
-        self._tg_key = None
-        self._tg_iv = None
         self._session.cookies.clear()
         for key in ("X-Requested-With", "csrfNonce", "Origin", "Referer", "User-Agent"):
             self._session.headers.pop(key, None)
 
     # ── Helpers ───────────────────────────────────────────────
+
+    @staticmethod
+    def _retry_after_relogin(label: str, request, login, invalidate):
+        """Return ``request()``; on HTTP 400/401/403 (stale session) log in again and retry once.
+
+        Any other request error, or a failed retry, raises ``_RetryFailed``; the caller invalidates the session.
+        """
+        try:
+            return request()
+        except requests.RequestException as e:
+            status = getattr(e.response, "status_code", None)
+            if status not in (400, 401, 403):
+                raise _RetryFailed(f"{label} retrieval failed: {request_error_summary(e)}")
+            log.warning("%s request failed (%s), re-authenticating and retrying", label, status)
+            invalidate()
+            try:
+                login()
+                return request()
+            except Exception as retry_err:
+                raise _RetryFailed(f"{label} retrieval failed after retry: {request_error_summary(retry_err)}")
 
     @staticmethod
     def _extract_js_var(html: str, var_name: str) -> str | None:
@@ -676,24 +656,10 @@ class VodafoneStationDriver(ModemDriver):
 
     @staticmethod
     def _validate_hex(value: str, name: str) -> None:
-        """Validate that a string contains only hex characters."""
-        if not all(c in "0123456789abcdefABCDEF" for c in value):
-            raise RuntimeError(
-                f"TG: {name} is not a valid hex string: {value!r}"
-            )
-
-    @staticmethod
-    def _parse_number(value) -> float:
-        return parse_vodafone_number(value)
-
-    @staticmethod
-    def _parse_tg_power(value) -> float:
-        return parse_tg_power(value)
-
-    @staticmethod
-    def _parse_tg_frequency(value) -> float:
-        return parse_tg_frequency(value)
-
-    @staticmethod
-    def _normalize_modulation(modulation: str) -> str:
-        return normalize_modulation(modulation)
+        """Validate that a string is a non-empty, even-length hex string."""
+        if (
+            not value
+            or len(value) % 2
+            or not all(c in "0123456789abcdefABCDEF" for c in value)
+        ):
+            raise RuntimeError(f"TG: {name} is not a valid hex string")

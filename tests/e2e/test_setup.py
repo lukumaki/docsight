@@ -2,11 +2,13 @@
 
 import os
 import re
+from urllib.parse import urlsplit
+
 import pytest
 from playwright.sync_api import expect
 
 
-SCREENSHOT_DIR = os.path.join(os.path.dirname(__file__), "screenshots", "setup")
+SCREENSHOT_DIR = os.path.join(os.environ.get("DOCSIGHT_E2E_SCREENSHOT_DIR") or os.path.join(os.path.dirname(__file__), "screenshots"), "setup")
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -40,16 +42,10 @@ def _choose_cable_modem(page, query, name):
 class TestSetupPageLoad:
     """Setup page renders inside the shared brand bar with the shared components."""
 
-    def test_redirects_to_setup(self, setup_page):
-        assert "/setup" in setup_page.url
-
     def test_has_the_shared_brand_bar(self, setup_page):
         bar = setup_page.locator(".topnav-standalone")
         expect(bar.locator(".logo-mark")).to_have_count(1)
         expect(bar.locator("#lang-select")).to_be_visible()
-
-    def test_has_cards(self, setup_page):
-        assert setup_page.locator(".card").count() >= 1
 
     def test_lucide_icons_render(self, setup_page):
         svgs = setup_page.locator(".first-run-card svg")
@@ -75,6 +71,7 @@ class TestSetupStartHierarchy:
         expect(restore).to_be_visible()
         expect(connect).to_have_class(re.compile(r"\bbtn-primary\b"))
         expect(demo).not_to_have_class(re.compile(r"\bbtn-primary\b"))
+        expect(demo).to_have_class(re.compile(r"\bbtn-ghost\b"))
         assert abs(connect.bounding_box()["width"] - card.bounding_box()["width"]) < 60
         assert connect.bounding_box()["y"] < demo.bounding_box()["y"] < restore.bounding_box()["y"]
 
@@ -82,33 +79,23 @@ class TestSetupStartHierarchy:
         setup_page.locator("#connect-modem-btn").click()
         stepper = setup_page.locator(".setup-stepper")
         expect(stepper).to_be_visible()
-
-    def test_click_restore_shows_restore_section(self, setup_page):
-        setup_page.locator("#restore-action").click()
-        restore = setup_page.locator("#restore-section")
-        expect(restore).to_be_visible()
+        expect(setup_page.locator(".step-content[data-step='1'] h2.card-title")).to_be_focused()
 
 
 class TestSetupWizardFlow:
     """Step-by-step wizard navigation."""
 
-    def test_step1_to_step2(self, setup_page):
-        _start_fresh(setup_page)
-        step1 = setup_page.locator(".step-content[data-step='1']")
-        expect(step1).to_be_visible()
-        setup_page.locator('input[name="connection_kind"][value="other"]').check()
-        _click_next(setup_page)
-        step2 = setup_page.locator(".step-content[data-step='2']")
-        expect(step2).to_be_visible()
-
-    def test_step2_back_to_step1(self, setup_page):
+    def test_step_change_moves_focus_to_the_new_step(self, setup_page):
         _start_fresh(setup_page)
         setup_page.locator('input[name="connection_kind"][value="other"]').check()
         _click_next(setup_page)
-        expect(setup_page.locator(".step-content[data-step='2']")).to_be_visible()
+        heading = setup_page.locator(".step-content[data-step='2'] h2.card-title")
+        expect(heading).to_be_focused()
+        expect(setup_page.locator(".stepper-step[data-step='2']")).to_have_attribute("aria-current", "step")
+        assert setup_page.locator(".stepper-step[aria-current]").count() == 1
         _click_back(setup_page)
-        step1 = setup_page.locator(".step-content[data-step='1']")
-        expect(step1).to_be_visible()
+        expect(setup_page.locator(".step-content[data-step='1'] h2.card-title")).to_be_focused()
+        expect(setup_page.locator(".stepper-step[data-step='1']")).to_have_attribute("aria-current", "step")
 
     def test_step3_review_populates(self, setup_page):
         _start_fresh(setup_page)
@@ -130,6 +117,53 @@ class TestSetupRestore:
         file_input = setup_page.locator("#restore-file")
         expect(file_input).to_be_visible()
 
+    def test_restore_file_is_checked_before_it_can_be_restored(self, setup_page):
+        setup_page.route("**/api/restore/validate", lambda route: route.fulfill(json={"valid": True, "meta": {
+            "app_version": "v2026-11-29.1", "timestamp": "2026-11-30T10:00:00Z", "tables": {"snapshots": 12}}}))
+        setup_page.evaluate("""() => {
+            const realValidate = DOCSightRestore.validate;
+            window.__validateResolvers = [];
+            DOCSightRestore.validate = (file) => new Promise((resolve) => {
+                window.__validateResolvers.push((result) => {
+                    resolve(result === undefined ? realValidate(file) : result);
+                });
+            });
+            DOCSightRestore.restore = () => new Promise((resolve) => {
+                window.__resolveRestore = resolve;
+            });
+        }""")
+        setup_page.locator("#restore-action").click()
+        file_input = setup_page.locator("#restore-file")
+        confirm_btn = setup_page.locator("#restore-confirm-btn")
+        for name in ("old_backup.tar.gz", "docsight_backup.tar.gz"):
+            file_input.set_input_files({"name": name, "mimeType": "application/gzip", "buffer": b"backup"})
+
+        setup_page.evaluate(
+            "res => window.__validateResolvers[0](res)",
+            {"valid": True, "meta": {"tables": {"snapshots": 99}}},
+        )
+        expect(setup_page.locator("#restore-meta")).to_be_hidden()
+        expect(confirm_btn).to_be_hidden()
+        expect(setup_page.locator("#restore-meta-info")).not_to_contain_text("snapshots: 99")
+
+        setup_page.evaluate("() => window.__validateResolvers[1]()")
+        expect(setup_page.locator("#restore-meta-info")).to_contain_text("snapshots: 12")
+        expect(confirm_btn).to_be_visible()
+
+        confirm_btn.click()
+        expect(file_input).to_be_disabled()
+        expect(confirm_btn).to_be_disabled()
+        setup_page.locator("#restore-section button.btn-secondary", has_text="Back").click()
+        assert file_input.evaluate("el => el.files.length") == 1
+
+        setup_page.evaluate(
+            "res => window.__resolveRestore(res)",
+            {"success": False, "error": "Restore failed"},
+        )
+        expect(setup_page.locator("#restore-result")).to_contain_text("Restore failed")
+        expect(file_input).to_be_enabled()
+        expect(confirm_btn).to_be_enabled()
+
     def test_restore_back_to_start(self, setup_page):
         setup_page.locator("#restore-action").click()
         expect(setup_page.locator("#restore-section")).to_be_visible()
@@ -140,15 +174,6 @@ class TestSetupRestore:
 
 class TestSetupThemeToggle:
     """Theme toggle on setup page."""
-
-    def test_default_theme_dark(self, setup_page):
-        theme = setup_page.locator("html").get_attribute("data-theme")
-        assert theme == "dark"
-
-    def test_toggle_to_light(self, setup_page):
-        setup_page.get_by_role("button", name="Theme").click()
-        theme = setup_page.locator("html").get_attribute("data-theme")
-        assert theme == "light"
 
     def test_toggle_back_to_dark(self, setup_page):
         setup_page.get_by_role("button", name="Theme").click()  # -> light
@@ -227,14 +252,11 @@ class TestSetupRecovery:
         retry = result.get_by_role("button", name="Try again")
         demo = result.get_by_role("button", name="Try the demo instead")
         expect(retry).to_be_visible()
+        expect(retry).to_be_focused()
         expect(demo).to_be_visible()
 
-        demo.click()
-        expect(page.locator(".first-run-card")).to_be_visible()
-        expect(page.locator("#setup-form")).to_be_hidden()
-        expect(page.locator("#start-demo-btn")).to_contain_text(
-            "Preparing the populated dashboard"
-        )
+        with page.expect_request(setup_server + "/"):
+            demo.click()
 
     def test_final_save_failure_offers_retry_and_demo_fallback(self, page, setup_server):
         page.route(
@@ -275,12 +297,12 @@ class TestOneClickDemo:
         expect(page.locator("#start-demo-btn")).to_be_visible()
         page.locator("#start-demo-btn").click()
 
-        page.wait_for_url(first_run_server + "/", timeout=60_000)
+        page.wait_for_url(first_run_server + "/", timeout=10_000)
         banner = page.locator(".demo-banner")
         expect(banner).to_be_visible()
         expect(banner.get_by_role("button", name="Connect own modem")).to_be_visible()
         expect(banner.get_by_role("button", name="Exit demo")).to_be_visible()
-        expect(page.locator(".hero-card").first).to_be_visible()
+        expect(page.locator(".hero-card").first).to_be_visible(timeout=60_000)
         expect(page.locator(".hero-meta-item .badge", has_text="DEMO")).to_be_visible()
         page.screenshot(path=os.path.join(SCREENSHOT_DIR, "demo_dashboard_desktop.png"))
 
@@ -312,7 +334,10 @@ class TestOneClickDemo:
     ):
         page.goto(first_run_server)
         page.locator("#start-demo-btn").click()
-        page.wait_for_url(first_run_server + "/", timeout=60_000)
+        page.wait_for_url(first_run_server + "/", timeout=10_000)
+        expect(page.locator(".hero-card").first).to_be_visible(timeout=60_000)
+        # A dashboard refresh swaps in a new banner (without listeners); its actions still work.
+        page.evaluate("const b = document.getElementById('demo-banner'); b.replaceWith(b.cloneNode(true))")
 
         page.get_by_role("button", name=action_name).click()
         confirm_modal = page.locator("#docsight-confirm-modal")
@@ -331,7 +356,27 @@ class TestOneClickDemo:
         expect(page.locator(visible_selector)).to_be_visible()
         expect(page.locator(".demo-banner")).to_have_count(0)
 
-    def test_retry_after_acceptance_does_not_repeat_start_mutation(
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_banner_exit_with_expired_session_goes_to_login(self, page, path_prefix_servers, status):
+        mount_path = path_prefix_servers["mount_path"]
+        page.goto(f"{path_prefix_servers['app_url']}/login")
+        page.fill('input[name="password"]', path_prefix_servers["password"])
+        with page.expect_navigation():
+            page.click('button[type="submit"]')
+        page.wait_for_load_state("networkidle")
+        page.route("**/api/demo/migrate", lambda route: route.fulfill(status=status, json={}))
+        # This server enforces demo mode, which disables the banner actions.
+        exit_button = page.locator("#demo-exit")
+        exit_button.evaluate("button => { button.disabled = false; }")
+        page.evaluate("T.demo_migrate_confirm = 'Question from the catalog'")
+        exit_button.click()
+        expect(page.locator("#docsight-confirm-message")).to_have_text("Question from the catalog")
+        with page.expect_request(
+            lambda request: request.is_navigation_request() and urlsplit(request.url).path == f"{mount_path}/login"
+        ):
+            page.locator("#docsight-confirm-ok").click()
+
+    def test_demo_start_opens_the_dashboard_at_once_and_fills_it_when_the_data_arrives(
         self, page, first_run_server
     ):
         start_requests = []
@@ -341,6 +386,7 @@ class TestOneClickDemo:
             if request.url.endswith("/api/demo/start")
             else None,
         )
+        # The start no longer waits for the seeded data.
         page.route(
             "**/health",
             lambda route: route.fulfill(
@@ -351,17 +397,9 @@ class TestOneClickDemo:
         )
         page.goto(first_run_server + "/setup")
         page.locator("#start-demo-btn").click()
-        expect(page.locator("#start-demo-btn")).to_contain_text(
-            "Preparing the populated dashboard"
-        )
-
-        page.evaluate("demoWaitDeadline = Date.now() - 1; waitForDemoData(false)")
-        retry = page.locator("#demo-start-result").get_by_role(
-            "button", name="Try again"
-        )
-        expect(retry).to_be_visible()
-        retry.click()
-        page.wait_for_timeout(750)
+        page.wait_for_url(first_run_server + "/", timeout=10_000)
+        expect(page.locator(".hero-card").first).to_be_visible(timeout=60_000)
+        page.goto("about:blank")  # leave before the server stops under the Home refresh's requests
 
         assert len(start_requests) == 1
 

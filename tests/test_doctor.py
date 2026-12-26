@@ -2,11 +2,10 @@
 
 import json
 import os
-import sqlite3
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -48,12 +47,17 @@ def test_doctor_json_and_human_output_redact_sensitive_sentinels(tmp_path, monke
     monkeypatch.setenv("MODEM_PASSWORD", "TEST_PASSWORD_SENTINEL_593")
     monkeypatch.setenv("MQTT_HOST", "router.internal.example")
     monkeypatch.setenv("SPEEDTEST_TRACKER_TOKEN", "TEST_TOKEN_SENTINEL_593")
+    # Environment overrides whose names say nothing secret still carry personal values.
+    personal = {"MODEM_USER": "plainuser593", "WEATHER_LATITUDE": "52.5175", "WEATHER_LONGITUDE": "13.3761",
+                "NOTIFY_PWA_PUSH_VAPID_SUBJECT": "mailto:person593@example.org"}
+    for name, value in personal.items():
+        monkeypatch.setenv(name, value)
 
     report = build_report(data_dir=str(data_dir))
     serialized = json.dumps(report, sort_keys=True)
     human = format_human(report, color=False)
 
-    for sentinel in SENTINELS:
+    for sentinel in (*SENTINELS, *personal.values()):
         assert sentinel not in serialized
         assert sentinel not in human
     assert "router.internal.example" not in serialized
@@ -113,6 +117,17 @@ def test_doctor_marks_optional_integrations_as_skipped_or_warn_not_core_fail(tmp
     assert apprise["status"] == "warn"
     assert apprise["core"] is False
     assert report["summary"]["core_fail"] is False
+
+
+@pytest.mark.parametrize("running_app_version", ["v2026-07-01.1", "192.0.2.1"], indirect=True)
+def test_doctor_reports_running_app_version(tmp_path, running_app_version):
+    from app.doctor import build_report
+
+    report = build_report(data_dir=str(tmp_path / "data"))
+    runtime = next(check for check in report["checks"] if check["id"] == "runtime.version")
+
+    expected = {"v2026-07-01.1": "v2026-07-01.1", "192.0.2.1": "<ip:redacted>"}[running_app_version]
+    assert report["app_version"] == runtime["details"]["app_version"] == expected
 
 
 def test_doctor_reports_sqlite_integrity_failures_as_core_fail(tmp_path):
@@ -213,3 +228,103 @@ def test_doctor_reports_missing_auth_state_file(tmp_path):
 
     assert secret_state["status"] == "warn"
     assert secret_state["details"][".auth_state"] == "missing"
+
+
+@pytest.mark.parametrize("home, text, expected", [
+    ("/home/bob", str(PermissionError(13, "Permission denied", "/home/bob/data/config.json")),
+     "[Errno 13] Permission denied: '~/data/config.json'"),
+    ("/home/bob", "failed at /home/bob, retry (/home/bob)", "failed at ~, retry (~)"),
+    ("/home/bob", "/home/bobby/x and /home/bob.smith/x", "/home/bobby/x and /home/bob.smith/x"),
+    ("/root", "/var/root/x and /rootfs/x and /root/x", "/var/root/x and /rootfs/x and ~/x"),
+    ("C:\\Users\\bob", str(PermissionError(13, "Permission denied", "C:\\Users\\bob\\data")),
+     "[Errno 13] Permission denied: '~\\\\data'"),
+])
+def test_doctor_hides_the_home_directory_inside_texts(monkeypatch, home, text, expected):
+    from app import doctor
+
+    monkeypatch.setattr(doctor.Path, "home", lambda: PureWindowsPath(home) if ":" in home else PurePosixPath(home))
+    assert doctor.redact_value(text, "error") == expected
+
+
+def test_doctor_report_survives_an_unknown_home(monkeypatch):
+    from app import doctor
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+    monkeypatch.setattr(doctor.Path, "home", no_home)
+    assert doctor.redact_value("/data/config.json", "error") == "/data/config.json"
+
+
+def test_doctor_masks_numeric_coordinates_and_secrets_but_keeps_flags():
+    from app.config import DEFAULTS
+    from app.doctor import redact_value
+
+    redacted = redact_value({
+        "weather_latitude": 52.52,
+        "weather_longitude": 13,
+        "notify_webhook_token": 123456,
+        "metrics_require_token": True,
+        "mqtt_port": 1883,
+    })
+
+    assert redacted == {
+        "weather_latitude": "<redacted>",
+        "weather_longitude": "<redacted>",
+        "notify_webhook_token": "<redacted>",
+        "metrics_require_token": True,
+        "mqtt_port": 1883,
+    }
+    bool_defaults = {key: value for key, value in DEFAULTS.items() if isinstance(value, bool)}
+    assert redact_value(bool_defaults) == bool_defaults
+
+
+@pytest.mark.parametrize("address", [
+    "2001:db8::1",
+    "fe80::1",
+    "::1",
+    "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+    "::ffff:192.0.2.1",
+])
+def test_doctor_scrubs_ipv6_addresses(address):
+    from app.doctor import redact_value
+
+    assert redact_value(f"connect to {address} failed", "error") == "connect to <ip:redacted> failed"
+    assert redact_value(f"[{address}]:443", "error") == "[<ip:redacted>]:443"
+    assert redact_value(f"peer:{address}: refused", "error") == "peer:<ip:redacted>: refused"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("ipv6:2001:0db8:85a3:0000:0000:8a2e:0370:7334 down", "ipv6:<ip:redacted> down"),
+    ("bind:::1 failed", "bind:<ip:redacted> failed"),
+    ("source:fe80::1 refused", "source:<ip:redacted> refused"),
+    ("to 2001:0db8:85a3:0000:0000:8a2e:0370:7334:443 failed", "to <ip:redacted>:443 failed"),
+    ("peer:2001:0db8:85a3:0000:0000:8a2e:0370:7334:443 failed", "peer:<ip:redacted>:443 failed"),
+])
+def test_doctor_scrubs_ipv6_addresses_after_a_word_and_before_a_port(text, expected):
+    from app.doctor import redact_value
+
+    assert redact_value(text, "error") == expected
+
+
+@pytest.mark.parametrize("text", [
+    "poll at 12:34:56 took 3s",
+    "2026-12-05T12:34:56+01:00",
+    "ratio 1:2:3",
+    "Class::method raised",
+])
+def test_doctor_ipv6_scrubbing_leaves_times_and_text_alone(text):
+    from app.doctor import redact_value
+
+    assert redact_value(text, "error") == text
+
+
+@pytest.mark.parametrize(("enabled", "folder", "status"), [(False, "missing", "skipped"), (True, "missing", "warn"), (True, "", "warn")])
+def test_doctor_judges_the_backup_folder_only_when_automatic_backups_are_on(tmp_path, enabled, folder, status):
+    """The backup module stores its default folder; with backups off it must not warn about it."""
+    from app.doctor import build_report
+
+    _write_config(tmp_path, {"backup_enabled": enabled, "backup_path": str(tmp_path / folder) if folder else ""})
+
+    checks = {check["id"]: check for check in build_report(data_dir=str(tmp_path), environ={})["checks"]}
+
+    assert checks["storage.backup_path"]["status"] == status

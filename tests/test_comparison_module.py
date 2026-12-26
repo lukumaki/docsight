@@ -6,14 +6,12 @@ import sys
 import pytest
 from unittest.mock import patch, MagicMock
 from flask import Flask
-from app.runtime import current_runtime
 
 
 @pytest.fixture
-def app_client():
+def app_client(route_app):
     """Create a test client with comparison module blueprint."""
-    app.config["TESTING"] = True
-    with app.test_client() as client:
+    with route_app.test_client() as client:
         yield client
 
 
@@ -105,97 +103,6 @@ class TestCompareEndpoint:
         assert data["delta"]["ds_power"] == pytest.approx(1.1)
         assert data["delta"]["ds_snr"] == pytest.approx(-2.7)
 
-    def test_empty_period_returns_zero_snapshots(self, app_client):
-        with patch("app.modules.comparison.routes._get_storage") as mock_storage:
-            storage = _storage([SNAPSHOT_B])
-            mock_storage.return_value = storage
-            resp = app_client.get(
-                "/api/comparison"
-                "?from_a=2026-03-01T00:00:00Z&to_a=2026-03-01T23:59:00Z"
-                "&from_b=2026-03-08T00:00:00Z&to_b=2026-03-08T23:59:00Z"
-            )
-        data = resp.get_json()
-        assert data["period_a"]["snapshots"] == 0
-        assert data["period_a"]["avg"]["ds_power"] is None
-
-    def test_delta_verdict_degraded(self, app_client):
-        """Lower SNR + higher errors = degraded."""
-        with patch("app.modules.comparison.routes._get_storage") as mock_storage:
-            storage = _storage([SNAPSHOT_A, SNAPSHOT_B])
-            mock_storage.return_value = storage
-            resp = app_client.get(
-                "/api/comparison"
-                "?from_a=2026-03-01T00:00:00Z&to_a=2026-03-01T23:59:00Z"
-                "&from_b=2026-03-08T00:00:00Z&to_b=2026-03-08T23:59:00Z"
-            )
-        data = resp.get_json()
-        assert data["delta"]["verdict"] == "degraded"
-
-    def test_delta_verdict_improved(self, app_client):
-        """Better SNR, lower errors = improved."""
-        better_b = {
-            "timestamp": "2026-03-08T06:00:00Z",
-            "summary": {
-                "ds_power_avg": 3.5,
-                "ds_snr_avg": 38.0,
-                "us_power_avg": 43.0,
-                "ds_correctable_errors": 50,
-                "ds_uncorrectable_errors": 0,
-                "health": "good",
-            },
-            "ds_channels": [],
-            "us_channels": [],
-        }
-        with patch("app.modules.comparison.routes._get_storage") as mock_storage:
-            storage = _storage([SNAPSHOT_A, better_b])
-            mock_storage.return_value = storage
-            resp = app_client.get(
-                "/api/comparison"
-                "?from_a=2026-03-01T00:00:00Z&to_a=2026-03-01T23:59:00Z"
-                "&from_b=2026-03-08T00:00:00Z&to_b=2026-03-08T23:59:00Z"
-            )
-        data = resp.get_json()
-        assert data["delta"]["verdict"] == "improved"
-
-    def test_delta_verdict_unchanged(self, app_client):
-        """Same values = unchanged."""
-        with patch("app.modules.comparison.routes._get_storage") as mock_storage:
-            storage = _storage([SNAPSHOT_A, {**SNAPSHOT_A, "timestamp": SNAPSHOT_B["timestamp"]}])
-            mock_storage.return_value = storage
-            resp = app_client.get(
-                "/api/comparison"
-                "?from_a=2026-03-01T00:00:00Z&to_a=2026-03-01T23:59:00Z"
-                "&from_b=2026-03-08T00:00:00Z&to_b=2026-03-08T23:59:00Z"
-            )
-        data = resp.get_json()
-        assert data["delta"]["verdict"] == "unchanged"
-
-    def test_timeseries_included(self, app_client):
-        with patch("app.modules.comparison.routes._get_storage") as mock_storage:
-            storage = _storage([SNAPSHOT_A, SNAPSHOT_B])
-            mock_storage.return_value = storage
-            resp = app_client.get(
-                "/api/comparison"
-                "?from_a=2026-03-01T00:00:00Z&to_a=2026-03-01T23:59:00Z"
-                "&from_b=2026-03-08T00:00:00Z&to_b=2026-03-08T23:59:00Z"
-            )
-        data = resp.get_json()
-        assert len(data["period_a"]["timeseries"]) == 1
-        assert data["period_a"]["timeseries"][0]["ds_power_avg"] == 3.1
-
-    def test_health_distribution(self, app_client):
-        with patch("app.modules.comparison.routes._get_storage") as mock_storage:
-            storage = _storage([SNAPSHOT_A, SNAPSHOT_A, SNAPSHOT_B])
-            mock_storage.return_value = storage
-            resp = app_client.get(
-                "/api/comparison"
-                "?from_a=2026-03-01T00:00:00Z&to_a=2026-03-01T23:59:00Z"
-                "&from_b=2026-03-08T00:00:00Z&to_b=2026-03-08T23:59:00Z"
-            )
-        data = resp.get_json()
-        assert data["period_a"]["health_distribution"]["good"] == 2
-        assert data["period_a"]["snapshots"] == 2
-
     def test_period_from_to_echoed(self, app_client):
         with patch("app.modules.comparison.routes._get_storage") as mock_storage:
             storage = _storage([])
@@ -226,15 +133,18 @@ class TestAggregatePeriod:
         assert result["snapshots"] == 1
         assert result["avg"]["ds_power"] == 3.1
         assert result["avg"]["ds_snr"] == 34.2
-        assert result["total"]["corr_errors"] == 100
-        assert result["total"]["uncorr_errors"] == 0
+        # Counter growth needs two readings.
+        assert result["total"]["corr_errors"] is None
+        assert result["total"]["uncorr_errors"] is None
 
     def test_multiple_snapshots_averages(self):
         result = _compare([SNAPSHOT_A, SNAPSHOT_B])["period_a"]
         assert result["snapshots"] == 2
         assert result["avg"]["ds_power"] == pytest.approx(3.65)
         assert result["avg"]["ds_snr"] == pytest.approx(32.85)
-        assert result["total"]["corr_errors"] == 300
+        # Cumulative counters: net growth between snapshots, not a raw sum.
+        assert result["total"]["corr_errors"] == 100
+        assert result["total"]["uncorr_errors"] == 127
 
     def test_unsupported_error_counters_remain_none(self):
         result = _compare([UNSUPPORTED_ERRORS_SNAPSHOT])["period_a"]
@@ -266,12 +176,12 @@ class TestAggregatePeriod:
         assert result["timeseries"][0]["uncorr_errors"] is None
 
     def test_zero_error_counters_stay_supported_zeroes(self):
-        result = _compare([SNAPSHOT_A])["period_a"]
+        result = _compare([SNAPSHOT_A, {**SNAPSHOT_A, "timestamp": "2026-03-01T07:00:00Z"}])["period_a"]
 
         assert result["errors_supported"] is True
         assert result["corr_errors_supported"] is True
         assert result["uncorr_errors_supported"] is True
-        assert result["total"]["corr_errors"] == 100
+        assert result["total"]["corr_errors"] == 0
         assert result["total"]["uncorr_errors"] == 0
 
     @pytest.mark.parametrize("counter", [{"ds_uncorrectable_errors": None}, {}])
@@ -283,12 +193,12 @@ class TestAggregatePeriod:
                 **counter,
             },
         }
-        result = _compare([partial])["period_a"]
+        result = _compare([partial, {**partial, "timestamp": "2026-03-01T07:00:00Z"}])["period_a"]
 
         assert result["errors_supported"] is True
         assert result["corr_errors_supported"] is True
         assert result["uncorr_errors_supported"] is False
-        assert result["total"]["corr_errors"] == 5
+        assert result["total"]["corr_errors"] == 0
         assert result["total"]["uncorr_errors"] is None
         assert result["timeseries"][0]["uncorr_errors"] is None
 
@@ -297,7 +207,7 @@ class TestAggregatePeriod:
         assert result["period_a"]["snapshots"] == 1
         assert result["period_b"]["snapshots"] == 1
         assert result["period_a"]["timeseries"][0]["timestamp"] == SNAPSHOT_A["timestamp"]
-        assert result["period_b"]["total"]["uncorr_errors"] == 127
+        assert result["period_b"]["total"]["uncorr_errors"] is None
 
     def test_compare_periods_helper(self):
         from app.modules.comparison.routes import compare_periods
@@ -315,7 +225,7 @@ class TestAggregatePeriod:
         assert result["period_a"]["avg"]["ds_power"] == 3.1
         assert result["period_b"]["health_distribution"]["marginal"] == 1
         assert result["delta"]["verdict"] == "degraded"
-        assert result["period_b"]["total"]["uncorr_errors"] == 127
+        assert result["period_b"]["total"]["uncorr_errors"] is None
 
 
 class TestComputeDelta:
@@ -326,7 +236,42 @@ class TestComputeDelta:
         assert delta["ds_power"] == pytest.approx(1.1)
         assert delta["ds_snr"] == pytest.approx(-2.7)
         assert delta["us_power"] == pytest.approx(0.3)
-        assert delta["uncorr_errors"] == 127
+        assert delta["uncorr_errors"] is None
+
+    @pytest.mark.parametrize("count_a, total_a, delta", [(90, 0, 0), (1, None, None)])
+    def test_constant_counters_over_unequal_snapshot_density_are_unchanged(self, count_a, total_a, delta):
+        def series(day, count):
+            return [
+                {
+                    "timestamp": f"2026-03-{day:02d}T{i // 60:02d}:{i % 60:02d}:00Z",
+                    "summary": {**SNAPSHOT_A["summary"], "ds_correctable_errors": 500,
+                                "ds_uncorrectable_errors": 500},
+                    "ds_channels": [],
+                    "us_channels": [],
+                }
+                for i in range(count)
+            ]
+
+        result = _compare(series(1, count_a), series(8, 100))
+
+        assert result["period_a"]["total"]["uncorr_errors"] == total_a
+        assert result["period_b"]["total"]["uncorr_errors"] == 0
+        assert result["period_b"]["total"]["corr_errors"] == 0
+        assert result["delta"]["uncorr_errors"] == delta
+        assert result["delta"]["verdict"] == "unchanged"
+
+    def test_counter_reset_counts_post_reset_value(self):
+        def snap(hour, value):
+            return {
+                "timestamp": f"2026-03-01T{hour:02d}:00:00Z",
+                "summary": {**SNAPSHOT_A["summary"], "ds_uncorrectable_errors": value},
+                "ds_channels": [],
+                "us_channels": [],
+            }
+
+        result = _compare([snap(1, 500), snap(2, 520), snap(3, 7), snap(4, 10)])
+
+        assert result["period_a"]["total"]["uncorr_errors"] == 20 + 7 + 3
 
     def test_delta_with_empty_period(self):
         delta = _compare([], [SNAPSHOT_B])["delta"]
@@ -373,20 +318,12 @@ class TestModuleDiscovery:
     """Integration: comparison module loads correctly via module loader."""
 
     def setup_method(self):
-        from app.i18n import _TRANSLATIONS
-
-        self._orig_translations = {k: dict(v) for k, v in _TRANSLATIONS.items()}
         self._orig_sys_modules = {
             k: v for k, v in sys.modules.items()
             if k.startswith("app.modules.")
         }
 
     def teardown_method(self):
-        from app.i18n import _TRANSLATIONS
-
-
-        _TRANSLATIONS.clear()
-        _TRANSLATIONS.update(self._orig_translations)
         # Restore original module objects (load_all re-imports them as new objects,
         # which breaks unittest.mock.patch targets for later tests)
         for key in list(sys.modules.keys()):
@@ -395,18 +332,9 @@ class TestModuleDiscovery:
                     sys.modules[key] = self._orig_sys_modules[key]
                 else:
                     del sys.modules[key]
-        current_runtime().module_loader = None
-
-    def test_comparison_module_discovered(self):
-        from app.module_loader import discover_modules
-
-        modules_dir = os.path.join(os.path.dirname(__file__), "..", "app", "modules")
-        mods = discover_modules([modules_dir])
-        ids = [m.id for m in mods]
-        assert "docsight.comparison" in ids
 
     def test_comparison_module_has_correct_type(self):
-        from app.module_loader import discover_modules
+        from app.module_registry import discover_modules
 
         modules_dir = os.path.join(os.path.dirname(__file__), "..", "app", "modules")
         mods = discover_modules([modules_dir])

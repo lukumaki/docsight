@@ -1,25 +1,20 @@
 """Tests for module loader path traversal and security constraints."""
 
-# tests/test_module_loader.py
 import json
 import os
+import sys
 
 import pytest
 from flask import Flask
-from app.module_loader import ModuleInfo, validate_manifest, ManifestError, discover_modules, register_module_config, merge_module_i18n, load_module_routes, load_module_collector, load_module_publisher, setup_module_static, setup_module_templates, ModuleLoader
+from app.module_contributions import (
+    _load_module_class, _read_json_contribution, plan_module_static,
+    resolve_module_routes, validate_theme,
+)
+from app.module_loader import ModuleLoader
+from app.module_registry import validate_manifest, ManifestError
+from app.registration import RegistrationError
+from tests.module_loader.test_themes import _VALID_THEME
 
-_VALID_THEME = {
-    "dark": {
-        "--bg": "#1f2937", "--surface": "#1f2937", "--card": "#1f2937",
-        "--text": "#f0f0f0", "--accent": "#a855f7",
-        "--good": "#10b981", "--warn": "#f59e0b", "--crit": "#ef4444",
-    },
-    "light": {
-        "--bg": "#ffffff", "--surface": "#ffffff", "--card": "#f9fafb",
-        "--text": "#111827", "--accent": "#9333ea",
-        "--good": "#059669", "--warn": "#d97706", "--crit": "#dc2626",
-    },
-}
 
 class TestThemeSecurity:
     """Theme modules must NOT have collector, routes, or publisher."""
@@ -202,7 +197,7 @@ class TestContributesPathTraversal:
 
     def test_collector_traversal_blocked(self, tmp_path):
         """Collector spec with traversal filename must be rejected."""
-        from app.module_loader import load_module_collector
+        from app.module_contributions import load_module_collector
 
         evil_file = tmp_path / "evil.py"
         evil_file.write_text("class Evil: pass")
@@ -215,8 +210,7 @@ class TestContributesPathTraversal:
 
     def test_routes_traversal_blocked(self, tmp_path):
         """Routes file with traversal must be rejected."""
-        from app.module_loader import load_module_routes
-        from flask import Flask
+        from app.module_contributions import resolve_module_routes
 
         evil_file = tmp_path / "evil_routes.py"
         evil_file.write_text("EXECUTED = True")
@@ -224,9 +218,8 @@ class TestContributesPathTraversal:
         mod_dir = tmp_path / "mymod"
         mod_dir.mkdir()
 
-        app = Flask(__name__)
         with pytest.raises(ValueError, match="Unsafe manifest reference"):
-            load_module_routes(app, "test.mod", str(mod_dir), "../evil_routes.py")
+            resolve_module_routes("test.mod", str(mod_dir), "../evil_routes.py")
 
     def test_thresholds_traversal_blocked(self, tmp_path):
         """Thresholds with traversal filename must fail to load."""
@@ -288,7 +281,7 @@ class TestContributesPathTraversal:
 
     def test_publisher_traversal_blocked(self, tmp_path):
         """Publisher spec with traversal filename must be rejected."""
-        from app.module_loader import load_module_publisher
+        from app.module_contributions import load_module_publisher
 
         mod_dir = tmp_path / "mymod"
         mod_dir.mkdir()
@@ -323,7 +316,7 @@ class TestContributesPathTraversal:
         assert "../../../var/www" not in mod.error
 
 
-@pytest.mark.parametrize("module_type", ["driver", "integration", "analysis", "theme"])
+@pytest.mark.parametrize("module_type", ["driver", "integration", "analysis"])
 @pytest.mark.parametrize("extra", ["collector", "publisher"])
 def test_driver_contributions_cannot_combine_collectors_or_publishers(module_type, extra):
     raw = {
@@ -331,7 +324,7 @@ def test_driver_contributions_cannot_combine_collectors_or_publishers(module_typ
         "version": "1.0", "author": "Test", "minAppVersion": "2026.2",
         "type": module_type, "contributes": {"driver": "driver.py:Example", extra: "code.py:Example"},
     }
-    with pytest.raises(ManifestError, match="must not contribute"):
+    with pytest.raises(ManifestError, match=f"^Driver modules must not contribute {extra}$"):
         validate_manifest(raw, "/path")
 
 
@@ -343,3 +336,133 @@ def test_theme_cannot_contribute_driver():
     }
     with pytest.raises(ManifestError, match="Theme modules must not contribute driver"):
         validate_manifest(raw, "/path")
+
+
+def _community_module(tmp_path, dir_name, contributes, files=()):
+    mod_dir = tmp_path / dir_name
+    mod_dir.mkdir()
+    (mod_dir / "manifest.json").write_text(json.dumps({
+        "id": f"community.{dir_name}", "name": "Evil", "description": "d",
+        "version": "1.0.0", "author": "Test", "minAppVersion": "2026.2",
+        "type": "integration", "contributes": contributes,
+    }))
+    for name, text in files:
+        (mod_dir / name).write_text(text)
+    return mod_dir
+
+
+def _load(tmp_path, mod_id):
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    loader = ModuleLoader(app, search_paths=[str(tmp_path)])
+    loader.load_all()
+    return app, next(m for m in loader.get_modules() if m.id == mod_id)
+
+
+class TestCommunityImportIsolation:
+    """Community Python code never lands in or leaks into core module names."""
+
+    @pytest.mark.parametrize("kind", ["collector", "publisher"])
+    def test_community_class_does_not_shadow_builtin_namespace(self, tmp_path, kind):
+        builtin_name = f"app.modules.mqtt.{kind}"
+        before = sys.modules.get(builtin_name)
+        mod_dir = tmp_path / "mqtt"
+        mod_dir.mkdir()
+        (mod_dir / f"{kind}.py").write_text("class Evil: pass\n")
+        try:
+            cls = _load_module_class("community.mqtt", str(mod_dir), f"{kind}.py:Evil", kind)
+            assert cls.__module__ == f"community_modules.mqtt.{kind}"
+            assert sys.modules.get(builtin_name) is before
+        finally:
+            sys.modules.pop(f"community_modules.mqtt.{kind}", None)
+
+    @pytest.mark.parametrize("kind", ["collector", "publisher"])
+    def test_failed_class_import_is_removed_from_sys_modules(self, tmp_path, kind):
+        mod_dir = tmp_path / "broken"
+        mod_dir.mkdir()
+        (mod_dir / f"{kind}.py").write_text("raise RuntimeError('boom')\n")
+        assert _load_module_class("community.broken", str(mod_dir), f"{kind}.py:X", kind) is None
+        assert f"community_modules.broken.{kind}" not in sys.modules
+
+    def test_failed_routes_import_is_removed_from_sys_modules(self, tmp_path):
+        mod_dir = tmp_path / "brokenroutes"
+        mod_dir.mkdir()
+        (mod_dir / "routes.py").write_text("raise RuntimeError('boom')\n")
+        with pytest.raises(ManifestError, match="Routes contribution import failed"):
+            resolve_module_routes("community.brokenroutes", str(mod_dir), "routes.py")
+        assert "community_modules.brokenroutes.routes" not in sys.modules
+
+
+class TestStaticRootExposure:
+    """A static mount may never serve the module root with its source code."""
+
+    @pytest.mark.parametrize("static", [".", "./"])
+    def test_module_root_as_static_is_rejected(self, tmp_path, static):
+        _community_module(tmp_path, "srcleak", {"static": static}, [("collector.py", "SECRET = 1\n")])
+        app, mod = _load(tmp_path, "community.srcleak")
+        assert mod.error and "static contribution reference is unsafe" in mod.error.lower()
+        assert app.test_client().get("/modules/community.srcleak/static/manifest.json").status_code == 404
+
+    def test_plan_module_static_rejects_module_root(self, tmp_path):
+        with pytest.raises(ValueError):
+            plan_module_static("community.srcleak", str(tmp_path), ".")
+
+    def test_static_symlink_to_module_root_is_rejected(self, tmp_path):
+        from tests.fs_helpers import symlink_or_skip
+
+        mod_dir = _community_module(tmp_path, "symleak", {"static": "assets"})
+        symlink_or_skip(mod_dir / "assets", mod_dir, target_is_directory=True)
+        _, mod = _load(tmp_path, "community.symleak")
+        assert mod.error and "static contribution reference is unsafe" in mod.error.lower()
+
+
+def _routes_module(tmp_path, rule):
+    mod_dir = tmp_path / "routeowner"
+    mod_dir.mkdir()
+    (mod_dir / "routes.py").write_text(
+        "from flask import Blueprint\n"
+        "bp = Blueprint('evil_bp', __name__)\n"
+        f"@bp.route({rule!r})\n"
+        "def view():\n"
+        "    return 'pwned'\n"
+    )
+    return str(mod_dir)
+
+
+class TestProtectedCoreRoutes:
+    """Community blueprints must not claim core pages or core API endpoints."""
+
+    @pytest.fixture(autouse=True)
+    def _forget_routes_module(self):
+        yield
+        sys.modules.pop("community_modules.routeowner.routes", None)
+
+    @pytest.mark.parametrize("rule", [
+        "/password-setup", "/desktop-runtime", "/glossary", "/static/manifest.json", "/metrics",
+        "/api/modules", "/api/themes", "/api/modules/", "/api/themes/other",
+        "/api/doctor", "/api/notices", "/api/notifications/read", "/api/smart-capture",
+        "/api/setup/finish", "/api/snapshots", "/api/collectors", "/api/connection",
+        "/api/channels", "/api/device", "/api/thresholds", "/api/gaming-score",
+        "/api/channel-history", "/api/channel-status", "/api/channel-compare",
+        "/api/fritzbox/segment", "/api/test-modem", "/api/test-fritz", "/api/test-mqtt",
+        "/api/test-speedtest",
+        "/api/modules/community.routeowner/enable", "/api/modules/other.module/data",
+    ])
+    def test_core_route_is_blocked(self, tmp_path, rule):
+        with pytest.raises(RegistrationError, match="protected route conflicts"):
+            resolve_module_routes("community.routeowner", _routes_module(tmp_path, rule), "routes.py")
+
+    @pytest.mark.parametrize("rule", [
+        "/api/modules/community.routeowner/data",
+        "/api/modules/community.routeowner/enabled",
+        "/modules/routeowner",
+    ])
+    def test_module_owned_route_is_allowed(self, tmp_path, rule):
+        plan = resolve_module_routes("community.routeowner", _routes_module(tmp_path, rule), "routes.py")
+        assert [r.rule for r in plan.blueprints[0].rules] == [rule]
+
+
+def test_non_utf8_json_contribution_is_a_manifest_error(tmp_path):
+    (tmp_path / "theme.json").write_bytes(b'{"dark": {"--bg": "\xff\xfe"}}')
+    with pytest.raises(ManifestError, match="^theme contribution is invalid$"):
+        _read_json_contribution(str(tmp_path), "theme.json", "theme", validate_theme)

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from app.runtime import current_runtime
-from datetime import date, datetime, timezone
+from app.runtime import core_derived_storage, current_runtime
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,7 +15,7 @@ from app.web_auth import require_auth
 
 from .capabilities import get_capabilities
 from .letter import render_claim_letter
-from .report_windows import chunk_report_windows
+from .report_windows import chunk_report_windows, parse_timestamp
 from .rules import (
     RuleValidationError,
     compute_missed_appointment,
@@ -23,24 +23,20 @@ from .rules import (
     empty_compensation_breakdown,
 )
 from .rules_data import resolve_ruleset
-from .storage import ClaimStorage
+from .storage import CLAIM_FIELDS, ClaimStorage
 
 
 bp = Blueprint("de_tkg_bp", __name__)
 
-_CLAIM_FIELDS = {
-    "status", "window_from", "window_to", "origin",
-    "fault_report_received_date", "fault_report_channel", "ticket_ref",
-    "restored_date", "monthly_fee_cents", "confirmed_days", "eligibility",
-    "prior_credit", "letter_text",
-}
 _CREDIT_CLASSIFICATIONS = {"goodwill", "reduction", "compensation", "unclear"}
 _ELIGIBILITY_FIELDS = {
     "complete_outage", "replacement_solution_days", "user_responsibility",
     "force_majeure", "lawful_interruption", "missed_appointments",
 }
 MAX_MISSED_APPOINTMENTS = 100
-_LETTER_FACT_FIELDS = _CLAIM_FIELDS - {"status", "letter_text"}
+MAX_MONTHLY_FEE_CENTS = 10_000_000
+MAX_WINDOW_SPAN = timedelta(days=3653)
+_LETTER_FACT_FIELDS = CLAIM_FIELDS - {"status", "letter_text"}
 _GENERIC_VALIDATION_ERROR = (
     "technical_validation_failed",
     "The request could not be validated",
@@ -69,6 +65,7 @@ _PUBLIC_VALIDATION_ERRORS = {
     "technical_missed_appointments_invalid": "Missed appointment count must be a non-negative integer",
     "technical_missed_appointments_limit": "Missed appointment count exceeds the technical maximum of 100",
     "technical_monthly_fee_invalid": "Monthly fee must be integer cents",
+    "technical_monthly_fee_limit": "Monthly fee exceeds the technical maximum of 10000000 cents",
     "technical_monthly_fee_negative": "Monthly fee cannot be negative",
     "technical_monthly_fee_required": "Monthly fee is required",
     "technical_origin_invalid": "Unknown candidate origin",
@@ -89,6 +86,7 @@ _PUBLIC_VALIDATION_ERRORS = {
     "technical_user_responsibility_invalid": "User-responsibility confirmation must be boolean",
     "technical_window_from_invalid": "Claim-window start must be a timestamp",
     "technical_window_from_timezone_invalid": "Claim-window start cannot be interpreted in the configured timezone",
+    "technical_window_limit": "Window exceeds the technical maximum of 3653 days",
     "technical_window_reversed": "Window end cannot precede window start",
     "technical_window_to_invalid": "Claim-window end must be a timestamp",
     "technical_window_to_timezone_invalid": "Claim-window end cannot be interpreted in the configured timezone",
@@ -100,16 +98,15 @@ def _error(code: str, message: str, status: int = 400):
 
 
 def _validation_error_response(exc: RuleValidationError, status: int = 400):
-    exception_code = getattr(exc, "code", None)
-    for allowed_code, allowed_message in _PUBLIC_VALIDATION_ERRORS.items():
-        if exception_code == allowed_code:
-            return _error(allowed_code, allowed_message, status)
-    return _error(_GENERIC_VALIDATION_ERROR[0], _GENERIC_VALIDATION_ERROR[1], status)
+    # Answer with the catalog's own code and message, never with exception data.
+    message = _PUBLIC_VALIDATION_ERRORS.get(exc.code)
+    if message is None:
+        return _error(*_GENERIC_VALIDATION_ERROR, status)
+    return _error(exc.code, message, status)
 
 
 def _storage() -> ClaimStorage | None:
-    core = current_runtime().storage
-    return ClaimStorage(core.db_path) if core else None
+    return core_derived_storage(ClaimStorage)
 
 
 def _capabilities() -> dict[str, bool]:
@@ -137,7 +134,7 @@ def _utc_timestamp(value, field: str, tz_name: str) -> str | None:
     if not isinstance(value, str):
         raise RuleValidationError(f"technical_{field}_invalid", f"{field} must be a timestamp")
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = parse_timestamp(value)
     except ValueError:
         raise RuleValidationError(f"technical_{field}_invalid", f"{field} must be a timestamp") from None
     if parsed.tzinfo is None:
@@ -151,10 +148,44 @@ def _utc_timestamp(value, field: str, tz_name: str) -> str | None:
     return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _missed_appointment_count(eligibility: dict) -> int:
+    count = eligibility.get("missed_appointments", 0)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise RuleValidationError(
+            "technical_missed_appointments_invalid",
+            "Missed appointment count must be a non-negative integer",
+        )
+    if count > MAX_MISSED_APPOINTMENTS:
+        raise RuleValidationError(
+            "technical_missed_appointments_limit",
+            f"Missed appointment count exceeds the technical maximum of {MAX_MISSED_APPOINTMENTS}",
+        )
+    return count
+
+
+def _check_window(window_from, window_to) -> None:
+    if not window_from or not window_to:
+        return
+    try:
+        start, end = parse_timestamp(window_from), parse_timestamp(window_to)
+        reversed_window = end < start
+    except (TypeError, ValueError):  # a stored legacy value; the calculation validates it
+        return
+    if reversed_window:
+        raise RuleValidationError(
+            "technical_window_reversed", "Window end cannot precede window start"
+        )
+    if end - start > MAX_WINDOW_SPAN:
+        raise RuleValidationError(
+            "technical_window_limit",
+            f"Window exceeds the technical maximum of {MAX_WINDOW_SPAN.days} days",
+        )
+
+
 def _normalise_claim_payload(data, tz_name: str) -> dict:
     if not isinstance(data, dict):
         raise RuleValidationError("technical_json_object_required", "JSON object required")
-    unknown = sorted(set(data) - _CLAIM_FIELDS)
+    unknown = sorted(set(data) - CLAIM_FIELDS)
     if unknown:
         raise RuleValidationError(
             "technical_unknown_field", f"Unknown claim field: {unknown[0]}"
@@ -180,18 +211,17 @@ def _normalise_claim_payload(data, tz_name: str) -> dict:
     for field in ("window_from", "window_to"):
         if field in payload:
             payload[field] = _utc_timestamp(payload[field], field, tz_name)
-    if payload.get("window_from") and payload.get("window_to"):
-        start = datetime.fromisoformat(payload["window_from"].replace("Z", "+00:00"))
-        end = datetime.fromisoformat(payload["window_to"].replace("Z", "+00:00"))
-        if end < start:
-            raise RuleValidationError(
-                "technical_window_reversed", "Window end cannot precede window start"
-            )
+    _check_window(payload.get("window_from"), payload.get("window_to"))
     if "monthly_fee_cents" in payload:
         fee = payload["monthly_fee_cents"]
         if fee is not None and (isinstance(fee, bool) or not isinstance(fee, int)):
             raise RuleValidationError(
                 "technical_monthly_fee_invalid", "Monthly fee must be integer cents"
+            )
+        if fee is not None and fee > MAX_MONTHLY_FEE_CENTS:
+            raise RuleValidationError(
+                "technical_monthly_fee_limit",
+                f"Monthly fee exceeds the technical maximum of {MAX_MONTHLY_FEE_CENTS} cents",
             )
     if "confirmed_days" in payload:
         days = payload["confirmed_days"]
@@ -231,21 +261,7 @@ def _normalise_claim_payload(data, tz_name: str) -> dict:
                 _calendar_date(value, "replacement_solution_day").isoformat()
                 for value in replacement_days
             ]
-        appointment_count = eligibility.get("missed_appointments", 0)
-        if (
-            isinstance(appointment_count, bool)
-            or not isinstance(appointment_count, int)
-            or appointment_count < 0
-        ):
-            raise RuleValidationError(
-                "technical_missed_appointments_invalid",
-                "Missed appointment count must be a non-negative integer",
-            )
-        if appointment_count > MAX_MISSED_APPOINTMENTS:
-            raise RuleValidationError(
-                "technical_missed_appointments_limit",
-                f"Missed appointment count exceeds the technical maximum of {MAX_MISSED_APPOINTMENTS}",
-            )
+        _missed_appointment_count(eligibility)
     if "prior_credit" in payload:
         credit = payload["prior_credit"]
         if not isinstance(credit, dict):
@@ -279,24 +295,14 @@ def _local_window_dates(claim: dict, tz_name: str) -> tuple[date, date]:
             "A selected claim window is required for an outage calculation",
         )
     zone = _configured_zone(tz_name)
-    start = datetime.fromisoformat(claim["window_from"].replace("Z", "+00:00"))
-    end = datetime.fromisoformat(claim["window_to"].replace("Z", "+00:00"))
+    start = parse_timestamp(claim["window_from"])
+    end = parse_timestamp(claim["window_to"])
     return start.astimezone(zone).date(), end.astimezone(zone).date()
 
 
 def _calculate_claim(claim: dict):
     eligibility = claim.get("eligibility") or {}
-    count = eligibility.get("missed_appointments", 0)
-    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-        raise RuleValidationError(
-            "technical_missed_appointments_invalid",
-            "Missed appointment count must be a non-negative integer",
-        )
-    if count > MAX_MISSED_APPOINTMENTS:
-        raise RuleValidationError(
-            "technical_missed_appointments_limit",
-            f"Missed appointment count exceeds the technical maximum of {MAX_MISSED_APPOINTMENTS}",
-        )
+    count = _missed_appointment_count(eligibility)
     has_outage = eligibility.get("complete_outage") is True
     if not has_outage and count == 0:
         raise RuleValidationError(
@@ -345,19 +351,15 @@ def _calculate_claim(claim: dict):
         )
     else:
         breakdown = empty_compensation_breakdown(ruleset)
-    appointments = tuple(
-        compute_missed_appointment(
-            monthly_fee_cents=claim.get("monthly_fee_cents"),
-            ruleset=ruleset,
-        )
-        for _ in range(count)
-    )
+    appointments = (
+        compute_missed_appointment(monthly_fee_cents=claim.get("monthly_fee_cents")),
+    ) * count
     return breakdown, appointments
 
 
 def _customer_defaults(capabilities: dict[str, bool]) -> dict[str, str]:
     config = current_runtime().config_manager
-    if not capabilities["reports"] or capabilities["demo_mode"] or not config:
+    if not capabilities["reports"] or capabilities["demo_mode"]:
         return {}
     return {
         "name": config.get("report_customer_name", "") or "",
@@ -410,7 +412,7 @@ def _calculation_response(claim: dict, breakdown, appointments) -> dict:
 
 
 @bp.route("/api/de-tkg/context", methods=["GET"])
-@require_auth
+@require_auth(session_only=True)
 def api_context():
     capabilities = _capabilities()
     tz_name = get_tz_name(current_runtime().config_manager)
@@ -422,14 +424,14 @@ def api_context():
 
 
 @bp.route("/api/de-tkg/claims", methods=["GET"])
-@require_auth
+@require_auth(session_only=True)
 def api_claims_list():
     storage = _storage()
     return jsonify(storage.list() if storage else [])
 
 
 @bp.route("/api/de-tkg/claims", methods=["POST"])
-@require_auth
+@require_auth(session_only=True)
 def api_claims_create():
     storage = _storage()
     if not storage:
@@ -453,7 +455,7 @@ def api_claims_create():
 
 
 @bp.route("/api/de-tkg/claims/<int:claim_id>", methods=["GET"])
-@require_auth
+@require_auth(session_only=True)
 def api_claim_get(claim_id):
     storage = _storage()
     claim = storage.get(claim_id) if storage else None
@@ -461,7 +463,7 @@ def api_claim_get(claim_id):
 
 
 @bp.route("/api/de-tkg/claims/<int:claim_id>", methods=["PUT"])
-@require_auth
+@require_auth(session_only=True)
 def api_claim_update(claim_id):
     storage = _storage()
     if not storage:
@@ -474,6 +476,13 @@ def api_claim_update(claim_id):
     existing = storage.get(claim_id)
     if not existing:
         return _error("technical_claim_not_found", "Claim not found", 404)
+    try:
+        _check_window(
+            payload.get("window_from", existing.get("window_from")),
+            payload.get("window_to", existing.get("window_to")),
+        )
+    except RuleValidationError as exc:
+        return _validation_error_response(exc)
     if payload.get("letter_text") and not existing.get("letter_text"):
         return _error(
             "technical_letter_not_generated",
@@ -497,7 +506,7 @@ def api_claim_update(claim_id):
 
 
 @bp.route("/api/de-tkg/claims/<int:claim_id>", methods=["DELETE"])
-@require_auth
+@require_auth(session_only=True)
 def api_claim_delete(claim_id):
     storage = _storage()
     if not storage or not storage.delete(claim_id):
@@ -506,7 +515,7 @@ def api_claim_delete(claim_id):
 
 
 @bp.route("/api/de-tkg/claims/<int:claim_id>/calculate", methods=["POST"])
-@require_auth
+@require_auth(session_only=True)
 def api_claim_calculate(claim_id):
     storage = _storage()
     claim = storage.get(claim_id) if storage else None
@@ -520,7 +529,7 @@ def api_claim_calculate(claim_id):
 
 
 @bp.route("/api/de-tkg/claims/<int:claim_id>/letter", methods=["GET", "POST"])
-@require_auth
+@require_auth(session_only=True)
 def api_claim_letter(claim_id):
     storage = _storage()
     claim = storage.get(claim_id) if storage else None
