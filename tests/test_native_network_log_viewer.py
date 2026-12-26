@@ -1,6 +1,8 @@
 """Synthetic Flask contracts for the stored native-log module view."""
 
 import re
+
+import pytest
 from unittest.mock import Mock
 
 
@@ -125,3 +127,40 @@ def test_native_view_follows_module_disabling(
     html = client.get("/").get_data(as_text=True)
     assert 'data-view="mod-ch7465"' not in html
     assert 'id="native-network-log"' not in html
+
+
+def test_other_modem_brands_do_not_get_the_tab(
+    make_config, make_app, builtin_module_loader_factory,
+):
+    application, _ = _viewer_app(
+        make_config, make_app, builtin_module_loader_factory, modem_type="fritzbox",
+    )
+    client = application.test_client()
+    _sign_in(client)
+    html = client.get("/").get_data(as_text=True)
+    assert 'data-view="mod-ch7465"' not in html
+    assert 'id="view-mod-ch7465"' not in html
+
+
+def test_play_variant_gets_the_tab_with_enable_hint(
+    make_config, make_app, builtin_module_loader_factory,
+):
+    application, _ = _viewer_app(
+        make_config, make_app, builtin_module_loader_factory, modem_type="ch7465_play",
+    )
+    client = application.test_client()
+    _sign_in(client)
+    html = client.get("/").get_data(as_text=True)
+    assert 'data-view="mod-ch7465"' in html
+    assert "CH7465_NETWORK_LOG_ENABLED=true" in html
+
+
+@pytest.mark.parametrize("before_id, status", [(2**63 - 1, 200), (2**63, 400), (10**20, 400)])
+def test_native_api_rejects_ids_sqlite_cannot_hold(
+    make_config, make_app, builtin_module_loader_factory, before_id, status,
+):
+    application, _ = _viewer_app(make_config, make_app, builtin_module_loader_factory)
+    client = application.test_client()
+    _sign_in(client)
+    response = client.get(f"/api/modem-native-events?before_id={before_id}")
+    assert response.status_code == status

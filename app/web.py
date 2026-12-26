@@ -14,6 +14,7 @@ from flask import current_app, render_template, request, jsonify, redirect, sess
 from markupsafe import Markup
 from zoneinfo import available_timezones
 
+from .drivers.ch7465 import MODEM_TYPES as CH7465_TYPES
 from .config import DEFAULTS, MODULE_SECRET_KEYS, PASSWORD_MASK, POLL_MIN, POLL_MAX
 from .analyzer import get_thresholds
 from .base_path import normalize_base_path
@@ -469,7 +470,7 @@ def _shell_nav_context(config_manager):
         return {
             "bqm_configured": False, "smokeping_configured": False, "smokeping_url": "", "speedtest_configured": False,
             "gaming_quality_enabled": False, "segment_utilization_enabled": False,
-            "is_fritzbox": False, "bnetz_enabled": True,
+            "is_fritzbox": False, "is_ch7465": False, "bnetz_enabled": True,
         }
     return {
         "bqm_configured": bool(config_manager.is_bqm_configured() or config_manager.get("bqm_url")),
@@ -479,6 +480,7 @@ def _shell_nav_context(config_manager):
         "gaming_quality_enabled": config_manager.is_gaming_quality_enabled(),
         "segment_utilization_enabled": config_manager.is_segment_utilization_enabled(),
         "is_fritzbox": config_manager.get("modem_type") == "fritzbox",
+        "is_ch7465": config_manager.get("modem_type") in CH7465_TYPES,
         "bnetz_enabled": config_manager.is_bnetz_enabled(),
     }
 
@@ -566,7 +568,7 @@ def index():
         device_info=dev_info,
         demo_mode=demo_mode,
         native_log_collection_enabled=bool(
-            _config_manager and _config_manager.get("modem_type") == "ch7465"
+            _config_manager and nav["is_ch7465"]
             and _config_manager.get("ch7465_network_log_enabled", False)
         ),
         onboarding_checklist=_onboarding_checklist(_config_manager, demo_mode),

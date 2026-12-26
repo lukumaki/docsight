@@ -132,7 +132,8 @@ def api_modem_native_events():
         before_id = int(request.args["before_id"]) if "before_id" in request.args else None
     except (TypeError, ValueError):
         return jsonify({"error": "Invalid pagination parameters"}), 400
-    if limit < 1 or limit > 200 or (before_id is not None and before_id < 1):
+    # 2**63-1 is the largest id SQLite can hold.
+    if limit < 1 or limit > 200 or (before_id is not None and not 1 <= before_id < 2**63):
         return jsonify({"error": "Invalid pagination parameters"}), 400
     endpoint = runtime.config_manager.get("modem_url", "")
     rows = storage.get_native_events(endpoint, limit=limit, before_id=before_id)

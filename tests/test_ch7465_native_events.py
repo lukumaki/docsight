@@ -5,8 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from app.drivers.ch7465 import CH7465Driver
-from app.modules.ch7465.driver import CH7465NativeLogDriver
-from app.modules.ch7465.parser import MAX_XML_BYTES, parse_network_log
+from app.modules.ch7465.parser import MAX_XML_BYTES, NetworkLogTooLarge, parse_network_log
 from app.storage import SnapshotStorage
 from app.storage.migrations import CORE_MIGRATIONS, SCHEMA_VERSION, run_migrations
 from app.modules.backup.backup import create_backup_to_file, restore_backup
@@ -159,7 +158,7 @@ def test_connection_info_failure_logs_only_exception_type(caplog):
 
 
 def test_native_driver_bounded_request_uses_inherited_session():
-    driver = CH7465NativeLogDriver("http://synthetic-router.local", "u", "p", play_firmware=False)
+    driver = CH7465Driver("http://synthetic-router.local", "u", "p", play_firmware=False)
     response = MagicMock()
     response.iter_content.return_value = [b"<eventlog_table/>"]
     driver._session.post = MagicMock(return_value=response)
@@ -188,7 +187,7 @@ def test_native_request_reuses_authenticated_session_without_relogin(
     session_factory = MagicMock(return_value=session)
     monkeypatch.setattr(ch7465.requests, "Session", session_factory)
 
-    driver = CH7465NativeLogDriver(
+    driver = CH7465Driver(
         "http://synthetic-router.local", "synthetic-user", "synthetic-password",
         play_firmware=play_firmware,
     )
@@ -328,7 +327,6 @@ def test_migration_adds_native_tables_and_preserves_generic_event_acknowledgment
     version_query = "SELECT value FROM _docsight_meta WHERE key='schema_version'"
     native_tables = {"modem_native_events", "modem_native_event_identity"}
     native_indexes = {
-        "idx_native_events_identity": (1, ["device_scope", "fingerprint_version", "fingerprint"]),
         "idx_native_events_ingested": (0, ["ingested_at_utc"]),
         "idx_native_events_scope_ingested": (0, ["device_scope", "ingested_at_utc"]),
     }
@@ -495,3 +493,30 @@ def test_driver_logs_redact_sid_session_token_and_sensitive_payload(caplog):
     assert "synthetic-password" not in caplog.text
     driver._finalizer.detach()
     driver._session.close()
+
+
+def test_old_identity_index_database_keeps_its_rows_and_dedup(tmp_path):
+    db_path = str(tmp_path / "old-index.db")
+    storage = SnapshotStorage(db_path, max_days=0)
+    rows = parse_network_log(SYNTHETIC_XML)
+    assert storage.save_native_events("http://router.local", rows) == 3
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE UNIQUE INDEX idx_native_events_identity "
+            "ON modem_native_events(device_scope, fingerprint_version, fingerprint)"
+        )
+        conn.execute("DELETE FROM _docsight_migrations WHERE id='core-0006-modem-native-events'")
+    reopened = SnapshotStorage(db_path, max_days=0)
+    assert reopened.save_native_events("http://router.local", rows) == 0
+    assert len(reopened.get_native_events("http://router.local")) == 3
+
+
+@pytest.mark.parametrize("endpoint", ["", "not-a-url"])
+def test_reading_without_a_usable_modem_address_returns_nothing(tmp_path, endpoint):
+    storage = SnapshotStorage(str(tmp_path / "none.db"), max_days=0)
+    assert storage.get_native_events(endpoint) == []
+
+
+def test_oversized_log_has_its_own_error_name():
+    with pytest.raises(NetworkLogTooLarge):
+        parse_network_log(b"x" * (MAX_XML_BYTES + 1))

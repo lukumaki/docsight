@@ -250,8 +250,13 @@ def _native_events_applied(conn: sqlite3.Connection) -> bool:
         {row[1]: row[2] for row in conn.execute("PRAGMA index_list('modem_native_events')")}
         if table_exists(conn, "modem_native_events") else {}
     )
+    unique_identity = any(
+        unique and [c[2] for c in conn.execute(f'PRAGMA index_info("{name}")')]
+        == ["device_scope", "fingerprint_version", "fingerprint"]
+        for name, unique in indexes.items()
+    )
     return (required <= table_columns(conn, "modem_native_events") and identity_ok
-            and indexes.get("idx_native_events_identity") == 1
+            and unique_identity
             and "idx_native_events_ingested" in indexes
             and "idx_native_events_scope_ingested" in indexes)
 
@@ -284,10 +289,6 @@ def _apply_native_events(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_native_events_scope_ingested "
         "ON modem_native_events(device_scope, ingested_at_utc)"
-    )
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_native_events_identity "
-        "ON modem_native_events(device_scope, fingerprint_version, fingerprint)"
     )
 
 

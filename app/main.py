@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from .drivers.ch7465 import MODEM_TYPES as CH7465_TYPES
 from . import analyzer
 from .app_factory import create_app, default_module_loader_factory
 from .base_path import validate_base_path_configuration
@@ -140,6 +141,10 @@ def polling_loop(config_mgr, storage, stop_event, runtime: DocsightRuntime):
 
     log.info("Modem connection settings loaded")
     log.info("Poll interval: %ds", config["poll_interval"])
+
+    def redact_errors(collector):
+        """CH7465 error text may carry modem data, so only its type is logged."""
+        return collector.name == "modem" and config_mgr.get("modem_type") in CH7465_TYPES
 
     # Connect MQTT (optional, loaded from module if available)
     mqtt_pub = None
@@ -308,12 +313,8 @@ def polling_loop(config_mgr, storage, stop_event, runtime: DocsightRuntime):
                     collector.record_success()
                 else:
                     collector.record_failure()
-                    if collector.name == "modem":
-                        log.warning(
-                            "%s poll failed (%s)",
-                            collector.name,
-                            type(result.error).__name__,
-                        )
+                    if redact_errors(collector):
+                        log.warning("%s poll failed", collector.name)
                     else:
                         log.warning("%s: %s", collector.name, result.error)
             except _TransientHtmlError:
@@ -323,7 +324,7 @@ def polling_loop(config_mgr, storage, stop_event, runtime: DocsightRuntime):
                 )
             except Exception as e:
                 collector.record_failure()
-                if collector.name == "modem":
+                if redact_errors(collector):
                     log.error("%s error (%s)", collector.name, type(e).__name__)
                 else:
                     log.error("%s error: %s", collector.name, e)

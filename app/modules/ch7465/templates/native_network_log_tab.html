@@ -1,3 +1,4 @@
+{% if is_ch7465 %}
 <section class="native-network-log" id="native-network-log" data-auth-enabled="{{ 'true' if auth_enabled else 'false' }}" aria-labelledby="native-log-title">
     <div class="view-page-header">
         <div class="view-page-header-left">
@@ -8,10 +9,10 @@
             <button type="button" class="btn btn-secondary" id="native-log-older" disabled>{{ t.get('ch7465.older', 'Older events') }}</button>
         </div>
     </div>
-    <p class="form-hint">{{ t.get('ch7465.stored_only', 'Stored CH7465 events only. Refresh reads the database; it does not query the modem. Newest stored events appear first.') }}</p>
+    <p class="form-hint">{{ t.get('ch7465.stored_only', 'Stored CH7465 events only. Refresh reads the database; it does not query the modem. Events are listed in the order DOCSight saved them, latest first. This is not always the order of the modem times.') }}</p>
     <p class="form-hint">{{ t.get('ch7465.raw_time', 'Modem-reported time is shown exactly as stored. Its timezone is unverified; no timezone conversion is applied.') }}</p>
     {% if not native_log_collection_enabled %}
-    <p class="form-hint" id="native-log-disabled">{{ t.get('ch7465.native_log_disabled', 'CH7465 native-log collection is disabled. Previously stored events remain available.') }}</p>
+    <p class="form-hint" id="native-log-disabled">{{ t.get('ch7465.native_log_disabled', 'CH7465 native-log collection is disabled. Previously stored events remain available. To turn it on, set CH7465_NETWORK_LOG_ENABLED=true and restart DOCSight.') }}</p>
     {% endif %}
     {% if not auth_enabled %}
     <p role="alert" id="native-log-auth-required">{{ t.get('ch7465.auth_required', 'Configure an administrator password and sign in to view native events.') }}</p>
@@ -30,3 +31,4 @@
         </table>
     </div>
 </section>
+{% endif %}

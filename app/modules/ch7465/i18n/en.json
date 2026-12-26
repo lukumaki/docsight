@@ -1,9 +1,9 @@
 {
   "title": "Native Network Log",
   "older": "Older events",
-  "stored_only": "Stored CH7465 events only. Refresh reads the database; it does not query the modem. Newest stored events appear first.",
+  "stored_only": "Stored CH7465 events only. Refresh reads the database; it does not query the modem. Events are listed in the order DOCSight saved them, latest first. This is not always the order of the modem times.",
   "raw_time": "Modem-reported time is shown exactly as stored. Its timezone is unverified; no timezone conversion is applied.",
-  "native_log_disabled": "CH7465 native-log collection is disabled. Previously stored events remain available.",
+  "native_log_disabled": "CH7465 native-log collection is disabled. Previously stored events remain available. To turn it on, set CH7465_NETWORK_LOG_ENABLED=true and restart DOCSight.",
   "auth_required": "Configure an administrator password and sign in to view native events.",
   "time": "Modem-reported time",
   "priority": "Priority",

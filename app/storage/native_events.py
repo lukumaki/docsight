@@ -100,7 +100,10 @@ class NativeEventMethods:
         self, endpoint: str, *, limit: int = 100, before_id: int | None = None
     ) -> list[dict]:
         limit = max(1, min(int(limit), 200))
-        scope = self._native_scope(endpoint)
+        try:
+            scope = self._native_scope(endpoint)
+        except ValueError:  # no usable modem address configured
+            return []
         if not scope:
             return []
         with self._read() as conn:

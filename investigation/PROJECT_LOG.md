@@ -291,3 +291,13 @@ This log tracks the user-specific investigation and development work for the Hun
 **Compatibility and unresolved issues:** Uses the existing module/static/i18n and responsive table components; adds no dependency or framework. English module strings fall back through the existing mechanism; additional translations are not included. This change has no pytest, CI, Windows runtime or live modem verification. The separate native-read deadline and earlier browser-guard issues were not changed or revalidated by this viewer checkpoint.
 
 **Safety and next step:** Native retrieval, deduplication, retention, schema/migrations, event API contracts, modem authentication, scheduling, normal DOCSIS monitoring/analysis/snapshots and existing event flows remain unchanged. No modem access, private live-test database access, ongoing DOCSight monitoring, dependency installation, Git mutation, PR change or CI trigger occurred. Review this local diff and await explicit approval before publication.
+
+## 2026-12-26 — Fix the ten audit findings
+
+- **Objective:** fix all ten findings of the repository audit on `ch7465one-native-log-ci` (base `338475bd`).
+- **Findings:** error text was hidden for every modem brand; every user got the CH7465 tab; `ch7465_play` could not read the log; a slow log read came before the readings were saved; two API inputs returned 500.
+- **Changes:** log reader moved into `CH7465Driver`; override machinery and `modules/ch7465/driver.py` removed; collector block reduced and moved after `save_snapshot`; error type names logged; tab limited to CH7465 types with enable hint and corrected order text; empty address and oversized id handled; duplicate index dropped.
+- **Tests (VERIFIED, offline):** `pytest tests/` without e2e and wiki: 5159 passed, 2 skipped (three runs). `npm test`: 253 pass. i18n check: in sync. An earlier one-off failure of `test_orchestrator_calls_enabled_collectors` came from a too-broad config mock (tests tried to reach `fritz.box`); the mock is now set only in the two redaction tests. A thread warning from `test_waitress_server.py` appears in some runs.
+- **Removed tests:** driver-swap and fallback tests; collector re-check tests (malformed rows, bad insert count).
+- **Unresolved:** browser e2e not run; no live modem check; CI not run. PR 1 still conflicts with `main`.
+- **Next step:** resolve the PR 1 conflicts with `main`.

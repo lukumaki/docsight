@@ -9,6 +9,10 @@ MAX_XML_BYTES = 1024 * 1024
 _FIELDS = ("prior", "text", "time", "t")
 
 
+class NetworkLogTooLarge(ValueError):
+    """Reply over MAX_XML_BYTES; its own name so logs can tell it from bad data."""
+
+
 class _ForbiddenXMLDeclaration(Exception):
     """Raised when the Network Log contains a DTD or entity declaration."""
 
@@ -34,7 +38,7 @@ def _validate_xml_declarations(xml_bytes: bytes) -> None:
 
 def parse_network_log(xml_bytes: bytes) -> list[dict[str, str]]:
     if not isinstance(xml_bytes, bytes) or len(xml_bytes) > MAX_XML_BYTES:
-        raise ValueError("Invalid Network Log response size")
+        raise NetworkLogTooLarge("Invalid Network Log response size")
     _validate_xml_declarations(xml_bytes)
     try:
         root = ET.fromstring(xml_bytes)

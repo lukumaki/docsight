@@ -183,9 +183,7 @@ def load_module_routes(
         log.warning("Module '%s': routes contribution skipped", module_id)
 
 
-def _load_module_class(
-    module_id: str, module_path: str, spec: str, kind: str, *, builtin: bool = False
-):
+def _load_module_class(module_id: str, module_path: str, spec: str, kind: str):
     """Load a contributed class from a module-owned Python file."""
     if ":" not in spec:
         log.warning("Module '%s': invalid %s contribution spec", module_id, kind)
@@ -198,33 +196,23 @@ def _load_module_class(
     dir_name = os.path.basename(module_path)
     mod_name = f"app.modules.{dir_name}.{kind}"
     package_name = None
-    if kind == "driver" and not builtin:
+    if kind == "driver":
         # A fresh, real package preserves sibling imports without reusing classes
-        # or helper modules from another application or a previous load. This
-        # isolation applies to community code; trusted built-ins use their
-        # canonical app.modules import so type identity remains stable.
+        # or helper modules from another application or a previous load.
         package_name = "_docsight_driver_" + uuid4().hex
         package = ModuleType(package_name)
         package.__path__ = [os.path.realpath(module_path)]
         package.__package__ = package_name
         sys.modules[package_name] = package
         mod_name = f"{package_name}.{kind}"
-    elif builtin:
-        mod_name = f"app.modules.{dir_name}.{os.path.splitext(os.path.basename(filename))[0]}"
     try:
-        if builtin:
-            # Built-in contributions are trusted application modules. Resolve
-            # them canonically so callers and registries share their class
-            # identity while each app still owns a separate registry instance.
-            mod = importlib.import_module(mod_name)
-        else:
-            im_spec = importlib.util.spec_from_file_location(mod_name, file_path)
-            if im_spec is None or im_spec.loader is None:
-                log.warning("Module '%s': %s contribution import unavailable", module_id, kind)
-                return None
-            mod = importlib.util.module_from_spec(im_spec)
-            sys.modules[mod_name] = mod
-            im_spec.loader.exec_module(mod)
+        im_spec = importlib.util.spec_from_file_location(mod_name, file_path)
+        if im_spec is None or im_spec.loader is None:
+            log.warning("Module '%s': %s contribution import unavailable", module_id, kind)
+            return None
+        mod = importlib.util.module_from_spec(im_spec)
+        sys.modules[mod_name] = mod
+        im_spec.loader.exec_module(mod)
     except Exception:
         if package_name:
             for name in list(sys.modules):
@@ -240,14 +228,12 @@ def _load_module_class(
     return cls
 
 
-def load_module_driver(
-    module_id: str, module_path: str, spec: str, *, builtin: bool = False
-):
+def load_module_driver(module_id: str, module_path: str, spec: str):
     """Resolve a concrete ModemDriver implementation without registering it."""
     from .drivers.base import ModemDriver
 
     try:
-        cls = _load_module_class(module_id, module_path, spec, "driver", builtin=builtin)
+        cls = _load_module_class(module_id, module_path, spec, "driver")
         methods = ("login", "get_docsis_data", "get_device_info", "get_connection_info")
         if (not isinstance(cls, type) or not issubclass(cls, ModemDriver)
                 or inspect.isabstract(cls)
@@ -441,29 +427,9 @@ def resolve_module_contribution(
         missing_kind = sorted(declared_templates - set(template_paths))[0]
         raise ManifestError(f"{missing_kind} template contribution file not found")
     if "driver" in contributes:
-        try:
-            resolved_driver = _redacted_resolution(
-                "driver", lambda: load_module_driver(
-                    mod.id, mod.path, contributes["driver"], builtin=mod.builtin
-                )
-            )
-            if mod.builtin and mod.id == "ch7465":
-                from .drivers.ch7465 import CH7465Driver
-
-                if (
-                    not issubclass(resolved_driver, CH7465Driver)
-                    or not callable(getattr(resolved_driver, "get_native_events", None))
-                ):
-                    raise ManifestError("optional CH7465 native-log driver is incompatible")
-            driver_class = resolved_driver
-        except ManifestError:
-            # This first-party extension adds only optional native-log retrieval;
-            # the standard built-in CH7465 driver remains registered underneath.
-            if mod.builtin and mod.id == "ch7465":
-                log.warning("Built-in CH7465 native-log driver unavailable; using standard driver")
-                driver_class = None
-            else:
-                raise
+        driver_class = _redacted_resolution(
+            "driver", lambda: load_module_driver(mod.id, mod.path, contributes["driver"])
+        )
     if "collector" in contributes and not mod.builtin:
         collector_class = _redacted_resolution(
             "collector",

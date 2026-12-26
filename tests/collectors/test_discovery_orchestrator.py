@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import DEFAULT, MagicMock, patch, PropertyMock
 
 import pytest
 
@@ -496,8 +496,13 @@ class TestPollingLoopOrchestrator:
         storage.get_latest_speedtest_id.assert_not_called()
         storage.save_bqm_graph.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "modem_type, hidden", [("ch7465", True), ("ch7465_play", True), ("fritzbox", False)]
+    )
     @patch("app.drivers.driver_registry.load_driver")
-    def test_orchestrator_handles_collector_exception(self, mock_load, mock_runtime, caplog):
+    def test_orchestrator_handles_collector_exception(
+        self, mock_load, mock_runtime, caplog, modem_type, hidden
+    ):
         """Orchestrator should catch exceptions and continue running."""
         import threading
         from app.main import polling_loop
@@ -508,6 +513,9 @@ class TestPollingLoopOrchestrator:
         mock_load.return_value = mock_driver
 
         config_mgr = self._make_config_mgr()
+        config_mgr.get.side_effect = lambda key, default=None: (
+            modem_type if key == "modem_type" else DEFAULT
+        )
         storage = self._make_storage()
         stop = threading.Event()
 
@@ -529,12 +537,15 @@ class TestPollingLoopOrchestrator:
             polling_loop(config_mgr, storage, stop, mock_runtime)
 
         mock_runtime.update_state.assert_any_call(error=mock_driver.login.side_effect)
-        assert failure_detail not in caplog.text
-        assert "RuntimeError" in caplog.text
+        assert (failure_detail not in caplog.text) is hidden
+        assert ("modem error (RuntimeError)" if hidden else f"modem error: {failure_detail}") in caplog.text
 
+    @pytest.mark.parametrize(
+        "modem_type, hidden", [("ch7465", True), ("ch7465_play", True), ("fritzbox", False)]
+    )
     @patch("app.main.discover_collectors")
-    def test_failed_modem_result_does_not_log_error_details(
-        self, mock_discover, mock_runtime, caplog
+    def test_failed_modem_result_hides_error_details_for_ch7465_only(
+        self, mock_discover, mock_runtime, caplog, modem_type, hidden
     ):
         from app.main import polling_loop
 
@@ -557,6 +568,9 @@ class TestPollingLoopOrchestrator:
 
         mock_discover.return_value = [FailedModemCollector()]
         config_mgr = self._make_config_mgr()
+        config_mgr.get.side_effect = lambda key, default=None: (
+            modem_type if key == "modem_type" else DEFAULT
+        )
         storage = self._make_storage()
         stop = threading.Event()
         original_wait = stop.wait
@@ -566,8 +580,8 @@ class TestPollingLoopOrchestrator:
         with caplog.at_level("INFO", logger="docsis.main"):
             polling_loop(config_mgr, storage, stop, mock_runtime)
 
-        assert failure_detail not in caplog.text
-        assert "modem poll failed (str)" in caplog.text
+        assert (failure_detail not in caplog.text) is hidden
+        assert ("modem poll failed" if hidden else f"modem: {failure_detail}") in caplog.text
 
     @patch("app.drivers.driver_registry.load_driver")
     def test_orchestrator_stops_on_event(self, mock_load, mock_runtime):

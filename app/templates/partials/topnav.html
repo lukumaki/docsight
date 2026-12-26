@@ -24,7 +24,7 @@
 {% set has_correlation = speedtest_configured or bqm_configured or connection_monitor_installed %}
 {% set has_segment = is_fritzbox and segment_utilization_enabled %}
 {% set tab_modules = [] %}
-{% for mod in modules if mod.template_paths.get('tab') and mod.id not in builtin_module_views %}
+{% for mod in modules if mod.template_paths.get('tab') and mod.id not in builtin_module_views and (mod.id != 'ch7465' or is_ch7465) %}
     {% if tab_modules.append(mod) %}{% endif %}
 {% endfor %}
 {% set has_connection_items = has_connection_monitor or gaming_quality_enabled or has_speedtest or has_bqm or has_smokeping %}

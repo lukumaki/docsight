@@ -27,11 +27,11 @@ This document records the current technical model for integrating the Hungarian 
 
 ### Built-in CH7465 module and session sharing
 
-**VERIFIED in source:** The approved architecture is Option A: the CH7465 native-log extension is a built-in DOCSight module under `app/modules/ch7465/`, listed in `app/builtin_modules.py`. Its manifest contributes a driver under the exact `ch7465` key. The application module loader resolves it into the per-app driver registry, where module drivers take precedence over the standard driver for that key. The extension subclasses the standard `CH7465Driver`, so login and ordinary DOCSIS methods remain inherited.
+**VERIFIED in source and offline tests (2026-12-26):** `get_native_events()` is a method of the standard `CH7465Driver`, so both `ch7465` and `ch7465_play` have it. `app/modules/ch7465/` stays a built-in module (type `integration`) that holds the parser and the viewer tab; it contributes no driver. This replaces the earlier Option A driver override (user approved, audit finding 4). Disabling the module hides the tab only; collection is controlled by `CH7465_NETWORK_LOG_ENABLED`.
 
 The collector calls the optional native-log method only when `ch7465_network_log_enabled` is true, and it uses the driver instance already used for DOCSIS polling. It does not create another login or polling schedule. Failures from the optional fetch or native-event storage are isolated from the normal DOCSIS collection path.
 
-**VERIFIED implementation correction in this phase:** CH7465 driver contribution import or class-validation failure now omits only that optional override while keeping the standard driver registered. If the extension constructor fails, the per-app driver registry falls back to the standard CH7465 driver. Built-in module provenance is retained for driver classification; community overrides remain classified as community drivers. Built-in manifest discovery remains strict. The built-in CH7465 implementation uses its canonical Python import so module/type identity is stable; isolated dynamic imports remain in place for community drivers. The extension retains the existing standard CH7465 display name and hints in the application-owned registry.
+**Superseded (2026-12-26):** the driver-contribution fallback and built-in driver-swap code were removed with the override; `app/drivers/registry.py`, `app/module_contributions.py` and `app/registration.py` match the pre-feature base again.
 
 **Historical design note:** Earlier Phase 4 analysis proposed a community driver override plus minimal core support. The user subsequently selected the built-in DOCSight module architecture. The standalone community-collector limitation remains true, but is no longer the selected architecture.
 
@@ -84,10 +84,20 @@ The proposal was implemented in Step 4.9 as described above. The integration rem
 
 - `app/drivers/ch7465.py` — CH7465 authentication and HTTP session ownership.
 - `app/drivers/base.py` — modem driver interface.
-- `app/builtin_modules.py`, `app/module_registry.py`, `app/module_contributions.py`, `app/registration.py`, `app/drivers/registry.py` — built-in module discovery, driver contribution resolution, registration, provenance, and fallback.
+- `app/builtin_modules.py`, `app/drivers/ch7465.py` — built-in module listing and the native-log request.
 - `app/collectors/modem.py` — core modem polling lifecycle.
 - `app/collectors/__init__.py`, `app/collectors/base.py`, `app/main.py` — module collector construction and scheduling.
 - `app/storage/schema.py`, `app/storage/events.py`, `app/storage/migrations.py` — event schema, writes, and migrations.
 - `app/smart_capture/engine.py`, `app/main.py` — event evaluation and current Smart Capture wiring.
 - `investigation/PROJECT_LOG.md` — phase chronology and status.
 - Workspace-level historical reports, currently outside this Git clone: `PHASE4_DOCSIGHT_FORK_AUDIT.md` and `STEP2_GIT_CONNECTION_AUDIT.md`.
+
+## Current behaviour after the audit fixes (2026-12-26)
+
+Where this differs from older sections above, this section is current.
+
+- **VERIFIED (tests):** readings are saved before the log is requested. **Inferred:** a slowly trickling log reply can still delay later polls.
+- **VERIFIED (tests):** error text is hidden only for `ch7465` and `ch7465_play`; other modem brands log it as upstream does.
+- **VERIFIED (tests):** the tab appears only for those two modem types. The API returns an empty list without a usable modem address and 400 for an id above SQLite's limit.
+- **VERIFIED (source):** the list is ordered by when DOCSight saved each row, and the tab says so.
+- **VERIFIED (tests):** event identity relies on the table's `UNIQUE` constraint. The extra index is no longer created; databases that already have it keep it, harmlessly.

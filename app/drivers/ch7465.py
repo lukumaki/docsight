@@ -19,9 +19,13 @@ from enum import Enum
 from .base import ModemDriver
 from .formats.primitives import normalize_modulation
 from .formats.xml_payloads import parse_ch7465_xml
+from ..modules.ch7465.parser import MAX_XML_BYTES, NetworkLogTooLarge, parse_network_log
 from ..types import DocsisData, DeviceInfo, ConnectionInfo
 
 log = logging.getLogger("docsis.driver.ch7465")
+
+# Config values of modem_type that use this driver.
+MODEM_TYPES = ("ch7465", "ch7465_play")
 
 class Query(Enum):
     """Query function codes usable with `_get_data()`"""
@@ -151,6 +155,30 @@ class CH7465Driver(ModemDriver):
         if parsed.value is None:
             raise ValueError("invalid CH7465 channel XML")
         return parsed.value
+
+    def get_native_events(self) -> list[dict[str, str]]:
+        """Read the modem's own Network Log (fun=13) on the existing session."""
+        response = self._session.post(
+            f"{self._url}/xml/getter.xml",
+            data=({"fun": "13"} if self._is_play is False else {
+                "token": self._session.cookies.get("sessionToken", ""), "fun": "13"
+            }),
+            timeout=10,
+            allow_redirects=False,
+            stream=True,
+        )
+        try:
+            response.raise_for_status()
+            chunks = []
+            size = 0
+            for chunk in response.iter_content(65536):
+                size += len(chunk)
+                if size > MAX_XML_BYTES:
+                    raise NetworkLogTooLarge("Network Log response exceeds configured size limit")
+                chunks.append(chunk)
+            return parse_network_log(b"".join(chunks))
+        finally:
+            response.close()
 
     def get_device_info(self) -> DeviceInfo:
         """Try to get CH7465 model info."""

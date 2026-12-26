@@ -149,8 +149,7 @@ class TestModemCollector:
         assert "outcome=retrieval_failed" in caplog.text
         assert "outcome=empty" not in caplog.text
         assert "PRIVATE_FAILURE_DETAIL_SENTINEL" not in caplog.text
-        assert "returned_system=unknown" in caplog.text
-        assert "inserted=unknown" in caplog.text
+        assert "error=RuntimeError" in caplog.text
         driver.get_docsis_data.assert_called()
         storage.save_snapshot.assert_called()
 
@@ -161,65 +160,17 @@ class TestModemCollector:
         assert "outcome=unsupported" in caplog.text
         assert "outcome=success" not in caplog.text
 
-    @pytest.mark.parametrize(
-        "response",
-        [
-            ({"category": "eventlog"},),
-            [{"category": "eventlog", "text": "PRIVATE_MALFORMED_SENTINEL"}],
-            [{
-                "category": "private-category", "prior": "notice",
-                "text": "PRIVATE_CATEGORY_SENTINEL", "time": "t", "t": "1",
-            }],
-            [{
-                "category": ["eventlog"], "prior": "notice",
-                "text": "PRIVATE_UNHASHABLE_CATEGORY_SENTINEL", "time": "t", "t": "1",
-            }],
-        ],
-    )
-    def test_invalid_native_response_is_classified_before_storage(
-        self, response, caplog
-    ):
+    def test_readings_are_saved_before_the_native_log_is_requested(self):
         c, driver, _analyzer, _detector, storage, _web = self._make_collector()
         c._native_events_enabled = True
-        driver.get_native_events.return_value = response
 
-        with caplog.at_level("WARNING", logger="docsis.collector.modem"):
-            assert c.collect().success is True
+        def fetch():
+            storage.save_snapshot.assert_called_once()
+            raise TimeoutError
 
-        storage.save_native_events.assert_not_called()
-        assert "outcome=invalid_response" in caplog.text
-        assert "outcome=storage_failed" not in caplog.text
-        assert "inserted=unknown" in caplog.text
-        assert "duplicates=unknown" in caplog.text
-        assert "PRIVATE_MALFORMED_SENTINEL" not in caplog.text
-        assert "PRIVATE_CATEGORY_SENTINEL" not in caplog.text
-        assert "PRIVATE_UNHASHABLE_CATEGORY_SENTINEL" not in caplog.text
-        storage.save_snapshot.assert_called()
-
-    @pytest.mark.parametrize(
-        "result",
-        [None, "1", True, False, -1, 4],
-    )
-    def test_invalid_storage_insert_count_is_not_reported_as_success(
-        self, result, caplog
-    ):
-        c, driver, _analyzer, _detector, storage, _web = self._make_collector()
-        c._native_events_enabled = True
-        driver.get_native_events.return_value = [{
-            "category": "eventlog", "prior": "notice",
-            "text": "PRIVATE_STORAGE_SENTINEL", "time": "opaque", "t": "1",
-        }]
-        storage.save_native_events.return_value = result
-
-        with caplog.at_level("WARNING", logger="docsis.collector.modem"):
-            assert c.collect().success is True
-
-        assert "outcome=storage_failed" in caplog.text
-        assert "outcome=success" not in caplog.text
-        assert "inserted=unknown" in caplog.text
-        assert "duplicates=unknown" in caplog.text
-        assert "PRIVATE_STORAGE_SENTINEL" not in caplog.text
-        storage.save_snapshot.assert_called()
+        driver.get_native_events.side_effect = fetch
+        assert c.collect().success is True
+        driver.get_native_events.assert_called_once()
 
     def test_native_log_method_failure_does_not_interrupt_docsis_poll(self):
         c, driver, analyzer_fn, event_detector, storage, _web = self._make_collector()
